@@ -162,7 +162,7 @@ private struct TranscriptView: View {
     let openFork: (Conversation) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var visibleTurn: String?
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @State private var panel: ConversationPanel?
     @State private var pins = SessionPins()
     @State private var pendingReveal: String?
@@ -280,29 +280,9 @@ private struct TranscriptView: View {
                         }
                     }
                     if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
-                        HStack(alignment: .bottom, spacing: 8) {
-                            Menu {
-                                Button("Model and usage", systemImage: "slider.horizontal.3") {
-                                    composerFocused = false
-                                    panel = .information
-                                }
-                                Button("Session activity", systemImage: "list.bullet.rectangle") {
-                                    composerFocused = false
-                                    panel = .activity
-                                }
-                            } label: {
-                                Image(systemName: "plus").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Composer tools")
-                            TextField("Message", text: $draft, axis: .vertical)
-                                .focused($composerFocused)
-                                .accessibilityIdentifier("chat-composer")
-                                .lineLimit(1...6).textFieldStyle(.plain).padding(.vertical, 11)
-                            ChatSendButton { Task { await send() } }
-                                .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                        .padding(.horizontal, 4).padding(.vertical, 3)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 25, style: .continuous))
-                        .overlay { RoundedRectangle(cornerRadius: 25).strokeBorder(.quaternary) }
+                        ChatComposer(api: api, conversation: conversation, draft: $draft, focused: $composerFocused,
+                                     sending: sending, openInfo: { composerFocused = false; panel = .information },
+                                     openActivity: { composerFocused = false; panel = .activity }, send: { Task { await send() } })
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
                     }
@@ -437,6 +417,13 @@ private struct TranscriptView: View {
 
     @MainActor private func send() async {
         guard !sending else { return }
+        if let first = draft.split(whereSeparator: { $0.isWhitespace }).first,
+           SlashOption.requiresControl(String(first), runner: conversation.runner) {
+            actionError = ["/model", "/compact"].contains(first.lowercased())
+                ? "Open Model and usage in Composer tools to confirm this change."
+                : "This command requires a dedicated control on the desktop."
+            return
+        }
         sending = true
         defer { sending = false }
         let message = draft
@@ -450,7 +437,7 @@ private struct TranscriptView: View {
     }
 }
 
-private struct ChatSendButton: View {
+struct ChatSendButton: View {
     let action: () -> Void
 
     var body: some View {

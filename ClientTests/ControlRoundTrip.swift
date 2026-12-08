@@ -15,6 +15,41 @@ struct ControlRoundTrip {
         try await red.checkConnection()
         try await blue.checkConnection()
         let sid = "sample"
+        func trigger(_ text: String) throws -> SlashTrigger {
+            guard let match = SlashTrigger(text, selection: NSRange(location: text.utf16.count, length: 0)) else {
+                throw TestFailure.mismatch("missing slash match")
+            }
+            return match
+        }
+        let commands = try await red.runnerCommands(in: sid)
+        let redDescriptor = try await red.controls(for: "sdk")
+        try require(redDescriptor.supports("server_info"), "runner commands capability")
+        let lookup = try trigger("/pee")
+        let opts = SlashOption.options(lookup, commands: commands, skills: try await red.skills(matching: lookup.query),
+                                       prefix: redDescriptor.metadata?.skillCommandPrefix, runner: "sdk")
+        try require(opts.map(\.id) == ["/peek"], "runner alias")
+        try require(lookup.inserting(opts[0].token, in: "/pee")?.text == "/peek ", "selection inserts only")
+        for invalid in ["https://site.invalid/path", "look/file", "/skill argument", "folder/a/b", "x/@y"] {
+            try require(SlashTrigger(invalid, selection: NSRange(location: invalid.utf16.count, length: 0)) == nil, "bad trigger")
+        }
+        let middle = "🍎 notes /rev then continue"
+        let caret = "🍎 notes /rev".utf16.count
+        guard let partial = SlashTrigger(middle, selection: NSRange(location: caret, length: 0)) else {
+            throw TestFailure.mismatch("Unicode caret")
+        }
+        let skills = try await red.skills(matching: partial.query)
+        let matches = SlashOption.options(partial, commands: commands, skills: skills, prefix: nil, runner: "sdk")
+        try require(matches.map(\.id) == ["/review-notes"], "mid-message skills")
+        try require(partial.inserting(matches[0].token, in: middle)?.text.hasSuffix("then continue") == true, "preserve suffix")
+        let bluePrefix = try await blue.controls(for: "sdk").metadata?.skillCommandPrefix
+        let blueOptions = SlashOption.options(try trigger("/"), commands: [], skills: try await blue.skills(matching: ""),
+                                               prefix: bluePrefix, runner: "sdk")
+        try require(blueOptions.map(\.token) == ["$blue-notes"], "backend skill prefix and isolation")
+        let invocation = blueOptions[0].token + " sample argument"
+        try await blue.send(invocation, to: sid)
+        try require(try await blue.history(sid).messages.contains { $0.role == "user" && $0.text == invocation },
+                    "skill plus arguments use normal message route")
+        print("PASS scoped skills, command aliases, Unicode cursor, literal invocation with arguments")
         let workers = try await red.subagents(sid)
         try require(workers.count == 1 && workers[0].finalSummary == "Two notes reviewed", "filter worker parent")
         try require(try await blue.subagents(sid).first?.title == "Blue worker", "worker backend scope")

@@ -199,6 +199,21 @@ struct TaskManagerAPI {
         try await send("/compact", to: snapshot.id)
     }
 
+    func skills(matching query: String) async throws -> [ComposerSkill] {
+        struct Result: Decodable { let skills: [ComposerSkill] }
+        let result: Result = try await request(["api", "skills"], query: query.isEmpty ? [] : [.init(name: "q", value: query)])
+        return result.skills
+    }
+
+    func runnerCommands(in sid: String) async throws -> [RunnerCommand] {
+        struct Info: Decodable { let commands: [RunnerCommand]? }
+        struct Result: Decodable { let ok: Bool; let data: Info?; let needsResume: Bool? }
+        let result: Result = try await request(["api", "claudes", sid, "sdk", "server-info"])
+        if result.needsResume == true { return [] }
+        guard result.ok else { throw Failure.invalidResponse }
+        return result.data?.commands ?? []
+    }
+
     func subagents(_ sid: String) async throws -> [SessionWorker] {
         struct Result: Decodable { let subagents: [SessionWorker] }
         let result: Result = try await request(["api", "claudes", sid, "subagents"],

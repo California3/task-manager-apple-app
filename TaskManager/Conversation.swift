@@ -5,6 +5,8 @@ struct Conversation: Decodable, Identifiable {
     let title: String
     let runner: String?
     let locked: Bool?
+    let running: Bool?
+    let replying: Bool?
     var starred: Bool?
     var displayTitle: String { title.isEmpty ? id : title }
 }
@@ -273,6 +275,8 @@ struct RunnerControls: Decodable {
         }
     }
 
+    struct Metadata: Decodable { let skillCommandPrefix: String? }
+    let metadata: Metadata?
     let id: String
     let transport: String
     let available: Bool?

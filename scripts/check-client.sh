@@ -7,6 +7,6 @@ trap 'rm -rf "$work"' EXIT
 "$compiler" -frontend -parse TaskManager/*.swift WorkspaceUITests/*.swift
 args=(-warnings-as-errors)
 if [[ "$(uname -s)" == Linux ]]; then args+=(-use-ld=bfd); fi
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/SessionPins.swift TaskManager/TaskManagerAPI.swift \
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/TaskManagerAPI.swift \
   ClientTests/SessionRequests.swift -o "$work/check-client"
 "$work/check-client"

@@ -67,6 +67,11 @@ class Handler(BaseHTTPRequestHandler):
         chats, path, query, instance = self.route()
         if path == ["health"]:
             return self.reply(200, {"ok": True, "known_statuses": []})
+        if path == ["skills"]:
+            names = ["blue-notes"] if instance == "/blue" else ["review-notes", "outline"]
+            query_text = query.get("q", [""])[0].lower()
+            return self.reply(200, {"skills": [{"name": name, "description": "Work with notes"} for name in names
+                                                if query_text in name or query_text in "work with notes"]})
         if path[0] == "tasks":
             rows = [{"id": "job-" + sid, "type": "bg-runner", "metadata": {"parent_sid": sid},
                      "name": "Index sample notes" if sid == "sample" else "Other work", "status": "running",
@@ -81,8 +86,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == ["claudes"]:
             return self.reply(200, {"sessions": [chat.state() for chat in chats.values()]})
         if path in (["claudes", "runners", "sdk"], ["claudes", "runners", "codex"]):
-            return self.reply(200, {"id": path[-1], "transport": "headless-ndjson", "features":
-                {key: {"status": "native"} for key in (("compact", "model_set", "context_usage", "tasks") if path[-1] == "sdk" else ("model_set",))}})
+            return self.reply(200, {"id": path[-1], "transport": "headless-ndjson",
+                "metadata": {"skill_command_prefix": "$" if instance == "/blue" else "/"}, "features":
+                {key: {"status": "native"} for key in (("compact", "model_set", "context_usage", "tasks", "server_info", "interrupt") if path[-1] == "sdk" else ("model_set",))}})
         catalog_session = chats.get(query.get("sid", [""])[0])
         if catalog_session and path == ["claudes", "runner-models", catalog_session.runner]:
             return self.reply(200, {"configured_default": "orbit", "supports_1m": catalog_session.runner == "sdk", "providers": [
@@ -108,6 +114,9 @@ class Handler(BaseHTTPRequestHandler):
                          "cache_hit_pct": 22.5, "cost_usd": 0.12, "by_model": {"orbit": {"cost_usd": 0.12}}}
             elif action == "sdk/context-usage":
                 value = {"ok": True, "data": {"totalTokens": chat.used, "maxTokens": 1000}}
+            elif action == "sdk/server-info":
+                value = {"ok": True, "data": {"commands": [{"name": "inspect", "aliases": ["peek"],
+                         "description": "Inspect a sample", "input": {"hint": "topic"}}, {"name": "clear"}]}}
             elif action == "pins":
                 value = {"pins": list(chat.pins.values())}
             elif action == "subagents" and query == {"include_done": ["true"], "limit": ["80"]}:

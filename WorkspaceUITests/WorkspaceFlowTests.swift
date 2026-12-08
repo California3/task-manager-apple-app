@@ -205,6 +205,34 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerCompletesSkillBeforeExplicitSend() throws {
+        let app = try openChat()
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("/rev")
+        let result = app.buttons["completion-/review-notes"]
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
+        capture(app, "Skill suggestions")
+        result.tap()
+        waitForValue("/review-notes ", in: editor)
+        editor.typeText("sample notes")
+        let reply = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chat-turn-", "Received /review-notes sample notes")
+        ).firstMatch
+        XCTAssertFalse(reply.exists)
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 15))
+        capture(app, "Chat bubbles and composer")
+    }
+
+    @MainActor private func capture(_ app: XCUIApplication, _ name: String) {
+        let frame = XCTAttachment(screenshot: app.screenshot())
+        frame.name = name
+        frame.lifetime = .keepAlways
+        add(frame)
+    }
+
+    @MainActor
     func testSelectedTaskLogsSurviveRotation() {
         let app = openDemo()
         defer { XCUIDevice.shared.orientation = .portrait }
