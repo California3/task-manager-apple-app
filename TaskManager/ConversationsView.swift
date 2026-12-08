@@ -159,6 +159,7 @@ private struct TranscriptView: View {
     @State private var fetchingOlder = false
     @State private var sending = false
     @State private var streamBusy: Bool?
+    @State private var compactPending = false
     @State private var streamError: String?
     @State private var actionError: String?
     @State private var generation = 0
@@ -247,7 +248,7 @@ private struct TranscriptView: View {
                 }
             } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
         }
-        .sheet(isPresented: $showInfo) { SessionInfoView(api: api, conversation: conversation, busy: sending || streamBusy == true) }
+        .sheet(isPresented: $showInfo) { SessionInfoView(api: api, conversation: conversation, busy: sending || streamBusy == true, compactPending: $compactPending) }
         .confirmationDialog(forkPoint == nil ? "Fork conversation?" : "Fork through this message?",
                             isPresented: $confirmFork, titleVisibility: .visible) {
             Button("Create fork") {
@@ -289,7 +290,10 @@ private struct TranscriptView: View {
             for try await line in bytes.lines where line.hasPrefix("data:") {
                 try Task.checkCancellation()
                 let frame = try JSONDecoder().decode(ChatFrame.self, from: Data(line.dropFirst(5).utf8))
-                if frame.type == "sdk_busy" { streamBusy = frame.busy }
+                if frame.type == "sdk_busy" {
+                    streamBusy = frame.busy
+                    if frame.busy == false { compactPending = false }
+                }
                 if frame.type == "jsonl" { history.append(frame.events ?? []) }
             }
             if !Task.isCancelled { streamError = "Live updates disconnected." }

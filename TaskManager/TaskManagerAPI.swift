@@ -191,6 +191,14 @@ struct TaskManagerAPI {
         }
     }
 
+    func compact(_ snapshot: SessionControlState) async throws {
+        guard snapshot.running else { throw SessionControlError.stopped }
+        let descriptor = try await controls(for: snapshot.runner)
+        guard descriptor.supports("compact") else { throw SessionControlError.unsupported }
+        try await checkControlState(snapshot)
+        try await send("/compact", to: snapshot.id)
+    }
+
     func nativeTasks(_ sid: String) async throws -> [AgentTask] {
         struct Result: Decodable { let tasks: [AgentTask] }
         let result: Result = try await request(["api", "claudes", sid, "sdk", "tasks"])

@@ -4,6 +4,7 @@ struct SessionInfoView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
     let busy: Bool
+    @Binding var compactPending: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var usage: ChatUsage?
     @State private var context: ChatContext?
@@ -21,6 +22,7 @@ struct SessionInfoView: View {
     @State private var catalog: SessionModelCatalog?
     @State private var choice = SessionModelChoice("")
     @State private var confirmingModel = false
+    @State private var confirmingCompact = false
     @State private var writing = false
     @State private var loadingControls = true
     @State private var notice: String?
@@ -28,7 +30,7 @@ struct SessionInfoView: View {
     @State private var loadRevision = UUID()
 
     private var blocked: Bool {
-        loadingControls || writing || busy || state?.replying != false || state?.locked != false
+        loadingControls || writing || compactPending || busy || state?.replying != false || state?.locked != false
     }
 
     @State private var loading = true
@@ -61,9 +63,13 @@ struct SessionInfoView: View {
                 ForEach(errors.indices, id: \.self) { Text(errors[$0]).foregroundStyle(.secondary) }
             }
             .navigationTitle("Session information")
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar { Button("Done") { dismiss() }.disabled(writing) }
+            .interactiveDismissDisabled(writing)
             .task { await reload() }
-            .refreshable { await reload() }
+            .refreshable {
+                await reload()
+                if !writing, !busy, state?.replying == false, controlError == nil { compactPending = false }
+            }
             .onChange(of: busy) { _, active in
                 if !active { Task { await loadControls(); await refreshUsage() } }
             }
@@ -105,6 +111,23 @@ struct SessionInfoView: View {
                         "The server will use this selection the next time the session resumes.")
             }
         }
+        if let state, controls?.supports("compact") == true {
+            Section("Context management") {
+                Button("Compact context") { confirmingCompact = true }
+                    .accessibilityIdentifier("session-compact")
+                    .disabled(blocked || !state.running)
+                if compactPending {
+                    Text("Compact requested. Pull to refresh the current context.").font(.footnote)
+                } else if !state.running {
+                    Text("Resume this session to compact its context.").font(.footnote)
+                }
+            }
+            .confirmationDialog("Compact this conversation?", isPresented: $confirmingCompact, titleVisibility: .visible) {
+                Button("Request compact") { Task { await requestCompact(state) } }
+            } message: {
+                Text("Ask the runner to summarize this conversation’s context. Your unsent draft stays in the composer.")
+            }
+        }
         if let notice { Text(notice).font(.footnote).accessibilityIdentifier("session-control-notice") }
         if let controlError {
             Text(controlError).foregroundStyle(.secondary)
@@ -125,6 +148,7 @@ struct SessionInfoView: View {
         loadRevision = revision
         loadingControls = true
         controlError = nil
+        var receivedState = false
         do {
             async let stateRequest = api.sessionState(conversation.id, runner: runner)
             async let descriptorRequest = api.controls(for: runner)
@@ -132,6 +156,7 @@ struct SessionInfoView: View {
             try Task.checkCancellation()
             guard revision == loadRevision else { return }
             if state == nil || state?.model != snapshot.model { choice = SessionModelChoice(snapshot.model ?? "") }
+            receivedState = true
             state = snapshot
             controls = descriptor
             if descriptor.supports("model_set") {
@@ -144,6 +169,7 @@ struct SessionInfoView: View {
             }
         } catch {
             guard !Task.isCancelled, revision == loadRevision else { return }
+            if !receivedState { state = nil; controls = nil }
             catalog = nil
             controlError = error.localizedDescription
         }
@@ -188,6 +214,23 @@ struct SessionInfoView: View {
             try await api.changeModel(to: model, from: snapshot)
             notice = snapshot.running ? "Model change accepted." : "Model saved for next resume."
         } catch { notice = error.localizedDescription }
+        writing = false
+        await loadControls()
+        await refreshUsage()
+    }
+
+    @MainActor private func requestCompact(_ snapshot: SessionControlState) async {
+        guard !blocked, snapshot.running else { return }
+        writing = true
+        notice = nil
+        compactPending = true
+        do {
+            try await api.compact(snapshot)
+            notice = "Compact request accepted."
+        } catch {
+            compactPending = false
+            notice = error.localizedDescription
+        }
         writing = false
         await loadControls()
         await refreshUsage()

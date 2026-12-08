@@ -161,6 +161,32 @@ struct SessionRequests {
             try check(try await api.context(sid)?.fractionUsed == fraction, "context window")
         }
         print("PASS token and cost breakdowns, zero versus unavailable usage, native and plugin context windows")
+        func compactSupport(_ status: String) {
+            expect("GET", "/runners/sdk", reply: #"{"id":"sdk","transport":"headless-ndjson","features":{"compact":{"status":"\#(status)"}}}"#)
+        }
+        compactSupport("native")
+        expectState(stateRow())
+        expect("POST", "/session-1/sdk/message", body: ["text":"/compact"], reply: #"{"ok":true}"#)
+        try await api.compact(original)
+        compactSupport("native")
+        expectState(stateRow(replying: true))
+        do { try await api.compact(original); throw Check.failed("busy compact") }
+        catch SessionControlError.busy {}
+        compactSupport("native")
+        expectState(stateRow(locked: true))
+        do { try await api.compact(original); throw Check.failed("locked compact") }
+        catch SessionControlError.locked {}
+        compactSupport("unsupported")
+        do { try await api.compact(original); throw Check.failed("unsupported compact") }
+        catch SessionControlError.unsupported {}
+        do { try await api.compact(stopped); throw Check.failed("started a stopped session") }
+        catch SessionControlError.stopped {}
+        compactSupport("native")
+        expectState(stateRow())
+        expect("POST", "/session-1/sdk/message", body: ["text":"/compact"], status: 403, reply: "{}")
+        do { try await api.compact(original); throw Check.failed("unauthorized compact") }
+        catch TaskManagerAPI.Failure.http(403) {}
+        print("PASS compact request, locked, busy, stopped, unsupported and denied cases")
         try check(Interceptor.pending.isEmpty, "all expected requests consumed")
         try await verifyTranscript()
         print("PASS create, rename, star, unpin, legacy list, pagination, full and message-bound forks, response identity and denied writes")

@@ -202,13 +202,14 @@ struct SessionControlState: Decodable {
 }
 
 enum SessionControlError: LocalizedError {
-    case busy, changed, locked, stopped
+    case busy, changed, locked, stopped, unsupported
 
     var errorDescription: String? {
         switch self {
         case .busy: return "Wait for the current reply to finish."
         case .changed: return "Session settings changed. Refresh before trying again."
         case .locked: return "This conversation is locked."
+        case .unsupported: return "This runner does not support this action."
         case .stopped: return "Resume this session before using this control."
         }
     }
