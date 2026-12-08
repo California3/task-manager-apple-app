@@ -1,21 +1,40 @@
-"""An isolated HTTPS/SSE peer for the native simulator flow. All state is in memory."""
+"""Loopback-only HTTPS peer with independent synthetic sessions for client checks."""
 import argparse
 import json
 import ssl
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 class Chat:
-    def __init__(self):
+    def __init__(self, sid):
+        self.sid = sid
         self.condition = threading.Condition()
+        self.model = "orbit"
+        self.used = 250
         self.turns = [self.turn("assistant", "Ready for a message")]
+        self.frames = []
 
     @staticmethod
     def turn(role, text):
         return {"uuid": str(uuid.uuid4()), "type": role, "message": {"content": text}}
+
+    def state(self):
+        return {"id": self.sid, "title": "Sample chat" if self.sid == "sample" else self.sid.title(),
+                "model": self.model, "runner": "sdk", "running": self.sid != "paused",
+                "replying": self.sid == "working", "locked": False}
+
+    def receive(self, text):
+        if text == "/compact":
+            self.used = 50
+            self.frames.extend([{"type": "sdk_busy", "busy": True}, {"type": "sdk_busy", "busy": False}])
+        else:
+            turns = [self.turn("user", text), self.turn("assistant", "Received " + text)]
+            self.turns.extend(turns)
+            self.frames.append({"type": "jsonl", "events": turns})
+        self.condition.notify_all()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -30,58 +49,109 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_GET(self):
-        path = urlsplit(self.path).path
-        if path == "/api/health":
-            self.reply(200, {"ok": True, "known_statuses": []})
-        elif path == "/api/claudes":
-            self.reply(200, {"sessions": [{"id": "sample", "title": "Sample chat", "runner": "sdk"}]})
-        elif path == "/api/claudes/sample/messages":
-            with self.server.chat.condition:
-                self.reply(200, {"messages": list(self.server.chat.turns), "has_more": False})
-        elif path == "/api/claudes/sample/jsonl-stream":
-            self.stream()
-        else:
-            self.reply(404, {})
+    def route(self):
+        url = urlsplit(self.path)
+        instance, _, path = url.path.partition("/api/")
+        with self.server.store_lock:
+            if instance not in self.server.instances:
+                self.server.instances[instance] = {sid: Chat(sid) for sid in ("sample", "working", "paused")}
+            return self.server.instances[instance], path.split("/"), parse_qs(url.query), instance
 
-    def stream(self):
-        chat = self.server.chat
+    def do_GET(self):
+        chats, path, query, _ = self.route()
+        if path == ["health"]:
+            return self.reply(200, {"ok": True, "known_statuses": []})
+        if path == ["claudes"]:
+            return self.reply(200, {"sessions": [chat.state() for chat in chats.values()]})
+        if path == ["claudes", "runners", "sdk"]:
+            return self.reply(200, {"id": "sdk", "transport": "headless-ndjson", "features":
+                {key: {"status": "native"} for key in ("compact", "model_set", "context_usage")}})
+        if path == ["claudes", "runner-models", "sdk"] and query.get("sid", [""])[0] in chats:
+            return self.reply(200, {"configured_default": "orbit", "supports_1m": True, "providers": [
+                {"id": "test", "name": "Test", "models": [{"model": "orbit", "label": "Orbit"},
+                                                        {"model": "harbor", "label": "Harbor"}]}]})
+        if len(path) < 2 or path[0] != "claudes" or path[1] not in chats:
+            return self.reply(404, {})
+        chat = chats[path[1]]
+        action = "/".join(path[2:])
+        if action == "jsonl-stream":
+            return self.stream(chat)
         with chat.condition:
-            cursor = len(chat.turns)
+            if action == "":
+                value = chat.state()
+            elif action == "messages":
+                value = {"messages": chat.turns, "has_more": False}
+            elif action == "cost-tokens":
+                value = {"total_tokens": 100, "input_tokens": 60, "output_tokens": 20,
+                         "cache_read_input_tokens": 18, "cache_creation_input_tokens": 2,
+                         "cache_hit_pct": 22.5, "cost_usd": 0.12, "by_model": {"orbit": {"cost_usd": 0.12}}}
+            elif action == "sdk/context-usage":
+                value = {"ok": True, "data": {"totalTokens": chat.used, "maxTokens": 1000}}
+            elif action in ("pins", "sdk/tasks"):
+                value = {path[-1]: []}
+            else:
+                return self.reply(404, {})
+            self.reply(200, value)
+
+    def stream(self, chat):
+        with chat.condition:
+            cursor = len(chat.frames)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+
+        def send(frame):
+            self.wfile.write(b"data: " + json.dumps(frame).encode() + b"\n\n")
+
         try:
             self.wfile.write(b": connected\n\n")
-            marker = chat.turn("assistant", "Live channel ready")
-            ready = json.dumps({"type": "jsonl", "events": [marker]}).encode()
-            self.wfile.write(b"data: " + ready + b"\n\n")
+            send({"type": "jsonl", "events": [chat.turn("assistant", "Live channel ready")]})
+            if chat.sid == "working":
+                send({"type": "sdk_busy", "busy": True})
             self.wfile.flush()
             while True:
                 with chat.condition:
-                    chat.condition.wait_for(lambda: len(chat.turns) > cursor, timeout=1)
-                    batch = chat.turns[cursor:]
-                    cursor += len(batch)
-                frame = json.dumps({"type": "jsonl", "events": batch}).encode()
-                self.wfile.write(b"data: " + frame + b"\n\n" if batch else b": heartbeat\n\n")
+                    chat.condition.wait_for(lambda: len(chat.frames) > cursor, timeout=1)
+                    frames = chat.frames[cursor:]
+                    cursor += len(frames)
+                if not frames:
+                    self.wfile.write(b": heartbeat\n\n")
+                for frame in frames:
+                    send(frame)
                 self.wfile.flush()
         except OSError:
-            pass  # The simulator closed its stream.
+            pass
 
-    def do_POST(self):
-        if self.path != "/api/claudes/sample/sdk/message":
-            return self.reply(404, {})
-        if self.headers.get("Authorization") != "Bearer simulator-only":
+    def write_chat(self):
+        chats, path, _, instance = self.route()
+        token = "simulator-blue" if instance == "/blue" else "simulator-only"
+        if self.headers.get("Authorization") != "Bearer " + token:
             return self.reply(403, {})
+        if len(path) < 2 or path[0] != "claudes" or path[1] not in chats:
+            return self.reply(404, {})
         length = int(self.headers.get("Content-Length", 0))
         if not 0 < length <= 8192:
             return self.reply(400, {})
-        message = json.loads(self.rfile.read(length))["text"]
-        chat = self.server.chat
+        payload = json.loads(self.rfile.read(length))
+        chat = chats[path[1]]
         with chat.condition:
-            chat.turns.extend([chat.turn("user", message), chat.turn("assistant", "Received " + message)])
-            chat.condition.notify_all()
+            if chat.sid == "working":
+                return self.reply(409, {})
+            if self.command == "PATCH" and path[2:] == [] and chat.sid == "paused":
+                chat.model = payload["model"]
+                return self.reply(200, chat.state())
+            if self.command != "POST" or chat.sid == "paused":
+                return self.reply(400, {})
+            if path[2:] == ["sdk", "set-model"]:
+                chat.model = payload["model"]
+            elif path[2:] == ["sdk", "message"]:
+                chat.receive(payload["text"])
+            else:
+                return self.reply(404, {})
         self.reply(200, {"ok": True})
+
+    do_POST = write_chat
+    do_PATCH = write_chat
 
 
 if __name__ == "__main__":
@@ -90,7 +160,8 @@ if __name__ == "__main__":
     parser.add_argument("key")
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", 18443), Handler)
-    server.chat = Chat()
+    server.instances = {}
+    server.store_lock = threading.Lock()
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(args.certificate, args.key)
     server.socket = tls.wrap_socket(server.socket, server_side=True)

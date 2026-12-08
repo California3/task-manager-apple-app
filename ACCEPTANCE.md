@@ -13,7 +13,21 @@ Record the revision, Xcode build, SDK, simulator runtime, device or simulator mo
 | Accessibility | With accessibility text sizes, VoiceOver, Reduce Transparency and both appearances, navigate through the list, messages, composer and error recovery. | Controls have intelligible labels. Text stays readable, can wrap, and remains reachable with the keyboard open. |
 | Tasks and todos | In the demo open Build weekly report, inspect progress and logs, then create and complete a todo. Repeat the hinge sequence while composing a todo. | The selected task, its progress and logs, and the unfinished todo survive each transition. |
 
-Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script builds the iOS 18+ app against SDK 27.1 and runs the native flow on an iPhone 17 (runtime 27.0) and iPhone Duo (runtime 27.1). It creates disposable simulators, installs a short-lived test CA in each, and starts a loopback-only HTTPS peer. The chat test enters the address and synthetic credential in Settings, opens a session, sends from the keyboard and checks the streamed reply. The other two tests cover demo task/log selection and a todo draft across rotation. Set `APPLE_CHECK_RESULTS` to a fresh directory to retain the per-device xcresults and simulator capability inventory. The manual workflow preserves these for three days.
+Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script builds the iOS 18+ app against SDK 27.1 and runs the native flow on an iPhone 17 (runtime 27.0) and iPhone Duo (runtime 27.1). It creates disposable simulators, installs a short-lived test CA in each, and starts a loopback-only HTTPS peer. The chat test enters the address and synthetic credential in Settings, opens a session, sends from the keyboard and checks the streamed reply. The suite also exercises session controls and demo task/todo rotation. Set `APPLE_CHECK_RESULTS` to a fresh directory to retain the per-device xcresults and simulator capability inventory. The manual workflow preserves these for three days.
+
+## Next simulator batch
+
+Run all five UI cases on iPhone 17 (iOS 27.0) and iPhone Duo (iOS 27.1) with Xcode and SDK 27.1. The release device build is unsigned. The simulator tests use local signing so the app can access its Keychain.
+
+| XCTest | Evidence to collect per simulator |
+| --- | --- |
+| `testConnectAndChatOverHTTPS` | Connect through Settings, verify a streamed reply, terminate and relaunch, then send successfully with the restored profile and token. |
+| `testModelUsageAndCompactPreserveDraft` | Open Session information with a draft, choose Harbor and 1M, read back the model, then compact. The synthetic peer's reported context falls from 25% to 5% and the draft survives. |
+| `testControlActionsDisabledDuringReply` | Open a busy session. Model selection, the context toggle and compact are disabled. |
+| `testSelectedTaskLogsSurviveRotation` | The selected task log survives rotation. |
+| `testCreateAndCompleteTodo` | A todo draft survives rotation and the todo can be completed. |
+
+The HTTPS peer uses synthetic values. A compact acknowledgment means the request was accepted. Window size and percentage come from a separate server reading. Record physical hinge transitions independently in Device Hub.
 
 A rotation test covers orientation only. Use Device Hub’s actual three hinge controls for fold acceptance. Check iPad multiwindow, split-screen and keyboard navigation independently. A macOS build needs its own target and window/keyboard acceptance.
 

@@ -3,7 +3,9 @@ import SwiftUI
 struct SessionInfoView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
-    let busy: Bool
+    @Binding var sending: Bool
+    @Binding var streamBusy: Bool?
+    private var busy: Bool { sending || streamBusy == true }
     @Binding var compactPending: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var usage: ChatUsage?
@@ -87,6 +89,7 @@ struct SessionInfoView: View {
                     }
                     ForEach(choices) { Text(verbatim: $0.label).tag($0.id) }
                 }
+                .pickerStyle(.menu)
                 .accessibilityIdentifier("session-model-picker")
                 .disabled(blocked)
                 .onChange(of: choice.base) { _, base in
@@ -99,6 +102,10 @@ struct SessionInfoView: View {
                 }
                 if catalog.choices.isEmpty { Text("The server returned no model choices.").font(.footnote) }
                 LabeledContent("Current", value: currentModelLabel(state, catalog))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Current model")
+                    .accessibilityValue(currentModelLabel(state, catalog))
+                    .accessibilityIdentifier("session-model-current")
                 Button(state.running ? "Apply model" : "Save for next resume") { confirmingModel = true }
                     .disabled(blocked || choice.value == (state.model ?? "") || (!state.running && state.runner != "sdk"))
                     .accessibilityIdentifier("session-model-apply")

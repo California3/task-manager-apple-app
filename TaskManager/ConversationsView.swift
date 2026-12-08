@@ -248,7 +248,10 @@ private struct TranscriptView: View {
                 }
             } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
         }
-        .sheet(isPresented: $showInfo) { SessionInfoView(api: api, conversation: conversation, busy: sending || streamBusy == true, compactPending: $compactPending) }
+        .sheet(isPresented: $showInfo) {
+            SessionInfoView(api: api, conversation: conversation, sending: $sending,
+                            streamBusy: $streamBusy, compactPending: $compactPending)
+        }
         .confirmationDialog(forkPoint == nil ? "Fork conversation?" : "Fork through this message?",
                             isPresented: $confirmFork, titleVisibility: .visible) {
             Button("Create fork") {

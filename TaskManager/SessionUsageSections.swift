@@ -14,6 +14,9 @@ struct SessionUsageSections: View {
                 if let context, let fraction = context.fractionUsed, let used = context.used, let capacity = context.capacity {
                     let percent = fraction.formatted(.percent.precision(.fractionLength(0...1)))
                     LabeledContent("Context used", value: percent)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("Context used")
+                        .accessibilityValue(percent)
                         .accessibilityIdentifier("session-context-used")
                     ProgressView(value: fraction).accessibilityHidden(true)
                     Text("\(used.formatted()) of \(capacity.formatted()) tokens").font(.subheadline)

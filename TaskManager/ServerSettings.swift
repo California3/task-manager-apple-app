@@ -108,6 +108,7 @@ struct ServerSettings: View {
                 .disabled(testing)
                 if let error {
                     Text(error).foregroundStyle(.red)
+                        .accessibilityIdentifier("server-connection-error")
                 }
                 Section {
                     Button {
