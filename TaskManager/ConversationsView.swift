@@ -5,6 +5,7 @@ struct ConversationsView: View {
     let settings: () -> Void
     @State private var sessions: [Conversation] = []
     @Binding var selected: String?
+    @Binding var readingAnchors: [String: String]
     @Binding var drafts: [String: String]
     @State private var search = ""
     @State private var loading = true
@@ -77,6 +78,7 @@ struct ConversationsView: View {
                     let sid = conversation.id
                     TranscriptView(
                         api: api, conversation: conversation,
+                        readingAnchor: Binding(get: { readingAnchors[sid] }, set: { readingAnchors[sid] = $0 }),
                         draft: Binding(get: { drafts[sid] ?? "" }, set: { drafts[sid] = $0 }),
                         openFork: { branch in open(branch, select: selected == sid) }
                     )
@@ -86,6 +88,7 @@ struct ConversationsView: View {
                 ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
             }
         }
+        .navigationSplitViewStyle(.balanced)
         .sheet(item: $editor) { mode in
             ConversationEditor(mode: mode) { title in
                 switch mode {
@@ -154,13 +157,17 @@ private enum ConversationPanel: String, Identifiable {
 private struct TranscriptView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
+    @Binding var readingAnchor: String?
     @Binding var draft: String
     let openFork: (Conversation) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visibleTurn: String?
     @FocusState private var composerFocused: Bool
     @State private var panel: ConversationPanel?
     @State private var pins = SessionPins()
     @State private var pendingReveal: String?
     @State private var revealID: String?
+    @State private var restoringPosition = false
     @State private var focusedMessage: String?
     @State private var confirmFork = false
     @State private var forkPoint: ChatEvent?
@@ -187,16 +194,7 @@ private struct TranscriptView: View {
                     if !history.loaded && streamError == nil { ProgressView("Loading conversation") }
                     if history.loaded && history.turns.isEmpty { Text("No text messages yet").foregroundStyle(.secondary) }
                     ForEach(history.turns) { turn in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(turn.role == "user" ? "You" : "Assistant")
-                                if pins.ids.contains(turn.id) {
-                                    Label("Pinned", systemImage: "pin.fill").foregroundStyle(.tint)
-                                }
-                            }.font(.caption.bold()).foregroundStyle(.secondary)
-                            Text(verbatim: turn.text).textSelection(.enabled)
-                        }
-                        .accessibilityElement(children: .combine)
+                        ChatBubble(turn: turn, pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id)
                         .contextMenu {
                             if let uuid = turn.uuid, !uuid.isEmpty {
                                 Button("Fork through this message", systemImage: "arrow.triangle.branch") {
@@ -214,20 +212,36 @@ private struct TranscriptView: View {
                             }
                         }
                         .accessibilityIdentifier("chat-turn-" + turn.id)
-                        .padding(.vertical, 2)
-                        .background(focusedMessage == turn.id ? Color.accentColor.opacity(0.12) : Color.clear)
                         .id(turn.id)
                     }
                     Color.clear.frame(height: 1).id("chat-bottom")
-                }.padding()
+                }
+                .scrollTargetLayout()
+                .padding()
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollPosition(id: $visibleTurn, anchor: .top)
+            .onChange(of: visibleTurn) { _, turn in
+                if history.loaded, revealID == nil, !followsLatest, let turn, turn != "chat-bottom" {
+                    readingAnchor = turn
+                }
             }
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.visibleRect.maxY >= geometry.contentSize.height - 60
-            } action: { _, nearBottom in followsLatest = nearBottom }
-            .onChange(of: history.turns.last) { _, _ in
-                if followsLatest && revealID == nil { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            } action: { _, nearBottom in
+                followsLatest = nearBottom
+                if nearBottom && history.loaded && revealID == nil { readingAnchor = nil }
+            }
+            .defaultScrollAnchor(followsLatest ? .bottom : nil, for: .sizeChanges)
+            .onChange(of: history.turns.last?.id) { previous, _ in
+                if followsLatest && revealID == nil {
+                    withAnimation(reduceMotion || previous == nil ? nil : .easeOut(duration: 0.18)) {
+                        proxy.scrollTo("chat-bottom", anchor: .bottom)
+                    }
+                }
             }
             .task(id: revealID) {
                 guard let id = revealID else { return }
@@ -236,21 +250,23 @@ private struct TranscriptView: View {
                     let pages = try await history.pagesToReveal(id) { try await api.history(conversation.id, before: $0) }
                     try Task.checkCancellation()
                     for (cursor, page) in pages { history.prepend(page, requested: cursor) }
-                    focusedMessage = id
+                    if !restoringPosition { focusedMessage = id }
                     followsLatest = false
                     await Task.yield()
                     try Task.checkCancellation()
                     proxy.scrollTo(id, anchor: .center)
                 } catch {
-                    if !Task.isCancelled { actionError = error.localizedDescription }
+                    if !Task.isCancelled {
+                        if restoringPosition { readingAnchor = nil } else { actionError = error.localizedDescription }
+                    }
                 }
-                if !Task.isCancelled { revealID = nil }
+                if !Task.isCancelled { revealID = nil; restoringPosition = false }
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading) {
                     if revealID != nil {
                         HStack {
-                            ProgressView("Finding pinned message")
+                            ProgressView(restoringPosition ? "Restoring reading position" : "Finding pinned message")
                             Button("Cancel") { revealID = nil }
                         }
                     }
@@ -264,18 +280,37 @@ private struct TranscriptView: View {
                         }
                     }
                     if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
-                        HStack(alignment: .bottom) {
+                        HStack(alignment: .bottom, spacing: 8) {
+                            Menu {
+                                Button("Model and usage", systemImage: "slider.horizontal.3") {
+                                    composerFocused = false
+                                    panel = .information
+                                }
+                                Button("Session activity", systemImage: "list.bullet.rectangle") {
+                                    composerFocused = false
+                                    panel = .activity
+                                }
+                            } label: {
+                                Image(systemName: "plus").frame(width: 44, height: 44)
+                            }.accessibilityLabel("Composer tools")
                             TextField("Message", text: $draft, axis: .vertical)
                                 .focused($composerFocused)
                                 .accessibilityIdentifier("chat-composer")
-                                .lineLimit(1...6).textFieldStyle(.roundedBorder)
+                                .lineLimit(1...6).textFieldStyle(.plain).padding(.vertical, 11)
                             ChatSendButton { Task { await send() } }
                                 .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
+                        .padding(.horizontal, 4).padding(.vertical, 3)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 25, style: .continuous))
+                        .overlay { RoundedRectangle(cornerRadius: 25).strokeBorder(.quaternary) }
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
                     }
-                }.padding(.horizontal).padding(.vertical, 8).background(.bar)
+                }
+                .padding(.horizontal).padding(.vertical, 6)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
+                .background(.bar)
             }
         }
         .navigationTitle(conversation.displayTitle)
@@ -307,6 +342,7 @@ private struct TranscriptView: View {
             if let target = pendingReveal {
                 pendingReveal = nil
                 actionError = nil
+                restoringPosition = false
                 revealID = target
             }
         }) { sheet in
@@ -366,8 +402,10 @@ private struct TranscriptView: View {
     @MainActor private func connect() async {
         streamBusy = nil
         streamError = nil
+        let restore = !history.loaded ? readingAnchor : nil
         do {
             try await refreshHistory()
+            if let restore { restoringPosition = true; revealID = restore }
             let bytes = try await api.live(conversation.id)
             try await refreshHistory()
             for try await line in bytes.lines where line.hasPrefix("data:") {

@@ -16,6 +16,7 @@ private struct AppWindow: View {
     @State private var showingDemo = false
     @State private var showingSettings = false
     @State private var selections: [URL: String] = [:]
+    @State private var readingAnchors: [URL: [String: String]] = [:]
     @State private var drafts: [URL: [String: String]] = [:]
     @State private var workspaceID = UUID()
 
@@ -30,6 +31,7 @@ private struct AppWindow: View {
                                     api: api,
                                     settings: { showingSettings = true },
                                     selected: Binding(get: { selections[api.baseURL] }, set: { selections[api.baseURL] = $0 }),
+                                    readingAnchors: Binding(get: { readingAnchors[api.baseURL] ?? [:] }, set: { readingAnchors[api.baseURL] = $0 }),
                                     drafts: Binding(get: { drafts[api.baseURL] ?? [:] }, set: { drafts[api.baseURL] = $0 })
                                 )
                             }
