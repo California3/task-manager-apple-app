@@ -23,6 +23,7 @@ struct ChatPage: Decodable {
 struct ChatFrame: Decodable {
     let type: String
     let events: [ChatEvent]?
+    let busy: Bool?
 }
 
 struct ChatEvent: Decodable, Identifiable, Equatable {
@@ -142,5 +143,80 @@ struct ConversationHistory {
             pages.append(current)
         }
         return pages.reversed()
+    }
+}
+
+struct SessionControlState: Decodable {
+    let id: String
+    let runner: String
+    let model: String?
+    let running: Bool
+    let replying: Bool
+    let locked: Bool
+}
+
+enum SessionControlError: LocalizedError {
+    case busy, changed, locked, stopped
+
+    var errorDescription: String? {
+        switch self {
+        case .busy: return "Wait for the current reply to finish."
+        case .changed: return "Session settings changed. Refresh before trying again."
+        case .locked: return "This conversation is locked."
+        case .stopped: return "Resume this session before using this control."
+        }
+    }
+}
+
+struct RunnerControls: Decodable {
+    struct Feature: Decodable {
+        let status: String?
+        let mode: String?
+        var supported: Bool {
+            guard let status else { return false }
+            return ["native", "tm_emulated", "adapter_emulated"].contains(status) && mode != "unsupported"
+        }
+    }
+
+    let id: String
+    let transport: String
+    let available: Bool?
+    let features: [String: Feature]?
+    let capabilities: [String: Feature]?
+
+    func supports(_ name: String) -> Bool {
+        transport == "headless-ndjson" && available != false &&
+            (features?[name] ?? capabilities?[name])?.supported == true
+    }
+}
+
+struct SessionModelChoice: Equatable {
+    var base: String
+    var extended: Bool
+
+    init(_ model: String) {
+        extended = model.lowercased().hasSuffix("[1m]")
+        base = extended ? String(model.dropLast(4)) : model
+    }
+
+    var value: String { base.isEmpty || !extended ? base : base + "[1m]" }
+}
+
+struct SessionModelCatalog: Decodable {
+    struct Provider: Decodable {
+        let models: [ChatModel]
+    }
+    let providers: [Provider]
+    let supports1M: Bool?
+    let configuredDefault: String?
+
+    var choices: [ChatModel] {
+        var seen: Set<String> = []
+        return providers.flatMap(\.models).compactMap { item in
+            let base = SessionModelChoice(item.model).base
+            guard !base.isEmpty, seen.insert(base).inserted else { return nil }
+            let label = SessionModelChoice(item.label).base.trimmingCharacters(in: .whitespaces)
+            return ChatModel(model: base, label: label.isEmpty ? base : label)
+        }
     }
 }

@@ -5,12 +5,13 @@ import FoundationNetworking
 
 /// Intercepts requests inside URLSession. The checks never connect to a host.
 private final class Interceptor: URLProtocol {
-    static var respond: (URLRequest) throws -> (Int, Data) = { _ in throw Check.failed("unexpected request") }
+    static var pending: [(URLRequest) throws -> (Int, Data)] = []
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         do {
-            let (status, data) = try Self.respond(request)
+            guard !Self.pending.isEmpty else { throw Check.failed("unexpected request") }
+            let (status, data) = try Self.pending.removeFirst()(request)
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
                                            headerFields: ["Content-Type": "application/json"])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -56,7 +57,7 @@ struct SessionRequests {
         let row = #"{"id":"session-1","title":"Example","runner":"sdk","starred":false}"#
         func expect(_ verb: String, _ path: String, body: [String: AnyHashable]? = nil,
                     query: [String: String] = [:], status: Int = 200, reply: String) {
-            Interceptor.respond = { request in
+            Interceptor.pending.append { request in
                 let url = try URLComponents(url: request.url!, resolvingAgainstBaseURL: false).unwrap()
                 try check(url.host == "example.invalid" && url.percentEncodedPath == "/work/api/claudes" + path, "URL scope")
                 try check(url.queryItems?.count ?? 0 == query.count, "query count")
@@ -105,6 +106,43 @@ struct SessionRequests {
             _ = try await api.fork(sid)
             throw Check.failed("source returned as fork")
         } catch TaskManagerAPI.Failure.invalidResponse {}
+        func stateRow(model: String = "orbit", running: Bool = true, replying: Bool = false,
+                      id: String = "session-1", locked: Bool = false) -> String {
+            #"{"id":"\#(id)","model":"\#(model)","runner":"sdk","running":\#(running),"replying":\#(replying),"locked":\#(locked)}"#
+        }
+        func expectState(_ row: String) { expect("GET", "/session-1", reply: row) }
+        expectState(stateRow())
+        let original = try await api.sessionState(sid, runner: "sdk")
+        expect("GET", "/runners/sdk", reply: #"{"id":"sdk","transport":"headless-ndjson","features":{"model_set":{"status":"native"},"compact":{"status":"unsupported"}}}"#)
+        let controls = try await api.controls(for: "sdk")
+        try check(controls.supports("model_set") && !controls.supports("compact") && !controls.supports("absent"), "feature gates")
+        expect("GET", "/runner-models/sdk", query: ["sid":sid], reply: #"{"providers":[{"models":[{"model":"orbit","label":"Orbit"},{"model":"orbit[1m]","label":"Orbit [1m]"}]}],"supports_1m":true}"#)
+        let catalog = try await api.modelCatalog(for: original)
+        try check(catalog.supports1M == true && catalog.choices.map(\.id) == ["orbit"], "session catalog")
+        var choice = SessionModelChoice("orbit[1M]")
+        try check(choice.base == "orbit" && choice.value == "orbit[1m]", "extended selection")
+        choice.base = ""
+        try check(choice.value == "", "runner default has no context suffix")
+        expectState(stateRow())
+        expect("POST", "/session-1/sdk/set-model", body: ["model":"orbit[1m]"], reply: #"{"ok":true}"#)
+        try await api.changeModel(to: "orbit[1m]", from: original)
+        expectState(stateRow(replying: true))
+        do { try await api.changeModel(to: "", from: original); throw Check.failed("busy model write") }
+        catch SessionControlError.busy {}
+        expectState(stateRow(id: "elsewhere"))
+        do { try await api.changeModel(to: "", from: original); throw Check.failed("cross-session model write") }
+        catch SessionControlError.changed {}
+        expectState(stateRow())
+        expect("POST", "/session-1/sdk/set-model", body: ["model":""], reply: #"{"ok":false,"needs_resume":true}"#)
+        do { try await api.changeModel(to: "", from: original); throw Check.failed("unconfirmed live change") }
+        catch SessionControlError.stopped {}
+        expectState(stateRow(running: false))
+        let stopped = try await api.sessionState(sid, runner: "sdk")
+        expectState(stateRow(running: false))
+        expect("PATCH", "/session-1", body: ["model":""], reply: stateRow(model: "", running: false))
+        try await api.changeModel(to: "", from: stopped)
+        print("PASS session model catalog, 1M, reset, active and stopped sessions, busy and identity guards")
+        try check(Interceptor.pending.isEmpty, "all expected requests consumed")
         try await verifyTranscript()
         print("PASS create, rename, star, unpin, legacy list, pagination, full and message-bound forks, response identity and denied writes")
     }

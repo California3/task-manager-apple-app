@@ -149,17 +149,46 @@ struct TaskManagerAPI {
         return todo.item
     }
 
-    func modelChoices() async throws -> [ChatModel] {
-        struct Models: Decodable { let models: [ChatModel] }
-        let result: Models = try await request(["api", "claudes", "models"])
-        return result.models
+    func sessionState(_ sid: String, runner: String) async throws -> SessionControlState {
+        let state: SessionControlState = try await request(["api", "claudes", sid])
+        guard state.id == sid, state.runner == runner else { throw SessionControlError.changed }
+        return state
     }
 
-    func setModel(_ model: String, in sid: String) async throws {
-        struct Result: Decodable { let ok: Bool }
-        let result: Result = try await request(["api", "claudes", sid, "sdk", "set-model"],
-                                               body: JSONEncoder().encode(["model": model]))
-        guard result.ok else { throw ChatFailure.resume }
+    func controls(for runner: String) async throws -> RunnerControls {
+        let descriptor: RunnerControls = try await request(["api", "claudes", "runners", runner])
+        guard descriptor.id == runner else { throw Failure.invalidResponse }
+        return descriptor
+    }
+
+    func modelCatalog(for state: SessionControlState) async throws -> SessionModelCatalog {
+        try await request(["api", "claudes", "runner-models", state.runner], query: [.init(name: "sid", value: state.id)])
+    }
+
+    private func checkControlState(_ previous: SessionControlState) async throws {
+        let current = try await sessionState(previous.id, runner: previous.runner)
+        guard !current.locked else { throw SessionControlError.locked }
+        guard !current.replying else { throw SessionControlError.busy }
+        guard current.running == previous.running, current.model == previous.model else {
+            throw SessionControlError.changed
+        }
+        try Task.checkCancellation()
+    }
+
+    func changeModel(to model: String, from previous: SessionControlState) async throws {
+        try await checkControlState(previous)
+        let payload = try JSONEncoder().encode(["model": model])
+        if previous.running {
+            struct Reply: Decodable { let ok: Bool }
+            let reply: Reply = try await request(["api", "claudes", previous.id, "sdk", "set-model"], body: payload)
+            guard reply.ok else { throw SessionControlError.stopped }
+        } else {
+            guard previous.runner == "sdk" else { throw SessionControlError.stopped }
+            let saved: SessionControlState = try await request(["api", "claudes", previous.id], method: "PATCH", body: payload)
+            guard saved.id == previous.id, saved.runner == previous.runner, (saved.model ?? "") == model else {
+                throw Failure.invalidResponse
+            }
+        }
     }
 
     func nativeTasks(_ sid: String) async throws -> [AgentTask] {

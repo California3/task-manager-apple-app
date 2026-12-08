@@ -3,6 +3,7 @@ import SwiftUI
 struct SessionInfoView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
+    let busy: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var usage: ChatUsage?
     @State private var context: ChatContext?
@@ -10,17 +11,29 @@ struct SessionInfoView: View {
     @State private var pinRevision = UUID()
     @State private var pins: [ChatPin] = []
     @State private var errors: [String] = []
-    @State private var models: [ChatModel] = []
     @State private var tasks: [AgentTask] = []
-    @State private var modelChoice: String?
-    @State private var modelNotice: String?
-    @State private var changingModel = false
+    @State private var state: SessionControlState?
+    @State private var controls: RunnerControls?
+    @State private var catalog: SessionModelCatalog?
+    @State private var choice = SessionModelChoice("")
+    @State private var confirmingModel = false
+    @State private var writing = false
+    @State private var loadingControls = true
+    @State private var notice: String?
+    @State private var controlError: String?
+    @State private var loadRevision = UUID()
+
+    private var blocked: Bool {
+        loadingControls || writing || busy || state?.replying != false || state?.locked != false
+    }
+
     @State private var loading = true
 
     var body: some View {
         NavigationStack {
             List {
                 if loading { ProgressView("Loading session information") }
+                controlSections
                 Section("Usage") {
                     if let tokens = usage?.totalTokens { LabeledContent("Tokens", value: tokens.formatted()) }
                     if let cost = usage?.costUsd {
@@ -33,19 +46,6 @@ struct SessionInfoView: View {
                         LabeledContent("Context used", value: (percent / 100).formatted(.percent.precision(.fractionLength(0...1))))
                     }
                     if !loading, usage?.totalTokens == nil, context == nil { Text("Usage unavailable").foregroundStyle(.secondary) }
-                }
-                if conversation.runner == "sdk", !models.isEmpty {
-                    Section("Model") {
-                        Menu("Change model") {
-                            ForEach(models) { choice in
-                                Button(choice.label) { modelChoice = choice.model }
-                                if ["opus", "sonnet"].contains(where: { choice.model.lowercased().contains($0) }) {
-                                    Button(choice.label + " (1M)") { modelChoice = choice.model + "[1m]" }
-                                }
-                            }
-                        }.disabled(changingModel)
-                        if let modelNotice { Text(modelNotice).font(.footnote) }
-                    }
                 }
                 if !tasks.isEmpty {
                     Section("Agent tasks") {
@@ -69,24 +69,99 @@ struct SessionInfoView: View {
             }
             .navigationTitle("Session information")
             .toolbar { Button("Done") { dismiss() } }
-            .alert("Change the session model?", isPresented: Binding(
-                get: { modelChoice != nil }, set: { if !$0 { modelChoice = nil } }
-            ), presenting: modelChoice) { model in
-                Button("Change model") {
-                    Task {
-                        changingModel = true
-                        defer { changingModel = false }
-                        do { try await api.setModel(model, in: conversation.id); modelNotice = model }
-                        catch { modelNotice = error.localizedDescription }
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: { model in
-                Text("The server can save this choice and restart the runner when required. Model: " + model)
-            }
             .task { await reload() }
             .refreshable { await reload() }
+            .onChange(of: busy) { _, active in
+                if !active { Task { await loadControls() } }
+            }
         }
+    }
+
+    @ViewBuilder private var controlSections: some View {
+        if let state, let catalog, controls?.supports("model_set") == true {
+            Section("Session model") {
+                Picker("Model", selection: $choice.base) {
+                    Text("Runner default").tag("")
+                    let choices = catalog.choices
+                    if !choice.base.isEmpty && !choices.contains(where: { $0.id == choice.base }) {
+                        Text(verbatim: choice.base).tag(choice.base)
+                    }
+                    ForEach(choices) { Text(verbatim: $0.label).tag($0.id) }
+                }
+                .accessibilityIdentifier("session-model-picker")
+                .disabled(blocked)
+                .onChange(of: choice.base) { _, base in
+                    if base.isEmpty || catalog.supports1M != true { choice.extended = false }
+                }
+                if catalog.supports1M == true {
+                    Toggle("1M context window", isOn: $choice.extended)
+                        .disabled(blocked || choice.base.isEmpty)
+                        .accessibilityIdentifier("session-model-1m")
+                }
+                if catalog.choices.isEmpty { Text("The server returned no model choices.").font(.footnote) }
+                LabeledContent("Current", value: currentModelLabel(state, catalog))
+                Button(state.running ? "Apply model" : "Save for next resume") { confirmingModel = true }
+                    .disabled(blocked || choice.value == (state.model ?? "") || (!state.running && state.runner != "sdk"))
+                    .accessibilityIdentifier("session-model-apply")
+                if state.replying || busy { Text("A reply is in progress.").font(.footnote) }
+            }
+            .confirmationDialog("Change the session model?", isPresented: $confirmingModel, titleVisibility: .visible) {
+                Button("Confirm model change") { Task { await applyModel(state, model: choice.value) } }
+            } message: {
+                Text(state.running ? "The server saves this model for the session and may restart its runner." :
+                        "The server will use this selection the next time the session resumes.")
+            }
+        }
+        if let notice { Text(notice).font(.footnote).accessibilityIdentifier("session-control-notice") }
+        if let controlError {
+            Text(controlError).foregroundStyle(.secondary)
+            Button("Reload session controls") { Task { await loadControls() } }
+                .disabled(writing)
+        }
+    }
+
+    private func currentModelLabel(_ state: SessionControlState, _ catalog: SessionModelCatalog) -> String {
+        if let model = state.model, !model.isEmpty { return model }
+        if let name = catalog.configuredDefault, !name.isEmpty { return "Default · " + name }
+        return "Runner default"
+    }
+
+    @MainActor private func loadControls() async {
+        guard !writing, let runner = conversation.runner else { return }
+        loadingControls = true
+        let revision = UUID()
+        loadRevision = revision
+        controlError = nil
+        do {
+            async let stateRequest = api.sessionState(conversation.id, runner: runner)
+            async let descriptorRequest = api.controls(for: runner)
+            let (snapshot, descriptor) = try await (stateRequest, descriptorRequest)
+            let options = descriptor.supports("model_set") ? try await api.modelCatalog(for: snapshot) : nil
+            try Task.checkCancellation()
+            guard loadRevision == revision else { return }
+            let updateChoice = state?.model != snapshot.model || state == nil
+            state = snapshot
+            controls = descriptor
+            catalog = options
+            if updateChoice { choice = SessionModelChoice(snapshot.model ?? "") }
+        } catch {
+            guard !Task.isCancelled, loadRevision == revision else { return }
+            state = nil
+            controlError = error.localizedDescription
+        }
+        loadingControls = false
+    }
+
+    @MainActor private func applyModel(_ snapshot: SessionControlState, model: String) async {
+        guard !blocked else { return }
+        writing = true
+        notice = nil
+        do {
+            try await api.changeModel(to: model, from: snapshot)
+            notice = snapshot.running ? "Model change accepted." : "Model saved for next resume."
+        } catch { notice = error.localizedDescription }
+        writing = false
+        await loadControls()
     }
 
     @MainActor private func unpin(_ pin: ChatPin) async {
@@ -103,9 +178,9 @@ struct SessionInfoView: View {
         loading = true
         errors = []
         defer { loading = false }
+        async let controlRefresh: Void = loadControls()
         do { usage = try await api.usage(conversation.id) } catch { errors.append("Usage: " + error.localizedDescription) }
         if conversation.runner == "sdk" {
-            do { models = try await api.modelChoices() } catch { errors.append("Models: " + error.localizedDescription) }
             do { tasks = try await api.nativeTasks(conversation.id) } catch { errors.append("Tasks: " + error.localizedDescription) }
             do { context = try await api.context(conversation.id) } catch { errors.append("Context: " + error.localizedDescription) }
         }
@@ -115,5 +190,6 @@ struct SessionInfoView: View {
             let result = try await api.pins(conversation.id)
             if pinRevision == revision { pins = result }
         } catch { errors.append("Pins: " + error.localizedDescription) }
+        await controlRefresh
     }
 }
