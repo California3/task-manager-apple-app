@@ -147,7 +147,7 @@ struct ConversationsView: View {
 }
 
 private enum ConversationPanel: String, Identifiable {
-    case information, pins
+    case information, pins, activity
     var id: Self { self }
 }
 
@@ -286,6 +286,10 @@ private struct TranscriptView: View {
                     composerFocused = false
                     panel = .information
                 }
+                Button("Session activity", systemImage: "list.bullet.rectangle") {
+                    composerFocused = false
+                    panel = .activity
+                }
                 Button("Pinned messages", systemImage: "pin") {
                     composerFocused = false
                     panel = .pins
@@ -310,6 +314,11 @@ private struct TranscriptView: View {
             case .information:
                 SessionInfoView(api: api, conversation: conversation, pins: pins, revealPin: revealPin,
                                 sending: $sending, streamBusy: $streamBusy, compactPending: $compactPending)
+            case .activity:
+                NavigationStack {
+                    SessionActivityView(api: api, conversation: conversation)
+                        .toolbar { Button("Done") { panel = nil } }
+                }
             case .pins:
                 NavigationStack {
                     PinnedMessagesView(pins: pins, api: api, session: conversation.id, reveal: revealPin)

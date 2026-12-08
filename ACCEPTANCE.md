@@ -24,6 +24,7 @@ Run the UI cases below on iPhone 17 (iOS 27.0) and iPhone Duo (iOS 27.1) with Xc
 | `testConnectAndChatOverHTTPS` | Connect through Settings, verify a streamed reply, terminate and relaunch, then send successfully with the restored profile and token. |
 | `testModelUsageAndCompactPreserveDraft` | Open Session information with a draft, choose Harbor and 1M, read back the model, then compact. The synthetic peer's reported context falls from 25% to 5% and the draft survives. |
 | `testControlActionsDisabledDuringReply` | Open a busy session. Model selection, the context toggle and compact are disabled. |
+| `testInspectSessionActivity` | From a conversation, inspect a completed subagent, a linked background job and its logs, and a native task with truncated output. |
 | `testPinAndRevealOlderMessage` | Pin a turn, revisit an archived pin beyond the loaded page, unpin it from the transcript and verify the other pin remains. |
 | `testSelectedTaskLogsSurviveRotation` | The selected task log survives rotation. |
 | `testCreateAndCompleteTodo` | A todo draft survives rotation and the todo can be completed. |
@@ -35,3 +36,9 @@ A rotation test covers orientation only. Use Device Hub’s actual three hinge c
 For API compatibility, compare the native client's route, verb, payload, response fields, pagination cursor and authentication behavior to the supported backend version. Add independent client tests using synthetic values and run them before checking a disposable deployment. Maintain independent outcomes for mocked client requests, live backend integration and device UI checks.
 
 [Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines) · [Liquid Glass](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass) · [Duo adaptation](https://developer.apple.com/iphone-duo/prepare/) · [Device Hub controls](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub)
+
+## Session activity coverage
+
+The activity screen reads a snapshot on entry and on refresh. The subagent list includes up to 80 recent workers. The background list selects jobs linked to this session from the first 500 unarchived background jobs returned by the server. The task index supplies no per-session cursor. Native tasks require a runner advertising task support. Captured output is requested only for a task with recorded output.
+
+Device acceptance still needs VoiceOver traversal of all three sections, large text, a backend change with matching session IDs, and a Duo posture change while reading a task. Worker commands, transfers of control, native task interruption, live activity updates and workspace-wide pin browsing remain separate from this release.

@@ -231,11 +231,12 @@ private struct StatusLabel: View {
     }
 }
 
-private struct WorkDetail: View {
+struct WorkDetail: View {
     let summary: WorkItem
     let api: TaskManagerAPI?
     let initialLogs: [TaskLog]
-    let markDone: @MainActor () async throws -> WorkItem
+    var parentSession: String? = nil
+    var markDone: (@MainActor () async throws -> WorkItem)? = nil
 
     @State private var detail: WorkItem?
     @State private var logs: [TaskLog]?
@@ -300,7 +301,7 @@ private struct WorkDetail: View {
                     Text("Recent logs")
                 }
             }
-            if item.id.kind == .todos, item.status != "done" {
+            if item.id.kind == .todos, item.status != "done", markDone != nil {
                 Section {
                     Button("Mark Done", systemImage: "checkmark.circle") { confirmDone = true }
                         .disabled(saving)
@@ -336,7 +337,9 @@ private struct WorkDetail: View {
             return
         }
         do {
-            let result = try await api.detail(summary.id)
+            let result: WorkItem
+            if let parentSession { result = try await api.backgroundDetail(summary.id, session: parentSession) }
+            else { result = try await api.detail(summary.id) }
             guard !Task.isCancelled, lastLoad == loadID else { return }
             detail = result
             if summary.id.kind == .tasks {
@@ -347,12 +350,13 @@ private struct WorkDetail: View {
             error = nil
         } catch {
             guard !Task.isCancelled, lastLoad == loadID else { return }
+            if parentSession != nil { detail = nil; logs = nil }
             self.error = error.localizedDescription
         }
     }
 
     @MainActor private func complete() async {
-        guard !saving else { return }
+        guard !saving, let markDone else { return }
         saving = true
         defer { saving = false }
         do {

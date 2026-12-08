@@ -181,6 +181,30 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testInspectSessionActivity() throws {
+        let app = try openChat()
+        app.buttons["Conversation actions"].tap()
+        app.buttons["Session activity"].tap()
+        func openRow(_ title: String) {
+            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            if !row.isHittable { app.swipeUp() }
+            row.tap()
+        }
+        openRow("Review draft")
+        XCTAssertTrue(app.staticTexts["Two notes reviewed"].waitForExistence(timeout: 8))
+        app.navigationBars.buttons["Session activity"].tap()
+        openRow("Index sample notes")
+        let log = app.staticTexts["Indexed two notes"]
+        if !log.isHittable { app.swipeUp() }
+        XCTAssertTrue(log.waitForExistence(timeout: 8))
+        app.navigationBars.buttons["Session activity"].tap()
+        openRow("Check note links")
+        XCTAssertTrue(app.staticTexts["Both links resolved."].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Showing partial output"].exists)
+    }
+
+    @MainActor
     func testSelectedTaskLogsSurviveRotation() {
         let app = openDemo()
         defer { XCUIDevice.shared.orientation = .portrait }

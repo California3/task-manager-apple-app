@@ -133,11 +133,36 @@ struct ChatModel: Decodable, Identifiable {
     var id: String { model }
 }
 
+struct SessionWorker: Decodable, Identifiable {
+    let id: Int
+    let parentSid: String
+    let title: String?
+    let status: String
+    let runner: String?
+    let promptPreview: String?
+    let finalSummary: String?
+    let error: String?
+    var displayTitle: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent #\(id)" }
+}
+
 struct AgentTask: Decodable, Identifiable {
+    struct Usage: Decodable { let toolUses: Int? }
     let taskId: String
     let description: String?
+    let taskType: String?
     let status: String?
+    let usage: Usage?
+    let outputFile: String?
     var id: String { taskId }
+    var displayTitle: String { [description, taskType].compactMap { $0 }.first { !$0.isEmpty } ?? id }
+    var hasOutput: Bool { outputFile?.isEmpty == false }
+}
+
+struct NativeTaskOutput: Decodable {
+    let ok: Bool
+    let taskId: String
+    let content: String
+    let truncated: Bool
 }
 
 /// Keeps the order established by the history endpoint while accepting replayed live events.

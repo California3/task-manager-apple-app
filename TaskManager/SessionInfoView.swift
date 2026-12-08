@@ -16,8 +16,6 @@ struct SessionInfoView: View {
     @State private var loadingUsage = true
     @State private var usageError: String?
     @State private var contextError: String?
-    @State private var errors: [String] = []
-    @State private var tasks: [AgentTask] = []
     @State private var state: SessionControlState?
     @State private var controls: RunnerControls?
     @State private var catalog: SessionModelCatalog?
@@ -43,17 +41,12 @@ struct SessionInfoView: View {
                 controlSections
                 SessionUsageSections(usage: usage, context: context, showsContext: controls?.supports("context_usage") == true,
                                      loading: loadingUsage, usageError: usageError, contextError: contextError)
-                if !tasks.isEmpty {
-                    Section("Agent tasks") {
-                        ForEach(tasks) { task in
-                            LabeledContent(task.description ?? task.taskId, value: task.status ?? "Unknown")
-                        }
-                    }
-                }
+                NavigationLink {
+                    SessionActivityView(api: api, conversation: conversation)
+                } label: { Label("Session activity", systemImage: "list.bullet.rectangle") }
                 NavigationLink {
                     PinnedMessagesView(pins: pins, api: api, session: conversation.id, reveal: revealPin)
                 } label: { Label("Pinned messages", systemImage: "pin") }
-                ForEach(errors.indices, id: \.self) { Text(errors[$0]).foregroundStyle(.secondary) }
             }
             .navigationTitle("Session information")
             .toolbar { Button("Done") { dismiss() }.disabled(writing) }
@@ -241,13 +234,8 @@ struct SessionInfoView: View {
 
     @MainActor private func reload() async {
         loading = true
-        errors = []
         defer { loading = false }
-        async let controlRefresh: Void = loadControls()
-        if conversation.runner == "sdk" {
-            do { tasks = try await api.nativeTasks(conversation.id) } catch { errors.append("Tasks: " + error.localizedDescription) }
-        }
-        await controlRefresh
+        await loadControls()
         await refreshUsage()
     }
 }

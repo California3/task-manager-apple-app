@@ -64,14 +64,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.server.instances[instance], path.split("/"), parse_qs(url.query), instance
 
     def do_GET(self):
-        chats, path, query, _ = self.route()
+        chats, path, query, instance = self.route()
         if path == ["health"]:
             return self.reply(200, {"ok": True, "known_statuses": []})
+        if path[0] == "tasks":
+            rows = [{"id": "job-" + sid, "type": "bg-runner", "metadata": {"parent_sid": sid},
+                     "name": "Index sample notes" if sid == "sample" else "Other work", "status": "running",
+                     "updated_at": 100, "progress": 40} for sid in ("sample", "working")]
+            if path == ["tasks"] and query == {"type": ["bg-runner"], "archived": ["hide"], "limit": ["500"]}:
+                return self.reply(200, {"tasks": rows})
+            if len(path) == 2:
+                return self.reply(200, next((row for row in rows if row["id"] == path[1]), {}))
+            if path == ["tasks", "job-sample", "logs"] and query == {"tail": ["100"]}:
+                return self.reply(200, {"logs": [{"id": 1, "level": "info", "content": "Indexed two notes", "ts": 101}]})
+            return self.reply(404, {})
         if path == ["claudes"]:
             return self.reply(200, {"sessions": [chat.state() for chat in chats.values()]})
         if path in (["claudes", "runners", "sdk"], ["claudes", "runners", "codex"]):
             return self.reply(200, {"id": path[-1], "transport": "headless-ndjson", "features":
-                {key: {"status": "native"} for key in ("compact", "model_set", "context_usage")}})
+                {key: {"status": "native"} for key in (("compact", "model_set", "context_usage", "tasks") if path[-1] == "sdk" else ("model_set",))}})
         catalog_session = chats.get(query.get("sid", [""])[0])
         if catalog_session and path == ["claudes", "runner-models", catalog_session.runner]:
             return self.reply(200, {"configured_default": "orbit", "supports_1m": catalog_session.runner == "sdk", "providers": [
@@ -99,8 +110,19 @@ class Handler(BaseHTTPRequestHandler):
                 value = {"ok": True, "data": {"totalTokens": chat.used, "maxTokens": 1000}}
             elif action == "pins":
                 value = {"pins": list(chat.pins.values())}
+            elif action == "subagents" and query == {"include_done": ["true"], "limit": ["80"]}:
+                title = "Blue worker" if instance == "/blue" else "Review draft"
+                value = {"subagents": [{"id": 7, "parent_sid": chat.sid, "title": title, "status": "completed",
+                                        "runner": "sdk", "final_summary": "Two notes reviewed"},
+                                       {"id": 8, "parent_sid": "unrelated", "title": "Foreign worker", "status": "running"}]}
             elif action == "sdk/tasks":
-                value = {"tasks": []}
+                value = {"ok": True, "tasks": [{"task_id": "note-check", "description": "Check note links",
+                                                 "task_type": "monitor", "status": "running", "output_file": "sample.out",
+                                                 "usage": {"tool_uses": 3}}] if chat.sid == "sample" else []}
+            elif action == "sdk/tasks/note-check/output" and chat.sid == "sample":
+                value = {"ok": True, "task_id": "note-check", "content": "Both links resolved.", "truncated": True}
+            elif action == "sdk/tasks/mismatch/output":
+                value = {"ok": True, "task_id": "different", "content": "Wrong task", "truncated": False}
             else:
                 return self.reply(404, {})
             self.reply(200, value)

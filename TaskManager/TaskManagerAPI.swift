@@ -199,9 +199,38 @@ struct TaskManagerAPI {
         try await send("/compact", to: snapshot.id)
     }
 
+    func subagents(_ sid: String) async throws -> [SessionWorker] {
+        struct Result: Decodable { let subagents: [SessionWorker] }
+        let result: Result = try await request(["api", "claudes", sid, "subagents"],
+                                               query: [.init(name: "include_done", value: "true"), .init(name: "limit", value: "80")])
+        return result.subagents.filter { $0.parentSid == sid }
+    }
+
+    func backgroundTasks(_ sid: String) async throws -> [WorkItem] {
+        struct Result: Decodable { let tasks: [ScopedTaskRow] }
+        let result: Result = try await request(["api", "tasks"], query: [
+            .init(name: "type", value: "bg-runner"), .init(name: "archived", value: "hide"), .init(name: "limit", value: "500")
+        ])
+        return result.tasks.filter { $0.parentSid == sid && $0.task.type == "bg-runner" }.map { $0.task.item }
+    }
+
+    func backgroundDetail(_ id: WorkItem.ID, session: String) async throws -> WorkItem {
+        let row: ScopedTaskRow = try await request(["api", "tasks", id.value])
+        guard id.kind == .tasks, row.task.id == id.value, row.task.type == "bg-runner",
+              row.parentSid == session else { throw Failure.invalidResponse }
+        return row.task.item
+    }
+
+    func taskOutput(_ id: String, session: String) async throws -> NativeTaskOutput {
+        let result: NativeTaskOutput = try await request(["api", "claudes", session, "sdk", "tasks", id, "output"])
+        guard result.ok, result.taskId == id else { throw Failure.invalidResponse }
+        return result
+    }
+
     func nativeTasks(_ sid: String) async throws -> [AgentTask] {
-        struct Result: Decodable { let tasks: [AgentTask] }
+        struct Result: Decodable { let ok: Bool?; let tasks: [AgentTask] }
         let result: Result = try await request(["api", "claudes", sid, "sdk", "tasks"])
+        guard result.ok != false else { throw Failure.invalidResponse }
         return result.tasks
     }
 
@@ -354,6 +383,18 @@ struct TaskManagerAPI {
         ) {
             completionHandler(nil)
         }
+    }
+}
+
+private struct ScopedTaskRow: Decodable {
+    struct Metadata: Decodable { let parentSid: String? }
+    enum CodingKeys: String, CodingKey { case metadata }
+    let task: ServerTask
+    let parentSid: String?
+    init(from decoder: Decoder) throws {
+        task = try ServerTask(from: decoder)
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        parentSid = (try? fields.decode(Metadata.self, forKey: .metadata))?.parentSid
     }
 }
 

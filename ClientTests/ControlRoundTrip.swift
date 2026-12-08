@@ -15,6 +15,28 @@ struct ControlRoundTrip {
         try await red.checkConnection()
         try await blue.checkConnection()
         let sid = "sample"
+        let workers = try await red.subagents(sid)
+        try require(workers.count == 1 && workers[0].finalSummary == "Two notes reviewed", "filter worker parent")
+        try require(try await blue.subagents(sid).first?.title == "Blue worker", "worker backend scope")
+        let jobs = try await red.backgroundTasks(sid)
+        guard jobs.count == 1, let job = jobs.first else { throw TestFailure.mismatch("background filtering") }
+        try require(job.id.value == "job-sample", "background identity")
+        try require(try await red.backgroundDetail(job.id, session: sid).progress == 40, "background progress")
+        try require(try await red.logs(job.id).first?.content == "Indexed two notes", "linked job logs")
+        do {
+            _ = try await red.backgroundDetail(job.id, session: "working")
+            throw TestFailure.mismatch("foreign background detail")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
+        let native = try await red.nativeTasks(sid)
+        try require(native.first?.hasOutput == true && native.first?.usage?.toolUses == 3, "native task metadata")
+        let output = try await red.taskOutput("note-check", session: sid)
+        try require(output.truncated && output.content == "Both links resolved.", "linked output with truncation")
+        try require(try await red.nativeTasks("working").isEmpty, "other session native tasks")
+        do {
+            _ = try await red.taskOutput("mismatch", session: sid)
+            throw TestFailure.mismatch("foreign task output")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
+        print("PASS session activity over HTTPS: worker scope, linked jobs and logs, native tasks and output identity")
         let pins = SessionPins()
         await pins.reload(red, session: sid)
         guard let archived = pins.items.first else { throw TestFailure.mismatch("archived pin") }
