@@ -80,8 +80,18 @@ struct SessionRequests {
             _ = try await api.rename(sid, to: "Edited")
             throw Check.failed("denied rename accepted")
         } catch TaskManagerAPI.Failure.http(403) {}
+        let branch = #"{"id":"fork-1","title":"Branch"}"#
+        expect("POST", "/session-1/fork", body: [:], reply: branch)
+        try check(try await api.fork(sid).id == "fork-1", "full fork")
+        expect("POST", "/session-1/fork", body: ["up_to_message_id":"turn-1"], reply: branch)
+        try check(try await api.fork(sid, through: "turn-1").id == "fork-1", "message-bound fork")
+        expect("POST", "/session-1/fork", body: [:], reply: row)
+        do {
+            _ = try await api.fork(sid)
+            throw Check.failed("source returned as fork")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
         try await verifyTranscript()
-        print("PASS create, rename, star, unpin, legacy list, pagination, response identity and denied writes")
+        print("PASS create, rename, star, unpin, legacy list, pagination, full and message-bound forks, response identity and denied writes")
     }
 }
 

@@ -77,7 +77,7 @@ struct ConversationsView: View {
                     TranscriptView(
                         api: api, conversation: conversation,
                         draft: Binding(get: { drafts[sid] ?? "" }, set: { drafts[sid] = $0 }),
-                        openFork: open
+                        openFork: { branch in open(branch, select: selected == sid) }
                     )
                     .id(sid)
                 }
@@ -103,10 +103,11 @@ struct ConversationsView: View {
         .task { await reload() }
     }
 
-    private func open(_ session: Conversation) {
+    private func open(_ session: Conversation, select: Bool = true) {
         listRevision = UUID()
         sessions.removeAll { $0.id == session.id }
         sessions.insert(session, at: 0)
+        guard select else { return }
         search = ""
         starredOnly = false
         selected = session.id
@@ -151,6 +152,7 @@ private struct TranscriptView: View {
     let openFork: (Conversation) -> Void
     @State private var showInfo = false
     @State private var confirmFork = false
+    @State private var forkPoint: ChatEvent?
     @State private var forking = false
     @State private var history = ConversationHistory()
     @State private var fetchingOlder = false
@@ -178,7 +180,11 @@ private struct TranscriptView: View {
                         }
                         .accessibilityElement(children: .combine)
                         .contextMenu {
-                            if turn.uuid != nil {
+                            if let uuid = turn.uuid, !uuid.isEmpty {
+                                Button("Fork through this message", systemImage: "arrow.triangle.branch") {
+                                    forkPoint = turn
+                                    confirmFork = true
+                                }.disabled(forking)
                                 Button("Pin message", systemImage: "pin") {
                                     Task {
                                         do { try await api.pin(turn, in: conversation.id) }
@@ -231,21 +237,32 @@ private struct TranscriptView: View {
             Menu {
                 Button("Session information", systemImage: "info.circle") { showInfo = true }
                 if conversation.locked != true {
-                    Button("Fork conversation", systemImage: "arrow.triangle.branch") { confirmFork = true }
+                    Button("Fork conversation", systemImage: "arrow.triangle.branch") {
+                        forkPoint = nil
+                        confirmFork = true
+                    }
                         .disabled(forking)
                 }
             } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
         }
         .sheet(isPresented: $showInfo) { SessionInfoView(api: api, conversation: conversation) }
-        .confirmationDialog("Fork this conversation?", isPresented: $confirmFork) {
-            Button("Fork") {
+        .confirmationDialog(forkPoint == nil ? "Fork conversation?" : "Fork through this message?",
+                            isPresented: $confirmFork, titleVisibility: .visible) {
+            Button("Create fork") {
+                let boundary = forkPoint?.uuid
                 Task {
                     guard !forking else { return }
                     forking = true
                     defer { forking = false }
-                    do { openFork(try await api.fork(conversation.id)) }
+                    do { openFork(try await api.fork(conversation.id, through: boundary)) }
                     catch { actionError = error.localizedDescription }
                 }
+            }
+        } message: {
+            if let forkPoint {
+                Text("The new conversation will include history through this message: \(String(forkPoint.text.prefix(120)))")
+            } else {
+                Text("The new conversation will include the full history.")
             }
         }
         .task(id: generation) { await connect() }

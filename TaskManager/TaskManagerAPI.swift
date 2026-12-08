@@ -178,8 +178,11 @@ struct TaskManagerAPI {
         return result.data
     }
 
-    func fork(_ sid: String) async throws -> Conversation {
-        try await request(["api", "claudes", sid, "fork"], body: Data("{}".utf8))
+    func fork(_ sid: String, through messageID: String? = nil) async throws -> Conversation {
+        let payload = messageID.map { ["up_to_message_id": $0] } ?? [:]
+        let branch: Conversation = try await request(["api", "claudes", sid, "fork"], body: JSONEncoder().encode(payload))
+        guard !branch.id.isEmpty, branch.id != sid else { throw Failure.invalidResponse }
+        return branch
     }
 
     func pins(_ sid: String) async throws -> [ChatPin] {
