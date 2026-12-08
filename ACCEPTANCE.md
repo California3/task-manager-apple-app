@@ -1,0 +1,20 @@
+# Device and API acceptance
+
+Record the revision, Xcode build, SDK, simulator runtime, device or simulator model, and individual outcomes. Use a disposable, authorized backend for writes. Keep credentials, server addresses and chat contents out of test reports.
+
+| Check | Procedure | Expected result |
+| --- | --- | --- |
+| Standard iPhone | On the narrow display, connect, open a session, type a multiline draft with the keyboard visible, rotate and send. | The intended session stays selected. Send remains reachable, the reply appears once, and the keyboard clears the composer. |
+| Duo hinge | In Device Hub select Closed. Open a session and scroll to an identifiable older turn. Type an unsent draft. Select Partially Open, Open, then Closed without reselecting the session. Record the outcome at each stop. | Session, navigation, reading position and draft survive each display handoff. Controls clear the camera and remain usable when bars become vertical. |
+| Navigation | Create an SDK chat. Rename it, add a star, filter to starred and return. Open another session, then return. | The returned session ID stays selected after creation and rename. The star filter reflects the server response. |
+| Backend isolation | On two disposable backends with the same session ID and different tokens, leave different drafts, switch back, and send. Try a rejected write. | Only the selected server receives its credential and turn. Switching back restores that server’s draft and selection. A denied write shows an error. |
+| Paging and reconnect | Load multiple older pages and scroll away from the bottom. Interrupt the live connection while another client adds more than one page of turns. Reconnect. | The list keeps chronological order and the reading position. Missing turns are recovered, with one row per server UUID. |
+| Pins and actions | Pin a message, inspect the pins, then unpin. On a disposable session, fork and inspect both histories. | Pin removal affects only the selected session. A fork opens its own ID. The source stays available. |
+| Accessibility | With accessibility text sizes, VoiceOver, Reduce Transparency and both appearances, navigate through the list, messages, composer and error recovery. | Controls have intelligible labels. Text stays readable, can wrap, and remains reachable with the keyboard open. |
+| Tasks and todos | In the demo open Build weekly report, inspect progress and logs, then create and complete a todo. Repeat the hinge sequence while composing a todo. | The selected task, its progress and logs, and the unfinished todo survive each transition. |
+
+A rotation test covers orientation only. Use Device Hub’s actual three hinge controls for fold acceptance. Check iPad multiwindow, split-screen and keyboard navigation independently. A macOS build needs its own target and window/keyboard acceptance.
+
+For API compatibility, compare the native client's route, verb, payload, response fields, pagination cursor and authentication behavior to the supported backend version. Add independent client tests using synthetic values and run them before checking a disposable deployment. Maintain independent outcomes for mocked client requests, live backend integration and device UI checks.
+
+[Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines) · [Liquid Glass](https://developer.apple.com/documentation/technologyoverviews/adopting-liquid-glass) · [Duo adaptation](https://developer.apple.com/iphone-duo/prepare/) · [Device Hub controls](https://developer.apple.com/documentation/xcode/interacting-with-your-app-in-device-hub)

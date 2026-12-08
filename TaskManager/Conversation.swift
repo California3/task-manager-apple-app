@@ -1,0 +1,146 @@
+import Foundation
+
+struct Conversation: Decodable, Identifiable {
+    let id: String
+    let title: String
+    let runner: String?
+    let locked: Bool?
+    var starred: Bool?
+    var displayTitle: String { title.isEmpty ? id : title }
+}
+
+enum ChatFailure: LocalizedError {
+    case resume
+    var errorDescription: String? { "The agent did not accept the message. Resume the session and try again." }
+}
+
+struct ChatPage: Decodable {
+    let messages: [ChatEvent]
+    let hasMore: Bool
+    let oldestTs: String?
+}
+
+struct ChatFrame: Decodable {
+    let type: String
+    let events: [ChatEvent]?
+}
+
+struct ChatEvent: Decodable, Identifiable, Equatable {
+    let id: String
+    let uuid: String?
+    let timestamp: String
+    let role: String
+    let text: String
+
+    private enum Keys: String, CodingKey { case uuid, timestamp, type, message }
+    private enum MessageKeys: String, CodingKey { case content }
+    private struct Block: Decodable {
+        let type: String?
+        let text: String?
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        role = (try? fields.decode(String.self, forKey: .type)) ?? ""
+        let message = try? fields.nestedContainer(keyedBy: MessageKeys.self, forKey: .message)
+        if let value = try? message?.decode(String.self, forKey: .content) {
+            text = value
+        } else {
+            let blocks = (try? message?.decode([Block].self, forKey: .content)) ?? []
+            text = blocks.filter { $0.type == "text" }.compactMap(\.text).joined(separator: "\n")
+        }
+        timestamp = (try? fields.decode(String.self, forKey: .timestamp)) ?? ""
+        uuid = try? fields.decode(String.self, forKey: .uuid)
+        id = uuid ?? [timestamp, role, text].joined(separator: "|")
+    }
+
+    var visible: Bool { (role == "user" || role == "assistant") && !text.isEmpty }
+}
+
+struct ChatUsage: Decodable {
+    let totalTokens: Int?
+    let costUsd: Double?
+}
+
+struct ChatContext: Decodable {
+    let totalTokens: Int?
+    let maxTokens: Int?
+    let percentage: Double?
+}
+
+struct ChatPin: Decodable, Identifiable {
+    let uuid: String
+    let preview: String
+    let text: String
+    var id: String { uuid }
+}
+
+struct ChatModel: Decodable, Identifiable {
+    let model: String
+    let label: String
+    var id: String { model }
+}
+
+struct AgentTask: Decodable, Identifiable {
+    let taskId: String
+    let description: String?
+    let status: String?
+    var id: String { taskId }
+}
+
+/// Keeps the order established by the history endpoint while accepting replayed live events.
+struct ConversationHistory {
+    private(set) var turns: [ChatEvent] = []
+    private var indices: [String: Int] = [:]
+    private(set) var before: String?
+    private(set) var loaded = false
+
+    mutating func append(_ events: [ChatEvent]) {
+        for event in events where event.visible {
+            if let index = indices[event.id] {
+                if turns[index] != event { turns[index] = event }
+            } else {
+                indices[event.id] = turns.endIndex
+                turns.append(event)
+            }
+        }
+    }
+
+    mutating func prepend(_ page: ChatPage, requested: String) {
+        guard before == requested else { return }
+        var fresh: Set<String> = []
+        let older = page.messages.filter {
+            $0.visible && indices[$0.id] == nil && fresh.insert($0.id).inserted
+        }
+        if !older.isEmpty {
+            turns.insert(contentsOf: older, at: 0)
+            indices = Dictionary(uniqueKeysWithValues: turns.enumerated().map { ($0.element.id, $0.offset) })
+        }
+        before = page.hasMore && page.oldestTs != requested ? page.oldestTs : nil
+    }
+
+    mutating func receiveLatest(_ page: ChatPage) {
+        if !loaded {
+            before = page.hasMore ? page.oldestTs : nil
+            loaded = true
+        }
+        append(page.messages)
+    }
+
+    /// Bridge missed events after a stream interruption. Stop at a shared turn
+    /// or the beginning of the server history; a repeated cursor is invalid.
+    func catchUpPages(latest: ChatPage, fetch: (String) async throws -> ChatPage) async throws -> [ChatPage] {
+        var pages = [latest]
+        var current = latest
+        var requested: Set<String> = []
+        while !turns.isEmpty && !current.messages.contains(where: { indices[$0.id] != nil }) && current.hasMore {
+            guard let cursor = current.oldestTs, requested.insert(cursor).inserted else {
+                throw TaskManagerAPI.Failure.invalidResponse
+            }
+            try Task.checkCancellation()
+            current = try await fetch(cursor)
+            pages.append(current)
+        }
+        return pages.reversed()
+    }
+}

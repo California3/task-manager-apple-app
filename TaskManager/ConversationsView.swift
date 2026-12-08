@@ -1,0 +1,324 @@
+import SwiftUI
+
+struct ConversationsView: View {
+    let api: TaskManagerAPI
+    let settings: () -> Void
+    @State private var sessions: [Conversation] = []
+    @Binding var selected: String?
+    @Binding var drafts: [String: String]
+    @State private var search = ""
+    @State private var loading = true
+    @State private var error: String?
+
+    @State private var starredOnly = false
+    @State private var editor: ConversationEditorMode?
+    @State private var updatingStars: Set<String> = []
+    @State private var listRevision = UUID()
+    @State private var preferredColumn = NavigationSplitViewColumn.sidebar
+
+    private var matches: [Conversation] {
+        sessions.filter {
+            (!starredOnly || $0.starred == true) &&
+            (search.isEmpty || $0.displayTitle.localizedCaseInsensitiveContains(search))
+        }
+    }
+
+    var body: some View {
+        NavigationSplitView(preferredCompactColumn: $preferredColumn) {
+            List(selection: $selected) {
+                if let error { Text(error).foregroundStyle(.red) }
+                ForEach(matches) { session in
+                    NavigationLink(value: session.id) {
+                        HStack {
+                            Label(session.displayTitle, systemImage: session.locked == true ? "lock" : "bubble.left")
+                            if session.starred == true {
+                                Spacer()
+                                Image(systemName: "star.fill").accessibilityLabel("Starred")
+                            }
+                        }
+                    }
+                    .contextMenu {
+                        if session.locked != true {
+                            Button("Rename", systemImage: "pencil") { editor = .rename(session) }
+                        }
+                        Button(session.starred == true ? "Remove star" : "Star conversation",
+                               systemImage: session.starred == true ? "star.slash" : "star") {
+                            Task { await toggleStar(session) }
+                        }.disabled(updatingStars.contains(session.id))
+                    }
+                }
+            }
+            .overlay {
+                if matches.isEmpty && error == nil {
+                    if loading { ProgressView() } else {
+                        ContentUnavailableView(search.isEmpty ? (starredOnly ? "No starred conversations" : "No conversations") : "No search results",
+                                               systemImage: starredOnly ? "star" : "bubble.left")
+                    }
+                }
+            }
+            .navigationTitle("Chats")
+            .searchable(text: $search)
+            .toolbar {
+                Button("New chat", systemImage: "square.and.pencil") { editor = .create }
+                Menu {
+                    Toggle("Starred only", isOn: $starredOnly)
+                    Button("Servers", systemImage: "server.rack", action: settings)
+                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
+                } label: { Label("Chat list options", systemImage: "ellipsis.circle") }
+            }
+            .refreshable { await reload() }
+        } detail: {
+            if let conversation = sessions.first(where: { $0.id == selected }) {
+                if conversation.locked == true {
+                    ContentUnavailableView("Conversation locked", systemImage: "lock",
+                                           description: Text("Unlock this session on the server to view its messages."))
+                } else {
+                    let sid = conversation.id
+                    TranscriptView(
+                        api: api, conversation: conversation,
+                        draft: Binding(get: { drafts[sid] ?? "" }, set: { drafts[sid] = $0 }),
+                        openFork: open
+                    )
+                    .id(sid)
+                }
+            } else {
+                ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
+            }
+        }
+        .sheet(item: $editor) { mode in
+            ConversationEditor(mode: mode) { title in
+                switch mode {
+                case .create:
+                    let created = try await api.newConversation(title: title)
+                    open(created)
+                case .rename(let session):
+                    let updated = try await api.rename(session.id, to: title)
+                    listRevision = UUID()
+                    if let index = sessions.firstIndex(where: { $0.id == updated.id }) {
+                        sessions[index] = updated
+                    }
+                }
+            }
+        }
+        .task { await reload() }
+    }
+
+    private func open(_ session: Conversation) {
+        listRevision = UUID()
+        sessions.removeAll { $0.id == session.id }
+        sessions.insert(session, at: 0)
+        search = ""
+        starredOnly = false
+        selected = session.id
+        preferredColumn = .detail
+        error = nil
+        loading = false
+    }
+
+    @MainActor private func toggleStar(_ session: Conversation) async {
+        guard updatingStars.insert(session.id).inserted else { return }
+        defer { updatingStars.remove(session.id) }
+        do {
+            let starred = try await api.setStarred(session.starred != true, for: session.id)
+            listRevision = UUID()
+            if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[index].starred = starred
+            }
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @MainActor private func reload() async {
+        let revision = UUID()
+        listRevision = revision
+        do {
+            let result = try await api.conversations()
+            try Task.checkCancellation()
+            guard listRevision == revision else { return }
+            sessions = result
+            error = nil
+        } catch {
+            if !Task.isCancelled && listRevision == revision { self.error = error.localizedDescription }
+        }
+        loading = false
+    }
+}
+
+private struct TranscriptView: View {
+    let api: TaskManagerAPI
+    let conversation: Conversation
+    @Binding var draft: String
+    let openFork: (Conversation) -> Void
+    @State private var showInfo = false
+    @State private var confirmFork = false
+    @State private var forking = false
+    @State private var history = ConversationHistory()
+    @State private var fetchingOlder = false
+    @State private var sending = false
+    @State private var streamError: String?
+    @State private var actionError: String?
+    @State private var generation = 0
+    @State private var followsLatest = true
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    if history.before != nil {
+                        Button("Load older messages") {
+                            Task { await older() }
+                        }.disabled(fetchingOlder)
+                    }
+                    if !history.loaded && streamError == nil { ProgressView("Loading conversation") }
+                    if history.loaded && history.turns.isEmpty { Text("No text messages yet").foregroundStyle(.secondary) }
+                    ForEach(history.turns) { turn in
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(turn.role == "user" ? "You" : "Assistant").font(.caption.bold()).foregroundStyle(.secondary)
+                            Text(verbatim: turn.text).textSelection(.enabled)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .contextMenu {
+                            if turn.uuid != nil {
+                                Button("Pin message", systemImage: "pin") {
+                                    Task {
+                                        do { try await api.pin(turn, in: conversation.id) }
+                                        catch { actionError = error.localizedDescription }
+                                    }
+                                }
+                            }
+                        }
+                        .id(turn.id)
+                    }
+                    Color.clear.frame(height: 1).id("chat-bottom")
+                }.padding()
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.visibleRect.maxY >= geometry.contentSize.height - 60
+            } action: { _, nearBottom in followsLatest = nearBottom }
+            .onChange(of: history.turns.last) { _, _ in
+                if followsLatest { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(alignment: .leading) {
+                    if let actionError {
+                        Text(actionError).font(.footnote)
+                    }
+                    if let streamError {
+                        HStack {
+                            Text(streamError).font(.footnote)
+                            Button("Reconnect") { generation += 1 }
+                        }
+                    }
+                    if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
+                        HStack(alignment: .bottom) {
+                            TextField("Message", text: $draft, axis: .vertical)
+                                .accessibilityIdentifier("chat-composer")
+                                .lineLimit(1...6).textFieldStyle(.roundedBorder)
+                            ChatSendButton { Task { await send() } }
+                                .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    } else {
+                        Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
+                    }
+                }.padding(.horizontal).padding(.vertical, 8).background(.bar)
+            }
+        }
+        .navigationTitle(conversation.displayTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Menu {
+                Button("Session information", systemImage: "info.circle") { showInfo = true }
+                if conversation.locked != true {
+                    Button("Fork conversation", systemImage: "arrow.triangle.branch") { confirmFork = true }
+                        .disabled(forking)
+                }
+            } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
+        }
+        .sheet(isPresented: $showInfo) { SessionInfoView(api: api, conversation: conversation) }
+        .confirmationDialog("Fork this conversation?", isPresented: $confirmFork) {
+            Button("Fork") {
+                Task {
+                    guard !forking else { return }
+                    forking = true
+                    defer { forking = false }
+                    do { openFork(try await api.fork(conversation.id)) }
+                    catch { actionError = error.localizedDescription }
+                }
+            }
+        }
+        .task(id: generation) { await connect() }
+    }
+
+    @MainActor private func refreshHistory() async throws {
+        let latest = try await api.history(conversation.id)
+        let pages = try await history.catchUpPages(latest: latest) { cursor in
+            try await api.history(conversation.id, before: cursor)
+        }
+        try Task.checkCancellation()
+        for page in pages { history.receiveLatest(page) }
+    }
+
+    @MainActor private func connect() async {
+        streamError = nil
+        do {
+            try await refreshHistory()
+            let bytes = try await api.live(conversation.id)
+            try await refreshHistory()
+            for try await line in bytes.lines where line.hasPrefix("data:") {
+                try Task.checkCancellation()
+                let frame = try JSONDecoder().decode(ChatFrame.self, from: Data(line.dropFirst(5).utf8))
+                if frame.type == "jsonl" { history.append(frame.events ?? []) }
+            }
+            if !Task.isCancelled { streamError = "Live updates disconnected." }
+        } catch {
+            if !Task.isCancelled { streamError = error.localizedDescription }
+        }
+    }
+
+    @MainActor private func older() async {
+        guard !fetchingOlder, let cursor = history.before else { return }
+        fetchingOlder = true
+        defer { fetchingOlder = false }
+        do {
+            let page = try await api.history(conversation.id, before: cursor)
+            try Task.checkCancellation()
+            history.prepend(page, requested: cursor)
+            actionError = nil
+        } catch { actionError = error.localizedDescription }
+    }
+
+    @MainActor private func send() async {
+        guard !sending else { return }
+        sending = true
+        defer { sending = false }
+        let message = draft
+        do {
+            try await api.send(message, to: conversation.id)
+            if draft == message { draft = "" }
+            actionError = nil
+            followsLatest = true
+            if streamError != nil { generation += 1 }
+        } catch { actionError = error.localizedDescription }
+    }
+}
+
+private struct ChatSendButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        if #available(iOS 26.0, *) {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var button: some View {
+        Button("Send", systemImage: "arrow.up", action: action)
+            .labelStyle(.iconOnly)
+            .buttonBorderShape(.circle)
+            .frame(minWidth: 44, minHeight: 44)
+    }
+}
