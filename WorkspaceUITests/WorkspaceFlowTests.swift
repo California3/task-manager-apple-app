@@ -35,16 +35,36 @@ final class WorkspaceFlowTests: XCTestCase {
         let connect = app.buttons["Connect"]
         if !connect.isHittable { app.swipeUp() }
         connect.tap()
-        let session = app.descendants(matching: .any).matching(identifier: "chat-session-" + sid).firstMatch
-        if !session.waitForExistence(timeout: 15) {
-            let issue = app.staticTexts["server-connection-error"]
-            XCTFail(issue.exists ? issue.label : "Session list did not show the requested conversation.")
-        }
-        session.tap()
-        let ready = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
-        XCTAssertTrue(ready.waitForExistence(timeout: 15))
+        enterChat(sid, in: app)
         return app
         #endif
+    }
+
+    @MainActor
+    private func enterChat(_ sid: String, in app: XCUIApplication) {
+        let row = app.buttons["chat-session-" + sid]
+        let declineSave = app.sheets["Save Password?"].buttons["Not Now"]
+        let connectionError = app.staticTexts["server-connection-error"]
+        let actions = app.buttons["Conversation actions"]
+        let deadline = Date.now.addingTimeInterval(90)
+        // On a cold simulator the list can appear before the system's password sheet.
+        repeat {
+            if declineSave.exists, declineSave.isHittable {
+                declineSave.tap()
+            } else if connectionError.exists {
+                XCTFail(connectionError.label)
+                return
+            } else if row.waitForExistence(timeout: 2), row.isHittable {
+                row.tap()
+                if actions.waitForExistence(timeout: 3) {
+                    let live = app.descendants(matching: .any)
+                        .matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
+                    XCTAssertTrue(live.waitForExistence(timeout: 15), "The chat opened without a live reply channel.")
+                    return
+                }
+            }
+        } while Date.now < deadline
+        XCTFail("Could not enter chat \(sid). Row exists: \(row.exists), hittable: \(row.exists && row.isHittable).")
     }
 
     @MainActor
@@ -55,9 +75,11 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func waitForValue(_ expected: String, in element: XCUIElement) {
+    private func waitForValue(_ expected: String, in element: XCUIElement,
+                              file: StaticString = #filePath, line: UInt = #line) {
         let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected), object: element)
-        XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 12), .completed)
+        XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 12), .completed,
+                       "Expected \(expected), read \(String(describing: element.value))", file: file, line: line)
     }
 
     @MainActor
@@ -74,9 +96,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.terminate()
         app.launchArguments = []
         app.launch()
-        let restored = app.descendants(matching: .any).matching(identifier: "chat-session-sample").firstMatch
-        XCTAssertTrue(restored.waitForExistence(timeout: 15))
-        restored.tap()
+        enterChat("sample", in: app)
         let next = "Restored " + UUID().uuidString.prefix(8)
         composer.tap()
         composer.typeText(next)
@@ -92,11 +112,17 @@ final class WorkspaceFlowTests: XCTestCase {
         composer.tap()
         composer.typeText("Keep this draft")
         openControls(app)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 8))
         let picker = app.buttons["session-model-picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 12))
         picker.tap()
         app.buttons["Harbor"].tap()
-        app.switches["session-model-1m"].tap()
+        let contextRow = app.switches["session-model-1m"]
+        let innerSwitch = contextRow.switches.firstMatch
+        let contextSwitch = innerSwitch.exists ? innerSwitch : contextRow
+        XCTAssertTrue(contextSwitch.isEnabled)
+        contextSwitch.tap()
+        waitForValue("1", in: contextSwitch)
         app.buttons["session-model-apply"].tap()
         app.buttons["Confirm model change"].tap()
         let current = app.descendants(matching: .any).matching(identifier: "session-model-current").firstMatch

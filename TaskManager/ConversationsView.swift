@@ -151,6 +151,7 @@ private struct TranscriptView: View {
     let conversation: Conversation
     @Binding var draft: String
     let openFork: (Conversation) -> Void
+    @FocusState private var composerFocused: Bool
     @State private var showInfo = false
     @State private var confirmFork = false
     @State private var forkPoint: ChatEvent?
@@ -223,6 +224,7 @@ private struct TranscriptView: View {
                     if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
                         HStack(alignment: .bottom) {
                             TextField("Message", text: $draft, axis: .vertical)
+                                .focused($composerFocused)
                                 .accessibilityIdentifier("chat-composer")
                                 .lineLimit(1...6).textFieldStyle(.roundedBorder)
                             ChatSendButton { Task { await send() } }
@@ -238,7 +240,10 @@ private struct TranscriptView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Menu {
-                Button("Session information", systemImage: "info.circle") { showInfo = true }
+                Button("Session information", systemImage: "info.circle") {
+                    composerFocused = false
+                    showInfo = true
+                }
                 if conversation.locked != true {
                     Button("Fork conversation", systemImage: "arrow.triangle.branch") {
                         forkPoint = nil
