@@ -42,38 +42,25 @@ for attempt in {1..30}; do
 done
 curl --silent --show-error --fail --cacert "$work/ca.pem" https://127.0.0.1:18443/api/health
 failed=0
-for model in 'iPhone 17' 'iPhone Duo'; do
-  selection=$(python3 - "$model" "$work/runtimes.json" <<'PY'
-import json, sys
-name, filename = sys.argv[1:]
-with open(filename) as f:
-    runtimes = json.load(f)["runtimes"]
-matches = []
-for runtime in runtimes:
-    if not runtime.get("isAvailable") or not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
-        continue
-    version = tuple(map(int, runtime["version"].split(".")))
-    if version[:2] != ((27, 1) if name == "iPhone Duo" else (27, 0)):
-        continue
-    for device in runtime.get("supportedDeviceTypes", []):
-        if device["name"] == name:
-            matches.append((version, runtime["identifier"], device["identifier"]))
-if not matches:
-    sys.exit("Install a compatible simulator runtime for " + name + " in Xcode.")
-_, runtime, device = max(matches)
-print(device, runtime)
-PY
-)
+for model in 'iPhone 17' 'iPhone Duo' 'iPad Pro 11-inch (M5)'; do
+  selection=$(python3 scripts/select-simulator.py "$model" < "$work/runtimes.json")
   read -r type runtime <<< "$selection"
   echo "Testing $model using $runtime ($type)"
   udid=$(xcrun simctl create "Apple client check $model" "$type" "$runtime")
   devices+=("$udid")
+  printf '%s\t%s\t%s\t%s\n' "$model" "$type" "$runtime" "$udid" >> "$results/destinations.tsv"
+  tests=()
+  if [[ "$model" == iPad* ]]; then
+    tests=(-only-testing:WorkspaceUITests/WorkspaceFlowTests/testComposerCompletesSkillBeforeExplicitSend
+           -only-testing:WorkspaceUITests/WorkspaceFlowTests/testInspectSessionActivity)
+  fi
   xcrun simctl boot "$udid"
   xcrun simctl bootstatus "$udid" -b
   xcrun simctl keychain "$udid" add-root-cert "$work/ca.pem"
   # Simulator Keychain access needs the app identity from Xcode local signing.
   xcodebuild "${args[@]}" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- -configuration Debug -destination "platform=iOS Simulator,id=$udid" \
-    -parallel-testing-enabled NO -resultBundlePath "$results/$model.xcresult" test || failed=1
+    -parallel-testing-enabled NO -resultBundlePath "$results/$model.xcresult" \
+    ${tests[@]+"${tests[@]}"} test || failed=1
   xcrun simctl shutdown "$udid"
 done
 exit "$failed"

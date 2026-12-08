@@ -8,7 +8,7 @@ permissions:
 jobs:
   iphone:
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
@@ -16,7 +16,7 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check-client.sh
-      - name: Build and test iPhone 17 and iPhone Duo
+      - name: Build and test iPhone, Duo and iPad
         run: scripts/check-iphone.sh
         env:
           APPLE_CHECK_RESULTS: ${{ runner.temp }}/apple-results

@@ -1,4 +1,5 @@
 import XCTest
+import UIKit
 
 final class WorkspaceFlowTests: XCTestCase {
     @MainActor
@@ -207,13 +208,26 @@ final class WorkspaceFlowTests: XCTestCase {
     @MainActor
     func testComposerCompletesSkillBeforeExplicitSend() throws {
         let app = try openChat()
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        if tablet {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            let selected = app.buttons["chat-session-sample"]
+            XCTAssertTrue(selected.waitForExistence(timeout: 8))
+            XCTAssertTrue(selected.isHittable)
+            capture(app, "iPad sidebar and selected conversation")
+        }
+        defer { XCUIDevice.shared.orientation = .portrait }
         let editor = app.textViews["chat-composer"]
         editor.tap()
         editor.typeText("/rev")
         let result = app.buttons["completion-/review-notes"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
         capture(app, "Skill suggestions")
-        result.tap()
+        if tablet {
+            editor.typeKey(XCUIKeyboardKey.tab.rawValue, modifierFlags: [])
+        } else {
+            result.tap()
+        }
         waitForValue("/review-notes ", in: editor)
         editor.typeText("sample notes")
         let reply = app.descendants(matching: .any).matching(
@@ -226,7 +240,7 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor private func capture(_ app: XCUIApplication, _ name: String) {
-        let frame = XCTAttachment(screenshot: app.screenshot())
+        let frame = XCTAttachment(screenshot: app.screenshot(), quality: .original)
         frame.name = name
         frame.lifetime = .keepAlways
         add(frame)

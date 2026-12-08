@@ -13,7 +13,7 @@ Record the revision, Xcode build, SDK, simulator runtime, device or simulator mo
 | Accessibility | With accessibility text sizes, VoiceOver, Reduce Transparency and both appearances, navigate through the list, messages, composer and error recovery. | Controls have intelligible labels. Text stays readable, can wrap, and remains reachable with the keyboard open. |
 | Tasks and todos | In the demo open Build weekly report, inspect progress and logs, then create and complete a todo. Repeat the hinge sequence while composing a todo. | The selected task, its progress and logs, and the unfinished todo survive each transition. |
 
-Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script builds the iOS 18+ app against SDK 27.1 and runs the native flow on an iPhone 17 (runtime 27.0) and iPhone Duo (runtime 27.1). It creates disposable simulators, installs a short-lived test CA in each, and starts a loopback-only HTTPS peer. The chat test enters the address and synthetic credential in Settings, opens a session, sends from the keyboard and checks the streamed reply. The suite also exercises session controls and demo task/todo rotation. Set `APPLE_CHECK_RESULTS` to a fresh directory to retain the per-device xcresults and simulator capability inventory. The manual workflow preserves these for three days.
+Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script builds the iOS 18+ app against SDK 27.1 and runs the native flow on an iPhone 17 (runtime 27.0) and iPhone Duo (runtime 27.1), plus two targeted iPad Pro 11-inch (M5) cases on runtime 27.0. It creates disposable simulators, installs a short-lived test CA in each, and starts a loopback-only HTTPS peer. The chat test enters the address and synthetic credential in Settings, opens a session, sends from the keyboard and checks the streamed reply. The suite also exercises session controls and demo task/todo rotation. Set `APPLE_CHECK_RESULTS` to a fresh directory to retain the per-device xcresults and simulator capability inventory. The manual workflow preserves these for three days.
 
 ## Next simulator batch
 
@@ -24,6 +24,8 @@ Run the UI cases below on iPhone 17 (iOS 27.0) and iPhone Duo (iOS 27.1) with Xc
 | `testConnectAndChatOverHTTPS` | Connect through Settings, verify a streamed reply, terminate and relaunch, then send successfully with the restored profile and token. |
 | `testModelUsageAndCompactPreserveDraft` | Open Session information with a draft, choose Harbor and 1M, read back the model, then compact. The synthetic peer's reported context falls from 25% to 5% and the draft survives. |
 | `testControlActionsDisabledDuringReply` | Open a busy session. Model selection, the context toggle and compact are disabled. |
+| `testComposerCompletesSkillBeforeExplicitSend` | Inspect the suggestion list, select a skill, add arguments and send. On iPad, also verify landscape sidebar selection and accept with Tab. Save the native screenshots from both steps. |
+| `testStopReplyKeepsDraft` | Stop a busy reply and verify the unsent text survives while the send action becomes available again. |
 | `testInspectSessionActivity` | From a conversation, inspect a completed subagent, a linked background job and its logs, and a native task with truncated output. |
 | `testPinAndRevealOlderMessage` | Pin a turn, revisit an archived pin beyond the loaded page, unpin it from the transcript and verify the other pin remains. |
 | `testSelectedTaskLogsSurviveRotation` | The selected task log survives rotation. |
@@ -42,3 +44,18 @@ For API compatibility, compare the native client's route, verb, payload, respons
 The activity screen reads a snapshot on entry and on refresh. The subagent list includes up to 80 recent workers. The background list selects jobs linked to this session from the first 500 unarchived background jobs returned by the server. The task index supplies no per-session cursor. Native tasks require a runner advertising task support. Captured output is requested only for a task with recorded output.
 
 Device acceptance still needs VoiceOver traversal of all three sections, large text, a backend change with matching session IDs, and a Duo posture change while reading a task. Worker commands, transfers of control, native task interruption, live activity updates and workspace-wide pin browsing remain separate from this release.
+
+## Chat layout and screenshot evidence
+
+The simulator script records the model, device type, runtime and UDID beside each result bundle. The chat and slash-picker XCTest attachments retain original screenshots. The same synthetic conversation runs on all three models. The iPad case also captures the sidebar and detail together. Record the tested commit and attachment name when exporting each image.
+
+| Device state | Checks and evidence |
+| --- | --- |
+| Standard iPhone | Check user and assistant bubbles, the multiline editor, the skill picker and the keyboard at normal and accessibility text sizes. Scroll away from the newest message during a reply. |
+| Duo outer, partially open and flat inner display | Use Device Hub's fold and angle controls. Record the selected device and each indicated pose beside its native screenshot. Keep a selected chat, an unsent draft and an older visible turn through each transition. Inspect both sides of the input bar, native tab/sidebar controls and the system-reserved region. |
+| iPad | Capture the regular-width sidebar, chat, keyboard suggestions and the same conversation in a narrower multitasking window. Verify the selected session, draft and visible turn survive resizing. |
+| Input | Try touch, Tab, arrow keys, Return, Escape, marked text from an input method and VoiceOver. Choose an attachment from Files, inspect its reference and send separately. Test both appearances and Reduce Motion. |
+
+A Duo simulator destination establishes the device model only. The previous runner's simctl and simctl io help exposed no hinge or pose command. Attach separate Device Hub evidence before labeling a capture as an inner or outer display. A rotation changes orientation only. Keep unverified poses out of the comparison page.
+
+The composer supports backend-advertised commands that use ordinary chat messages, skill spelling from runner metadata, profile-specific skill lookup, confirmed model and compact controls in session information, file references, and stopping a supported reply. Desktop controls for mode changes, context clearing, emulated goals, queue editing, workspace browsing and mentions are separate features. Browser window capture is platform-specific.
