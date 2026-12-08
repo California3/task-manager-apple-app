@@ -183,7 +183,7 @@ struct TaskManagerAPI {
             let reply: Reply = try await request(["api", "claudes", previous.id, "sdk", "set-model"], body: payload)
             guard reply.ok else { throw SessionControlError.stopped }
         } else {
-            guard previous.runner == "sdk" else { throw SessionControlError.stopped }
+            guard previous.canSaveModelForResume else { throw SessionControlError.stopped }
             let saved: SessionControlState = try await request(["api", "claudes", previous.id], method: "PATCH", body: payload)
             guard saved.id == previous.id, saved.runner == previous.runner, (saved.model ?? "") == model else {
                 throw Failure.invalidResponse

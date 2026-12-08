@@ -199,6 +199,8 @@ struct SessionControlState: Decodable {
     let running: Bool
     let replying: Bool
     let locked: Bool
+
+    var canSaveModelForResume: Bool { runner == "sdk" || runner == "codex" }
 }
 
 enum SessionControlError: LocalizedError {

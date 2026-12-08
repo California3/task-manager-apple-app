@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 class Chat:
     def __init__(self, sid):
         self.sid = sid
+        self.runner = "codex" if sid == "paused-codex" else "sdk"
+        self.running = not sid.startswith("paused")
         self.condition = threading.Condition()
         self.model = "orbit"
         self.used = 250
@@ -23,7 +25,7 @@ class Chat:
 
     def state(self):
         return {"id": self.sid, "title": "Sample chat" if self.sid == "sample" else self.sid.title(),
-                "model": self.model, "runner": "sdk", "running": self.sid != "paused",
+                "model": self.model, "runner": self.runner, "running": self.running,
                 "replying": self.sid == "working", "locked": False}
 
     def receive(self, text):
@@ -54,7 +56,7 @@ class Handler(BaseHTTPRequestHandler):
         instance, _, path = url.path.partition("/api/")
         with self.server.store_lock:
             if instance not in self.server.instances:
-                self.server.instances[instance] = {sid: Chat(sid) for sid in ("sample", "working", "paused")}
+                self.server.instances[instance] = {sid: Chat(sid) for sid in ("sample", "working", "paused", "paused-codex")}
             return self.server.instances[instance], path.split("/"), parse_qs(url.query), instance
 
     def do_GET(self):
@@ -63,11 +65,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True, "known_statuses": []})
         if path == ["claudes"]:
             return self.reply(200, {"sessions": [chat.state() for chat in chats.values()]})
-        if path == ["claudes", "runners", "sdk"]:
-            return self.reply(200, {"id": "sdk", "transport": "headless-ndjson", "features":
+        if path in (["claudes", "runners", "sdk"], ["claudes", "runners", "codex"]):
+            return self.reply(200, {"id": path[-1], "transport": "headless-ndjson", "features":
                 {key: {"status": "native"} for key in ("compact", "model_set", "context_usage")}})
-        if path == ["claudes", "runner-models", "sdk"] and query.get("sid", [""])[0] in chats:
-            return self.reply(200, {"configured_default": "orbit", "supports_1m": True, "providers": [
+        catalog_session = chats.get(query.get("sid", [""])[0])
+        if catalog_session and path == ["claudes", "runner-models", catalog_session.runner]:
+            return self.reply(200, {"configured_default": "orbit", "supports_1m": catalog_session.runner == "sdk", "providers": [
                 {"id": "test", "name": "Test", "models": [{"model": "orbit", "label": "Orbit"},
                                                         {"model": "harbor", "label": "Harbor"}]}]})
         if len(path) < 2 or path[0] != "claudes" or path[1] not in chats:
@@ -137,10 +140,10 @@ class Handler(BaseHTTPRequestHandler):
         with chat.condition:
             if chat.sid == "working":
                 return self.reply(409, {})
-            if self.command == "PATCH" and path[2:] == [] and chat.sid == "paused":
+            if self.command == "PATCH" and path[2:] == [] and not chat.running:
                 chat.model = payload["model"]
                 return self.reply(200, chat.state())
-            if self.command != "POST" or chat.sid == "paused":
+            if self.command != "POST" or not chat.running:
                 return self.reply(400, {})
             if path[2:] == ["sdk", "set-model"]:
                 chat.model = payload["model"]

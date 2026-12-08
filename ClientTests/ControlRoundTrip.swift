@@ -52,6 +52,12 @@ struct ControlRoundTrip {
         try await blue.changeModel(to: harbor.model, from: paused)
         let saved = try await blue.sessionState("paused", runner: "sdk")
         try require(saved.model == harbor.model && !saved.running, "saved for next resume")
+        let codex = try await red.sessionState("paused-codex", runner: "codex")
+        let codexOptions = try await red.modelCatalog(for: codex)
+        try require(codexOptions.supports1M == false, "runner-specific 1M capability")
+        try await red.changeModel(to: harbor.model, from: codex)
+        let savedCodex = try await red.sessionState("paused-codex", runner: "codex")
+        try require(savedCodex.model == harbor.model && !savedCodex.running, "stopped Codex model")
         print("PASS native client over verified HTTPS: models, 1M, usage, compact, busy state, profile credentials and session isolation")
     }
 }

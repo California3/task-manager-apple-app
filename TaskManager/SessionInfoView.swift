@@ -107,15 +107,20 @@ struct SessionInfoView: View {
                     .accessibilityValue(currentModelLabel(state, catalog))
                     .accessibilityIdentifier("session-model-current")
                 Button(state.running ? "Apply model" : "Save for next resume") { confirmingModel = true }
-                    .disabled(blocked || choice.value == (state.model ?? "") || (!state.running && state.runner != "sdk"))
+                    .disabled(blocked || choice.value == (state.model ?? "") || (!state.running && !state.canSaveModelForResume))
                     .accessibilityIdentifier("session-model-apply")
                 if state.replying || busy { Text("A reply is in progress.").font(.footnote) }
             }
             .confirmationDialog("Change the session model?", isPresented: $confirmingModel, titleVisibility: .visible) {
                 Button("Confirm model change") { Task { await applyModel(state, model: choice.value) } }
             } message: {
-                Text(state.running ? "The server saves this model for the session and may restart its runner." :
-                        "The server will use this selection the next time the session resumes.")
+                if state.running {
+                    Text("The server saves this model for the session and may restart its runner.")
+                } else if state.runner == "codex" {
+                    Text("Changing a stopped Codex session’s model starts a new Codex thread on its next resume.")
+                } else {
+                    Text("The server will use this selection the next time the session resumes.")
+                }
             }
         }
         if let state, controls?.supports("compact") == true {
