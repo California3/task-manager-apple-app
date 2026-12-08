@@ -8,13 +8,39 @@ struct ControlRoundTrip {
         guard condition else { throw TestFailure.mismatch(description) }
     }
 
-    static func main() async throws {
+    @MainActor static func main() async throws {
         let root = try TaskManagerAPI.serverURL("https://127.0.0.1:18443")
         let red = TaskManagerAPI(baseURL: root.appendingPathComponent("red"), token: "simulator-only")
         let blue = TaskManagerAPI(baseURL: root.appendingPathComponent("blue"), token: "simulator-blue")
         try await red.checkConnection()
         try await blue.checkConnection()
         let sid = "sample"
+        let pins = SessionPins()
+        await pins.reload(red, session: sid)
+        guard let archived = pins.items.first else { throw TestFailure.mismatch("archived pin") }
+        var history = ConversationHistory()
+        history.receiveLatest(try await red.history(sid))
+        let pages = try await history.pagesToReveal(archived.id) { try await red.history(sid, before: $0) }
+        try require(pages.count == 1, "older page requested")
+        for (cursor, page) in pages { history.prepend(page, requested: cursor) }
+        try require(history.turns.first?.uuid == archived.id, "pin located across pages")
+        guard let current = history.turns.last else { throw TestFailure.mismatch("current turn") }
+        await pins.save(current, api: red, session: sid)
+        await pins.reload(red, session: sid)
+        try require(pins.ids.contains(current.id), "server acknowledged pin")
+        try require(try await blue.pins(sid).allSatisfy { $0.id != current.id }, "other instance pins")
+        try require(try await red.pins("working").allSatisfy { $0.id != current.id }, "other session pins")
+        let unauthenticated = TaskManagerAPI(baseURL: red.baseURL, token: "")
+        await pins.remove(current.id, api: unauthenticated, session: sid)
+        try require(pins.error != nil && pins.ids.contains(current.id), "failed delete preserves local pin")
+        await pins.remove(current.id, api: red, session: sid)
+        await pins.reload(red, session: sid)
+        try require(pins.ids == [archived.id], "unpin preserves adjacent pin")
+        do {
+            _ = try await history.pagesToReveal("absent") { try await red.history(sid, before: $0) }
+            throw TestFailure.mismatch("missing message")
+        } catch PinLocationError.missing {}
+        print("PASS pin, server readback, older-page reveal, missing turn, rejected removal and isolation")
         let state = try await red.sessionState(sid, runner: "sdk")
         let options = try await red.modelCatalog(for: state)
         let descriptor = try await red.controls(for: "sdk")

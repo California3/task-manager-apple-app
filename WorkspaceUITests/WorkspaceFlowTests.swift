@@ -152,6 +152,35 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testPinAndRevealOlderMessage() throws {
+        let app = try openChat()
+        let turn = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chat-turn-", "Ready for a message")
+        ).firstMatch
+        turn.press(forDuration: 1)
+        app.buttons["Pin message"].tap()
+        let marked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Pinned"), object: turn)
+        XCTAssertEqual(XCTWaiter.wait(for: [marked], timeout: 10), .completed)
+        app.buttons["Conversation actions"].tap()
+        app.buttons["Pinned messages"].tap()
+        XCTAssertTrue(app.staticTexts["Ready for a message"].waitForExistence(timeout: 10))
+        let older = app.staticTexts["Archived checkpoint"]
+        XCTAssertTrue(older.waitForExistence(timeout: 8))
+        app.buttons["reveal-pin-archived-checkpoint"].tap()
+        let original = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chat-turn-", "Archived checkpoint")
+        ).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 12))
+        XCTAssertTrue(original.isHittable)
+        original.press(forDuration: 1)
+        app.buttons["Unpin message"].tap()
+        app.buttons["Conversation actions"].tap()
+        app.buttons["Pinned messages"].tap()
+        XCTAssertTrue(app.staticTexts["Ready for a message"].waitForExistence(timeout: 10))
+        XCTAssertFalse(older.exists)
+    }
+
+    @MainActor
     func testSelectedTaskLogsSurviveRotation() {
         let app = openDemo()
         defer { XCUIDevice.shared.orientation = .portrait }

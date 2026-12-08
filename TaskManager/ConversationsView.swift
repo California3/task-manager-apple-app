@@ -146,13 +146,22 @@ struct ConversationsView: View {
     }
 }
 
+private enum ConversationPanel: String, Identifiable {
+    case information, pins
+    var id: Self { self }
+}
+
 private struct TranscriptView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
     @Binding var draft: String
     let openFork: (Conversation) -> Void
     @FocusState private var composerFocused: Bool
-    @State private var showInfo = false
+    @State private var panel: ConversationPanel?
+    @State private var pins = SessionPins()
+    @State private var pendingReveal: String?
+    @State private var revealID: String?
+    @State private var focusedMessage: String?
     @State private var confirmFork = false
     @State private var forkPoint: ChatEvent?
     @State private var forking = false
@@ -173,13 +182,18 @@ private struct TranscriptView: View {
                     if history.before != nil {
                         Button("Load older messages") {
                             Task { await older() }
-                        }.disabled(fetchingOlder)
+                        }.disabled(fetchingOlder || revealID != nil)
                     }
                     if !history.loaded && streamError == nil { ProgressView("Loading conversation") }
                     if history.loaded && history.turns.isEmpty { Text("No text messages yet").foregroundStyle(.secondary) }
                     ForEach(history.turns) { turn in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(turn.role == "user" ? "You" : "Assistant").font(.caption.bold()).foregroundStyle(.secondary)
+                            HStack {
+                                Text(turn.role == "user" ? "You" : "Assistant")
+                                if pins.ids.contains(turn.id) {
+                                    Label("Pinned", systemImage: "pin.fill").foregroundStyle(.tint)
+                                }
+                            }.font(.caption.bold()).foregroundStyle(.secondary)
                             Text(verbatim: turn.text).textSelection(.enabled)
                         }
                         .accessibilityElement(children: .combine)
@@ -189,14 +203,19 @@ private struct TranscriptView: View {
                                     forkPoint = turn
                                     confirmFork = true
                                 }.disabled(forking)
-                                Button("Pin message", systemImage: "pin") {
+                                let saved = pins.ids.contains(uuid)
+                                Button(saved ? "Unpin message" : "Pin message", systemImage: saved ? "pin.slash" : "pin") {
                                     Task {
-                                        do { try await api.pin(turn, in: conversation.id) }
-                                        catch { actionError = error.localizedDescription }
+                                        if saved { await pins.remove(uuid, api: api, session: conversation.id) }
+                                        else { await pins.save(turn, api: api, session: conversation.id) }
+                                        actionError = pins.error
                                     }
-                                }
+                                }.disabled(!pins.loaded || pins.pending.contains(uuid))
                             }
                         }
+                        .accessibilityIdentifier("chat-turn-" + turn.id)
+                        .padding(.vertical, 2)
+                        .background(focusedMessage == turn.id ? Color.accentColor.opacity(0.12) : Color.clear)
                         .id(turn.id)
                     }
                     Color.clear.frame(height: 1).id("chat-bottom")
@@ -208,10 +227,33 @@ private struct TranscriptView: View {
                 geometry.visibleRect.maxY >= geometry.contentSize.height - 60
             } action: { _, nearBottom in followsLatest = nearBottom }
             .onChange(of: history.turns.last) { _, _ in
-                if followsLatest { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                if followsLatest && revealID == nil { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            }
+            .task(id: revealID) {
+                guard let id = revealID else { return }
+                do {
+                    if !history.loaded { try await refreshHistory() }
+                    let pages = try await history.pagesToReveal(id) { try await api.history(conversation.id, before: $0) }
+                    try Task.checkCancellation()
+                    for (cursor, page) in pages { history.prepend(page, requested: cursor) }
+                    focusedMessage = id
+                    followsLatest = false
+                    await Task.yield()
+                    try Task.checkCancellation()
+                    proxy.scrollTo(id, anchor: .center)
+                } catch {
+                    if !Task.isCancelled { actionError = error.localizedDescription }
+                }
+                if !Task.isCancelled { revealID = nil }
             }
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading) {
+                    if revealID != nil {
+                        HStack {
+                            ProgressView("Finding pinned message")
+                            Button("Cancel") { revealID = nil }
+                        }
+                    }
                     if let actionError {
                         Text(actionError).font(.footnote)
                     }
@@ -242,7 +284,11 @@ private struct TranscriptView: View {
             Menu {
                 Button("Session information", systemImage: "info.circle") {
                     composerFocused = false
-                    showInfo = true
+                    panel = .information
+                }
+                Button("Pinned messages", systemImage: "pin") {
+                    composerFocused = false
+                    panel = .pins
                 }
                 if conversation.locked != true {
                     Button("Fork conversation", systemImage: "arrow.triangle.branch") {
@@ -253,10 +299,25 @@ private struct TranscriptView: View {
                 }
             } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
         }
-        .sheet(isPresented: $showInfo) {
-            SessionInfoView(api: api, conversation: conversation, sending: $sending,
-                            streamBusy: $streamBusy, compactPending: $compactPending)
+        .sheet(item: $panel, onDismiss: {
+            if let target = pendingReveal {
+                pendingReveal = nil
+                actionError = nil
+                revealID = target
+            }
+        }) { sheet in
+            switch sheet {
+            case .information:
+                SessionInfoView(api: api, conversation: conversation, pins: pins, revealPin: revealPin,
+                                sending: $sending, streamBusy: $streamBusy, compactPending: $compactPending)
+            case .pins:
+                NavigationStack {
+                    PinnedMessagesView(pins: pins, api: api, session: conversation.id, reveal: revealPin)
+                        .toolbar { Button("Done") { panel = nil } }
+                }
+            }
         }
+        .task { await pins.reload(api, session: conversation.id) }
         .confirmationDialog(forkPoint == nil ? "Fork conversation?" : "Fork through this message?",
                             isPresented: $confirmFork, titleVisibility: .visible) {
             Button("Create fork") {
@@ -277,6 +338,11 @@ private struct TranscriptView: View {
             }
         }
         .task(id: generation) { await connect() }
+    }
+
+    private func revealPin(_ id: String) {
+        pendingReveal = id
+        panel = nil
     }
 
     @MainActor private func refreshHistory() async throws {

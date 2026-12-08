@@ -115,6 +115,11 @@ struct ChatContext: Decodable {
     }
 }
 
+enum PinLocationError: LocalizedError {
+    case missing
+    var errorDescription: String? { "This message is no longer available in the conversation history." }
+}
+
 struct ChatPin: Decodable, Identifiable {
     let uuid: String
     let preview: String
@@ -172,6 +177,22 @@ struct ConversationHistory {
             loaded = true
         }
         append(page.messages)
+    }
+
+    func pagesToReveal(_ id: String, fetch: (String) async throws -> ChatPage) async throws -> [(cursor: String, page: ChatPage)] {
+        if indices[id] != nil { return [] }
+        var cursor = before
+        var visited: Set<String> = []
+        var pages: [(String, ChatPage)] = []
+        while let next = cursor {
+            try Task.checkCancellation()
+            guard visited.insert(next).inserted else { throw TaskManagerAPI.Failure.invalidResponse }
+            let page = try await fetch(next)
+            pages.append((next, page))
+            if page.messages.contains(where: { $0.visible && $0.uuid == id }) { return pages }
+            cursor = page.hasMore ? page.oldestTs : nil
+        }
+        throw PinLocationError.missing
     }
 
     /// Bridge missed events after a stream interruption. Stop at a shared turn

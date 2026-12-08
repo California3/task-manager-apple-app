@@ -3,6 +3,8 @@ import SwiftUI
 struct SessionInfoView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
+    let pins: SessionPins
+    let revealPin: (String) -> Void
     @Binding var sending: Bool
     @Binding var streamBusy: Bool?
     private var busy: Bool { sending || streamBusy == true }
@@ -14,9 +16,6 @@ struct SessionInfoView: View {
     @State private var loadingUsage = true
     @State private var usageError: String?
     @State private var contextError: String?
-    @State private var removingPins: Set<String> = []
-    @State private var pinRevision = UUID()
-    @State private var pins: [ChatPin] = []
     @State private var errors: [String] = []
     @State private var tasks: [AgentTask] = []
     @State private var state: SessionControlState?
@@ -51,17 +50,9 @@ struct SessionInfoView: View {
                         }
                     }
                 }
-                Section("Pinned messages") {
-                    ForEach(pins) { pin in
-                        Text(verbatim: pin.text.isEmpty ? pin.preview : pin.text)
-                            .textSelection(.enabled)
-                            .contextMenu {
-                                Button("Unpin message", systemImage: "pin.slash") { Task { await unpin(pin) } }
-                                    .disabled(removingPins.contains(pin.id))
-                            }
-                    }
-                    if !loading && pins.isEmpty && errors.isEmpty { Text("No pinned messages").foregroundStyle(.secondary) }
-                }
+                NavigationLink {
+                    PinnedMessagesView(pins: pins, api: api, session: conversation.id, reveal: revealPin)
+                } label: { Label("Pinned messages", systemImage: "pin") }
                 ForEach(errors.indices, id: \.self) { Text(errors[$0]).foregroundStyle(.secondary) }
             }
             .navigationTitle("Session information")
@@ -248,16 +239,6 @@ struct SessionInfoView: View {
         await refreshUsage()
     }
 
-    @MainActor private func unpin(_ pin: ChatPin) async {
-        guard removingPins.insert(pin.id).inserted else { return }
-        defer { removingPins.remove(pin.id) }
-        do {
-            try await api.unpin(pin.id, in: conversation.id)
-            pinRevision = UUID()
-            pins.removeAll { $0.id == pin.id }
-        } catch { errors.append("Unpin: " + error.localizedDescription) }
-    }
-
     @MainActor private func reload() async {
         loading = true
         errors = []
@@ -266,12 +247,6 @@ struct SessionInfoView: View {
         if conversation.runner == "sdk" {
             do { tasks = try await api.nativeTasks(conversation.id) } catch { errors.append("Tasks: " + error.localizedDescription) }
         }
-        let revision = UUID()
-        pinRevision = revision
-        do {
-            let result = try await api.pins(conversation.id)
-            if pinRevision == revision { pins = result }
-        } catch { errors.append("Pins: " + error.localizedDescription) }
         await controlRefresh
         await refreshUsage()
     }

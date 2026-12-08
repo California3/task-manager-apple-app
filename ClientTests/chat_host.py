@@ -17,6 +17,10 @@ class Chat:
         self.model = "orbit"
         self.used = 250
         self.turns = [self.turn("assistant", "Ready for a message")]
+        self.archive = self.turn("assistant", "Archived checkpoint")
+        self.archive["uuid"] = "archived-checkpoint"
+        self.pins = {self.archive["uuid"]: {"uuid": self.archive["uuid"], "preview": "Archived checkpoint",
+                                            "text": "Archived checkpoint"}}
         self.frames = []
 
     @staticmethod
@@ -83,15 +87,20 @@ class Handler(BaseHTTPRequestHandler):
             if action == "":
                 value = chat.state()
             elif action == "messages":
-                value = {"messages": chat.turns, "has_more": False}
+                if query.get("before") == ["archive"]:
+                    value = {"messages": [chat.archive], "has_more": False}
+                else:
+                    value = {"messages": chat.turns, "has_more": True, "oldest_ts": "archive"}
             elif action == "cost-tokens":
                 value = {"total_tokens": 100, "input_tokens": 60, "output_tokens": 20,
                          "cache_read_input_tokens": 18, "cache_creation_input_tokens": 2,
                          "cache_hit_pct": 22.5, "cost_usd": 0.12, "by_model": {"orbit": {"cost_usd": 0.12}}}
             elif action == "sdk/context-usage":
                 value = {"ok": True, "data": {"totalTokens": chat.used, "maxTokens": 1000}}
-            elif action in ("pins", "sdk/tasks"):
-                value = {path[-1]: []}
+            elif action == "pins":
+                value = {"pins": list(chat.pins.values())}
+            elif action == "sdk/tasks":
+                value = {"tasks": []}
             else:
                 return self.reply(404, {})
             self.reply(200, value)
@@ -132,12 +141,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403, {})
         if len(path) < 2 or path[0] != "claudes" or path[1] not in chats:
             return self.reply(404, {})
+        chat = chats[path[1]]
+        if self.command == "DELETE" and len(path) == 4 and path[2] == "pins":
+            with chat.condition:
+                chat.pins.pop(path[3], None)
+            return self.reply(200, {"ok": True})
         length = int(self.headers.get("Content-Length", 0))
         if not 0 < length <= 8192:
             return self.reply(400, {})
         payload = json.loads(self.rfile.read(length))
-        chat = chats[path[1]]
         with chat.condition:
+            if self.command == "POST" and path[2:] == ["pins"]:
+                chat.pins[payload["uuid"]] = payload
+                return self.reply(201, {"ok": True})
             if chat.sid == "working":
                 return self.reply(409, {})
             if self.command == "PATCH" and path[2:] == [] and not chat.running:
@@ -155,6 +171,7 @@ class Handler(BaseHTTPRequestHandler):
 
     do_POST = write_chat
     do_PATCH = write_chat
+    do_DELETE = write_chat
 
 
 if __name__ == "__main__":

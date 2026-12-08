@@ -13,7 +13,7 @@ cleanup() {
 }
 trap cleanup EXIT
 compiler="${SWIFTC:-swiftc}"
-"$compiler" -warnings-as-errors -use-ld=bfd TaskManager/Conversation.swift TaskManager/TaskManagerAPI.swift \
+"$compiler" -warnings-as-errors -use-ld=bfd TaskManager/Conversation.swift TaskManager/SessionPins.swift TaskManager/TaskManagerAPI.swift \
   ClientTests/ControlRoundTrip.swift -o "$work/controls"
 bash scripts/start-chat-check.sh "$work" &
 peer=$!

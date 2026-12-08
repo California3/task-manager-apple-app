@@ -17,13 +17,14 @@ Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script buil
 
 ## Next simulator batch
 
-Run all five UI cases on iPhone 17 (iOS 27.0) and iPhone Duo (iOS 27.1) with Xcode and SDK 27.1. The release device build is unsigned. The simulator tests use local signing so the app can access its Keychain.
+Run the UI cases below on iPhone 17 (iOS 27.0) and iPhone Duo (iOS 27.1) with Xcode and SDK 27.1. The release device build is unsigned. The simulator tests use local signing so the app can access its Keychain.
 
 | XCTest | Evidence to collect per simulator |
 | --- | --- |
 | `testConnectAndChatOverHTTPS` | Connect through Settings, verify a streamed reply, terminate and relaunch, then send successfully with the restored profile and token. |
 | `testModelUsageAndCompactPreserveDraft` | Open Session information with a draft, choose Harbor and 1M, read back the model, then compact. The synthetic peer's reported context falls from 25% to 5% and the draft survives. |
 | `testControlActionsDisabledDuringReply` | Open a busy session. Model selection, the context toggle and compact are disabled. |
+| `testPinAndRevealOlderMessage` | Pin a turn, revisit an archived pin beyond the loaded page, unpin it from the transcript and verify the other pin remains. |
 | `testSelectedTaskLogsSurviveRotation` | The selected task log survives rotation. |
 | `testCreateAndCompleteTodo` | A todo draft survives rotation and the todo can be completed. |
 
