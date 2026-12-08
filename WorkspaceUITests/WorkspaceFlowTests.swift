@@ -12,6 +12,42 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testConnectAndChatOverHTTPS() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("This isolated HTTPS peer is local to the simulator host.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let address = app.textFields["Server URL"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        address.tap()
+        address.typeText("https://127.0.0.1:18443")
+        let token = app.secureTextFields["Optional access token"]
+        token.tap()
+        token.typeText("simulator-only")
+        let connect = app.buttons["Connect"]
+        if !connect.isHittable { app.swipeUp() }
+        connect.tap()
+        let session = app.descendants(matching: .any).matching(identifier: "chat-session-sample").firstMatch
+        XCTAssertTrue(session.waitForExistence(timeout: 15))
+        session.tap()
+        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        let ready = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
+        XCTAssertTrue(ready.waitForExistence(timeout: 15))
+        let message = "Check " + UUID().uuidString.prefix(8)
+        composer.tap()
+        composer.typeText(message)
+        app.buttons["chat-send"].tap()
+        let reply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Received " + message)).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15))
+        XCTAssertFalse((composer.value as? String)?.contains(message) == true)
+        #endif
+    }
+
+    @MainActor
     func testSelectedTaskLogsSurviveRotation() {
         let app = openDemo()
         defer { XCUIDevice.shared.orientation = .portrait }

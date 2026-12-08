@@ -7,8 +7,8 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-latest
-    timeout-minutes: 30
+    runs-on: xcode-27
+    timeout-minutes: 45
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
     steps:
@@ -16,4 +16,14 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check-client.sh
-      - run: scripts/check-iphone.sh
+      - name: Build and test iPhone 17 and iPhone Duo
+        run: scripts/check-iphone.sh
+        env:
+          APPLE_CHECK_RESULTS: ${{ runner.temp }}/apple-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iphone-acceptance
+          path: ${{ runner.temp }}/apple-results
+          retention-days: 3
+          if-no-files-found: ignore

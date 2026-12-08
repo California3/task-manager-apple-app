@@ -37,6 +37,7 @@ struct ConversationsView: View {
                             }
                         }
                     }
+                    .accessibilityIdentifier("chat-session-\(session.id)")
                     .contextMenu {
                         if session.locked != true {
                             Button("Rename", systemImage: "pencil") { editor = .rename(session) }
@@ -334,6 +335,7 @@ private struct ChatSendButton: View {
 
     private var button: some View {
         Button("Send", systemImage: "arrow.up", action: action)
+            .accessibilityIdentifier("chat-send")
             .labelStyle(.iconOnly)
             .buttonBorderShape(.circle)
             .frame(minWidth: 44, minHeight: 44)

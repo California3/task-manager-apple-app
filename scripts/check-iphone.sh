@@ -1,17 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-xcodebuild -version
+version=$(xcodebuild -version)
+echo "$version"
+if [[ "${version%%$'\n'*}" != 'Xcode 27.1' ]]; then
+  echo 'Select Xcode 27.1 with DEVELOPER_DIR.' >&2
+  exit 1
+fi
 for sdk in iphoneos iphonesimulator; do
   actual=$(xcrun --sdk "$sdk" --show-sdk-version)
+  echo "$sdk SDK $actual"
   if [[ "$actual" != 27.1 ]]; then
     echo "Select Xcode 27.1. The $sdk SDK is $actual." >&2
     exit 1
   fi
 done
 work=$(mktemp -d)
+results=${APPLE_CHECK_RESULTS:-"$work/results"}
+mkdir -p "$results"
 devices=()
+peer=
+
 cleanup() {
+  if [[ -n "$peer" ]]; then kill "$peer" 2>/dev/null || true; wait "$peer" 2>/dev/null || true; fi
   for device in ${devices[@]+"${devices[@]}"}; do xcrun simctl delete "$device" || true; done
   rm -rf "$work"
 }
@@ -19,6 +30,18 @@ trap cleanup EXIT
 args=(-project TaskManager.xcodeproj -scheme TaskManager -derivedDataPath "$work/build" CODE_SIGNING_ALLOWED=NO)
 xcodebuild "${args[@]}" -configuration Release -destination 'generic/platform=iOS' build
 xcrun simctl list runtimes -j > "$work/runtimes.json"
+cp "$work/runtimes.json" "$results/runtimes.json"
+xcrun simctl help > "$results/simctl.txt" 2>&1 || true
+xcrun simctl io help > "$results/simctl-io.txt" 2>&1 || true
+bash scripts/start-chat-check.sh "$work" &
+peer=$!
+for attempt in {1..30}; do
+  if curl --silent --fail --cacert "$work/ca.pem" https://127.0.0.1:18443/api/health >/dev/null 2>&1; then break; fi
+  kill -0 "$peer"
+  sleep 1
+done
+curl --silent --show-error --fail --cacert "$work/ca.pem" https://127.0.0.1:18443/api/health
+failed=0
 for model in 'iPhone 17' 'iPhone Duo'; do
   selection=$(python3 - "$model" "$work/runtimes.json" <<'PY'
 import json, sys
@@ -30,7 +53,7 @@ for runtime in runtimes:
     if not runtime.get("isAvailable") or not runtime["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-"):
         continue
     version = tuple(map(int, runtime["version"].split(".")))
-    if version[:2] > (27, 1):
+    if version[:2] != ((27, 1) if name == "iPhone Duo" else (27, 0)):
         continue
     for device in runtime.get("supportedDeviceTypes", []):
         if device["name"] == name:
@@ -42,10 +65,14 @@ print(device, runtime)
 PY
 )
   read -r type runtime <<< "$selection"
+  echo "Testing $model using $runtime ($type)"
   udid=$(xcrun simctl create "Apple client check $model" "$type" "$runtime")
   devices+=("$udid")
   xcrun simctl boot "$udid"
   xcrun simctl bootstatus "$udid" -b
+  xcrun simctl keychain "$udid" add-root-cert "$work/ca.pem"
   xcodebuild "${args[@]}" -configuration Debug -destination "platform=iOS Simulator,id=$udid" \
-    -parallel-testing-enabled NO -resultBundlePath "$work/$udid.xcresult" test
+    -parallel-testing-enabled NO -resultBundlePath "$results/$model.xcresult" test || failed=1
+  xcrun simctl shutdown "$udid"
 done
+exit "$failed"

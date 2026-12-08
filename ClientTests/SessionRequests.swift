@@ -29,6 +29,21 @@ struct SessionRequests {
         guard condition else { throw Check.failed(label) }
     }
 
+    private static func payload(of request: URLRequest) throws -> Data? {
+        if let body = request.httpBody { return body }
+        guard let stream = request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            guard count >= 0 else { throw Check.failed("request body stream") }
+            if count == 0 { return data }
+            data.append(contentsOf: buffer.prefix(count))
+        }
+    }
+
     static func main() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Interceptor.self]
@@ -49,11 +64,11 @@ struct SessionRequests {
                 try check(request.httpMethod == verb, "HTTP verb")
                 try check(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret, "profile credential")
                 if let body {
-                    let bytes = try request.httpBody.unwrap()
+                    let bytes = try payload(of: request).unwrap()
                     let expected = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
                     let actual = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: bytes), options: [.sortedKeys])
                     try check(actual == expected, "body for " + verb + " " + path)
-                } else { try check(request.httpBody == nil, "unexpected body") }
+                } else { try check(try payload(of: request) == nil, "unexpected body") }
                 return (status, Data(reply.utf8))
             }
         }
