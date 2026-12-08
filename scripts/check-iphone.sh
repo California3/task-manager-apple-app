@@ -27,8 +27,8 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-args=(-project TaskManager.xcodeproj -scheme TaskManager -derivedDataPath "$work/build" CODE_SIGNING_ALLOWED=NO)
-xcodebuild "${args[@]}" -configuration Release -destination 'generic/platform=iOS' build
+args=(-project TaskManager.xcodeproj -scheme TaskManager -derivedDataPath "$work/build")
+xcodebuild "${args[@]}" CODE_SIGNING_ALLOWED=NO -configuration Release -destination 'generic/platform=iOS' build
 xcrun simctl list runtimes -j > "$work/runtimes.json"
 cp "$work/runtimes.json" "$results/runtimes.json"
 xcrun simctl help > "$results/simctl.txt" 2>&1 || true
@@ -71,7 +71,8 @@ PY
   xcrun simctl boot "$udid"
   xcrun simctl bootstatus "$udid" -b
   xcrun simctl keychain "$udid" add-root-cert "$work/ca.pem"
-  xcodebuild "${args[@]}" -configuration Debug -destination "platform=iOS Simulator,id=$udid" \
+  # Simulator Keychain access needs the app identity from Xcode local signing.
+  xcodebuild "${args[@]}" CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- -configuration Debug -destination "platform=iOS Simulator,id=$udid" \
     -parallel-testing-enabled NO -resultBundlePath "$results/$model.xcresult" test || failed=1
   xcrun simctl shutdown "$udid"
 done
