@@ -199,6 +199,36 @@ struct TaskManagerAPI {
         try await send("/compact", to: snapshot.id)
     }
 
+    func interrupt(_ sid: String, runner: String) async throws {
+        let descriptor = try await controls(for: runner)
+        guard descriptor.supports("interrupt") else { throw SessionControlError.unsupported }
+        let state = try await sessionState(sid, runner: runner)
+        guard !state.locked else { throw SessionControlError.locked }
+        guard state.running, state.replying else { return }
+        try Task.checkCancellation()
+        struct Result: Decodable { let ok: Bool }
+        let response: Result = try await request(["api", "claudes", sid, "interrupt"], body: Data())
+        guard response.ok else { throw SessionControlError.changed }
+    }
+
+    func upload(_ bytes: Data, filename: String, in sid: String) async throws -> String {
+        guard !bytes.isEmpty, bytes.count <= ChatAttachment.maxBytes else { throw ChatAttachment.Failure.size }
+        let safeName = String(filename.prefix(150).map { character in
+            character.isASCII && (character.isLetter || character.isNumber || "._-".contains(character)) ? character : "_"
+        })
+        let boundary = "apple-" + UUID().uuidString
+        var body = Data("--\(boundary)\r\n".utf8)
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n".utf8))
+        body.append(Data("Content-Type: application/octet-stream\r\n\r\n".utf8))
+        body.append(bytes)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        struct Receipt: Decodable { let path: String; let size: Int }
+        let receipt: Receipt = try await request(["api", "claudes", sid, "upload-image"], body: body,
+                                                 contentType: "multipart/form-data; boundary=" + boundary)
+        guard receipt.size == bytes.count else { throw ChatAttachment.Failure.invalidReference }
+        return try ChatAttachment.reference(receipt.path)
+    }
+
     func skills(matching query: String) async throws -> [ComposerSkill] {
         struct Result: Decodable { let skills: [ComposerSkill] }
         let result: Result = try await request(["api", "skills"], query: query.isEmpty ? [] : [.init(name: "q", value: query)])
@@ -338,12 +368,14 @@ struct TaskManagerAPI {
     #endif
 
     private func request<Value: Decodable>(
-        _ segments: [String], query: [URLQueryItem] = [], method: String? = nil, body: Data? = nil
+        _ segments: [String], query: [URLQueryItem] = [], method: String? = nil, body: Data? = nil,
+        contentType: String? = nil
     ) async throws -> Value {
         guard var request = makeRequest(segments, query: query, body: body) else {
             throw Failure.invalidURL
         }
         if let method { request.httpMethod = method }
+        if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
         let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
         guard (200..<300).contains(http.statusCode) else { throw Failure.http(http.statusCode) }

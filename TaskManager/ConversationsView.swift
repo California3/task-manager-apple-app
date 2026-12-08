@@ -281,7 +281,7 @@ private struct TranscriptView: View {
                     }
                     if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
                         ChatComposer(api: api, conversation: conversation, draft: $draft, focused: $composerFocused,
-                                     sending: sending, openInfo: { composerFocused = false; panel = .information },
+                                     sending: sending, busy: streamBusy ?? conversation.replying ?? false, openInfo: { composerFocused = false; panel = .information },
                                      openActivity: { composerFocused = false; panel = .activity }, send: { Task { await send() } })
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
@@ -416,7 +416,7 @@ private struct TranscriptView: View {
     }
 
     @MainActor private func send() async {
-        guard !sending else { return }
+        guard !sending, !(streamBusy ?? conversation.replying ?? false) else { return }
         if let first = draft.split(whereSeparator: { $0.isWhitespace }).first,
            SlashOption.requiresControl(String(first), runner: conversation.runner) {
             actionError = ["/model", "/compact"].contains(first.lowercased())

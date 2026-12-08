@@ -141,6 +141,19 @@ struct ControlRoundTrip {
         try await red.changeModel(to: harbor.model, from: codex)
         let savedCodex = try await red.sessionState("paused-codex", runner: "codex")
         try require(savedCodex.model == harbor.model && !savedCodex.running, "stopped Codex model")
+        try await red.interrupt("working", runner: "sdk")
+        try require(try await red.sessionState("working", runner: "sdk").replying == false, "stop current reply")
+        try require(try await blue.sessionState("working", runner: "sdk").replying, "other profile still busy")
+        let bytes = Data("two synthetic notes".utf8)
+        let reference = try await red.upload(bytes, filename: "notes.txt", in: sid)
+        let edit = ChatAttachment.insert(reference, in: "🍎 read", selection: NSRange(location: 7, length: 0))
+        try require(edit.0 == "🍎 read `./uploads/test-notes.txt` ", "insert server reference")
+        try require(edit.1.location == edit.0.utf16.count, "attachment caret")
+        do { _ = try ChatAttachment.reference("../other"); throw TestFailure.mismatch("escaped upload path") }
+        catch ChatAttachment.Failure.invalidReference {}
+        do { _ = try await wrongAccount.upload(bytes, filename: "notes.txt", in: sid); throw TestFailure.mismatch("foreign upload token") }
+        catch TaskManagerAPI.Failure.http(403) {}
+        print("PASS authenticated multipart file, inserted reference, and scoped stop with busy state readback")
         print("PASS native client over verified HTTPS: models, 1M, usage, compact, busy state, profile credentials and session isolation")
     }
 }

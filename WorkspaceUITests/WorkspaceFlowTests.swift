@@ -233,6 +233,20 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testStopReplyKeepsDraft() throws {
+        let app = try openChat("working")
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("Unsent note")
+        let stop = app.buttons["Stop reply"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 10))
+        stop.tap()
+        XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["chat-send"].isEnabled)
+        XCTAssertEqual(editor.value as? String, "Unsent note")
+    }
+
+    @MainActor
     func testSelectedTaskLogsSurviveRotation() {
         let app = openDemo()
         defer { XCUIDevice.shared.orientation = .portrait }

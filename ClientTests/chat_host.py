@@ -1,6 +1,8 @@
 """Loopback-only HTTPS peer with independent synthetic sessions for client checks."""
 import argparse
 import json
+from email.parser import BytesParser
+from email.policy import default
 import ssl
 import threading
 import uuid
@@ -13,6 +15,7 @@ class Chat:
         self.sid = sid
         self.runner = "codex" if sid == "paused-codex" else "sdk"
         self.running = not sid.startswith("paused")
+        self.replying = sid == "working"
         self.condition = threading.Condition()
         self.model = "orbit"
         self.used = 250
@@ -30,7 +33,7 @@ class Chat:
     def state(self):
         return {"id": self.sid, "title": "Sample chat" if self.sid == "sample" else self.sid.title(),
                 "model": self.model, "runner": self.runner, "running": self.running,
-                "replying": self.sid == "working", "locked": False}
+                "replying": self.replying, "locked": False}
 
     def receive(self, text):
         if text == "/compact":
@@ -149,7 +152,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(b": connected\n\n")
             send({"type": "jsonl", "events": [chat.turn("assistant", "Live channel ready")]})
-            if chat.sid == "working":
+            if chat.replying:
                 send({"type": "sdk_busy", "busy": True})
             self.wfile.flush()
             while True:
@@ -180,12 +183,26 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         if not 0 < length <= 8192:
             return self.reply(400, {})
-        payload = json.loads(self.rfile.read(length))
+        body = self.rfile.read(length)
+        if self.command == "POST" and path[2:] == ["upload-image"]:
+            header = ("Content-Type: " + self.headers["Content-Type"] + "\r\n\r\n").encode()
+            parts = list(BytesParser(policy=default).parsebytes(header + body).iter_parts())
+            if len(parts) != 1 or parts[0].get_param("name", header="content-disposition") != "file":
+                return self.reply(400, {})
+            if parts[0].get_payload(decode=True) != b"two synthetic notes" or parts[0].get_filename() != "notes.txt":
+                return self.reply(400, {})
+            return self.reply(200, {"path": "./uploads/test-notes.txt", "size": len(b"two synthetic notes")})
+        payload = json.loads(body)
         with chat.condition:
             if self.command == "POST" and path[2:] == ["pins"]:
                 chat.pins[payload["uuid"]] = payload
                 return self.reply(201, {"ok": True})
-            if chat.sid == "working":
+            if self.command == "POST" and path[2:] == ["interrupt"]:
+                chat.replying = False
+                chat.frames.append({"type": "sdk_busy", "busy": False})
+                chat.condition.notify_all()
+                return self.reply(200, {"ok": True, "runner": chat.runner})
+            if chat.replying:
                 return self.reply(409, {})
             if self.command == "PATCH" and path[2:] == [] and not chat.running:
                 chat.model = payload["model"]

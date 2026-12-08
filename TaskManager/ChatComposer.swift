@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ChatComposer: View {
     let api: TaskManagerAPI
@@ -6,12 +7,18 @@ struct ChatComposer: View {
     @Binding var draft: String
     @Binding var focused: Bool
     let sending: Bool
+    let busy: Bool
     let openInfo: () -> Void
     let openActivity: () -> Void
     let send: () -> Void
 
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var composing = false
+    @State private var choosingFile = false
+    @State private var uploadURL: URL?
+    @State private var canInterrupt = false
+    @State private var requestedStop = false
+    @State private var toolError: String?
     @State private var dismissed: SlashTrigger?
     @State private var options: [SlashOption] = []
     @State private var displayed: SlashTrigger?
@@ -72,8 +79,12 @@ struct ChatComposer: View {
                     Button("Retry") { retry += 1 }
                 }
             }
+            if let toolError { Text(toolError).font(.footnote).foregroundStyle(.secondary) }
+            if uploadURL != nil { ProgressView("Attaching file") }
+            if busy { Text(requestedStop ? "Stop requested" : "Reply in progress").font(.caption).foregroundStyle(.secondary) }
             HStack(alignment: .bottom, spacing: 8) {
                 Menu {
+                    Button("Attach file", systemImage: "paperclip") { choosingFile = true }.disabled(uploadURL != nil)
                     Button("Model and usage", systemImage: "slider.horizontal.3", action: openInfo)
                     Button("Session activity", systemImage: "list.bullet.rectangle", action: openActivity)
                 } label: {
@@ -87,8 +98,15 @@ struct ChatComposer: View {
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
-                ChatSendButton(action: send)
-                    .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if busy && canInterrupt {
+                    Button("Stop reply", systemImage: "stop.fill") { Task { await stopReply() } }
+                        .labelStyle(.iconOnly).buttonStyle(.bordered).buttonBorderShape(.circle)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .disabled(requestedStop)
+                } else {
+                    ChatSendButton(action: send)
+                        .disabled(sending || busy || uploadURL != nil || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
             .padding(.horizontal, 4).padding(.vertical, 3)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 25, style: .continuous))
@@ -96,7 +114,53 @@ struct ChatComposer: View {
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hasChoices)
         .task(id: Request(trigger: trigger, retry: retry)) { await lookup(trigger) }
+        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
+            do { uploadURL = try result.get() }
+            catch { if (error as NSError).code != NSUserCancelledError { toolError = error.localizedDescription } }
+        }
+        .task(id: uploadURL) {
+            guard let url = uploadURL else { return }
+            do {
+                let bytes = try await Task.detached(priority: .userInitiated) {
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let file = try FileHandle(forReadingFrom: url)
+                    defer { try? file.close() }
+                    var data = Data()
+                    while let chunk = try file.read(upToCount: 256 * 1024), !chunk.isEmpty {
+                        guard chunk.count <= ChatAttachment.maxBytes - data.count else { throw ChatAttachment.Failure.size }
+                        data.append(chunk)
+                    }
+                    return data
+                }.value
+                try Task.checkCancellation()
+                let reference = try await api.upload(bytes, filename: url.lastPathComponent, in: conversation.id)
+                try Task.checkCancellation()
+                let edit = ChatAttachment.insert(reference, in: draft, selection: selection)
+                draft = edit.0
+                selection = edit.1
+                toolError = nil
+                focused = true
+            } catch { if !Task.isCancelled { toolError = error.localizedDescription } }
+            if !Task.isCancelled { uploadURL = nil }
+        }
+        .task(id: busy) {
+            requestedStop = false
+            guard busy, let runner = conversation.runner else { canInterrupt = false; return }
+            do {
+                let descriptor = try await api.controls(for: runner)
+                try Task.checkCancellation()
+                canInterrupt = descriptor.supports("interrupt")
+            } catch { if !Task.isCancelled { canInterrupt = false; toolError = error.localizedDescription } }
+        }
         .onChange(of: draft) { _, _ in dismissed = nil }
+    }
+
+    @MainActor private func stopReply() async {
+        guard busy, !requestedStop, let runner = conversation.runner else { return }
+        requestedStop = true
+        do { try await api.interrupt(conversation.id, runner: runner); toolError = nil }
+        catch { requestedStop = false; toolError = error.localizedDescription }
     }
 
     @MainActor private func lookup(_ request: SlashTrigger?) async {
