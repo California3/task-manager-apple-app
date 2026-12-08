@@ -202,9 +202,9 @@ struct TaskManagerAPI {
     }
 
     func context(_ sid: String) async throws -> ChatContext? {
-        struct Response: Decodable { let data: ChatContext? }
+        struct Response: Decodable { let ok: Bool?; let data: ChatContext? }
         let result: Response = try await request(["api", "claudes", sid, "sdk", "context-usage"])
-        return result.data
+        return result.ok == false ? nil : result.data
     }
 
     func fork(_ sid: String, through messageID: String? = nil) async throws -> Conversation {

@@ -7,6 +7,10 @@ struct SessionInfoView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var usage: ChatUsage?
     @State private var context: ChatContext?
+    @State private var usageRevision = UUID()
+    @State private var loadingUsage = true
+    @State private var usageError: String?
+    @State private var contextError: String?
     @State private var removingPins: Set<String> = []
     @State private var pinRevision = UUID()
     @State private var pins: [ChatPin] = []
@@ -34,19 +38,8 @@ struct SessionInfoView: View {
             List {
                 if loading { ProgressView("Loading session information") }
                 controlSections
-                Section("Usage") {
-                    if let tokens = usage?.totalTokens { LabeledContent("Tokens", value: tokens.formatted()) }
-                    if let cost = usage?.costUsd {
-                        LabeledContent("Estimated cost", value: cost.formatted(.currency(code: "USD").precision(.fractionLength(2...5))))
-                    }
-                    if let used = context?.totalTokens, let max = context?.maxTokens {
-                        LabeledContent("Context", value: "\(used.formatted()) / \(max.formatted())")
-                    }
-                    if let percent = context?.percentage {
-                        LabeledContent("Context used", value: (percent / 100).formatted(.percent.precision(.fractionLength(0...1))))
-                    }
-                    if !loading, usage?.totalTokens == nil, context == nil { Text("Usage unavailable").foregroundStyle(.secondary) }
-                }
+                SessionUsageSections(usage: usage, context: context, showsContext: controls?.supports("context_usage") == true,
+                                     loading: loadingUsage, usageError: usageError, contextError: contextError)
                 if !tasks.isEmpty {
                     Section("Agent tasks") {
                         ForEach(tasks) { task in
@@ -72,7 +65,7 @@ struct SessionInfoView: View {
             .task { await reload() }
             .refreshable { await reload() }
             .onChange(of: busy) { _, active in
-                if !active { Task { await loadControls() } }
+                if !active { Task { await loadControls(); await refreshUsage() } }
             }
         }
     }
@@ -128,28 +121,63 @@ struct SessionInfoView: View {
 
     @MainActor private func loadControls() async {
         guard !writing, let runner = conversation.runner else { return }
-        loadingControls = true
         let revision = UUID()
         loadRevision = revision
+        loadingControls = true
         controlError = nil
         do {
             async let stateRequest = api.sessionState(conversation.id, runner: runner)
             async let descriptorRequest = api.controls(for: runner)
             let (snapshot, descriptor) = try await (stateRequest, descriptorRequest)
-            let options = descriptor.supports("model_set") ? try await api.modelCatalog(for: snapshot) : nil
             try Task.checkCancellation()
-            guard loadRevision == revision else { return }
-            let updateChoice = state?.model != snapshot.model || state == nil
+            guard revision == loadRevision else { return }
+            if state == nil || state?.model != snapshot.model { choice = SessionModelChoice(snapshot.model ?? "") }
             state = snapshot
             controls = descriptor
-            catalog = options
-            if updateChoice { choice = SessionModelChoice(snapshot.model ?? "") }
+            if descriptor.supports("model_set") {
+                let options = try await api.modelCatalog(for: snapshot)
+                try Task.checkCancellation()
+                guard revision == loadRevision else { return }
+                catalog = options
+            } else {
+                catalog = nil
+            }
         } catch {
-            guard !Task.isCancelled, loadRevision == revision else { return }
-            state = nil
+            guard !Task.isCancelled, revision == loadRevision else { return }
+            catalog = nil
             controlError = error.localizedDescription
         }
         loadingControls = false
+    }
+
+    @MainActor private func refreshUsage() async {
+        let revision = UUID()
+        usageRevision = revision
+        loadingUsage = true
+        async let billing = api.usage(conversation.id)
+        if controls?.supports("context_usage") == true {
+            do {
+                let result = try await api.context(conversation.id)
+                guard !Task.isCancelled, revision == usageRevision else { return }
+                context = result
+                contextError = nil
+            } catch {
+                guard !Task.isCancelled, revision == usageRevision else { return }
+                context = nil
+                contextError = error.localizedDescription
+            }
+        } else { context = nil }
+        do {
+            let result = try await billing
+            guard !Task.isCancelled, revision == usageRevision else { return }
+            usage = result
+            usageError = nil
+        } catch {
+            guard !Task.isCancelled, revision == usageRevision else { return }
+            usage = nil
+            usageError = error.localizedDescription
+        }
+        loadingUsage = false
     }
 
     @MainActor private func applyModel(_ snapshot: SessionControlState, model: String) async {
@@ -162,6 +190,7 @@ struct SessionInfoView: View {
         } catch { notice = error.localizedDescription }
         writing = false
         await loadControls()
+        await refreshUsage()
     }
 
     @MainActor private func unpin(_ pin: ChatPin) async {
@@ -179,10 +208,8 @@ struct SessionInfoView: View {
         errors = []
         defer { loading = false }
         async let controlRefresh: Void = loadControls()
-        do { usage = try await api.usage(conversation.id) } catch { errors.append("Usage: " + error.localizedDescription) }
         if conversation.runner == "sdk" {
             do { tasks = try await api.nativeTasks(conversation.id) } catch { errors.append("Tasks: " + error.localizedDescription) }
-            do { context = try await api.context(conversation.id) } catch { errors.append("Context: " + error.localizedDescription) }
         }
         let revision = UUID()
         pinRevision = revision
@@ -191,5 +218,6 @@ struct SessionInfoView: View {
             if pinRevision == revision { pins = result }
         } catch { errors.append("Pins: " + error.localizedDescription) }
         await controlRefresh
+        await refreshUsage()
     }
 }

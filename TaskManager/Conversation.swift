@@ -58,15 +58,61 @@ struct ChatEvent: Decodable, Identifiable, Equatable {
     var visible: Bool { (role == "user" || role == "assistant") && !text.isEmpty }
 }
 
+struct TokenBreakdown: Decodable {
+    let inputTokens: Int?
+    let outputTokens: Int?
+    let cacheReadInputTokens: Int?
+    let cacheCreationInputTokens: Int?
+    let costUsd: Double?
+    let estimatedCostUsd: Double?
+
+    var hasData: Bool {
+        inputTokens != nil || outputTokens != nil || cacheReadInputTokens != nil ||
+            cacheCreationInputTokens != nil || costUsd != nil
+    }
+}
+
 struct ChatUsage: Decodable {
     let totalTokens: Int?
-    let costUsd: Double?
+    let cacheHitPct: Double?
+    let totals: TokenBreakdown
+    let byModel: [String: TokenBreakdown]
+
+    enum CodingKeys: String, CodingKey { case totalTokens, cacheHitPct, byModel }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        totalTokens = try fields.decodeIfPresent(Int.self, forKey: .totalTokens)
+        cacheHitPct = try fields.decodeIfPresent(Double.self, forKey: .cacheHitPct)
+        totals = try TokenBreakdown(from: decoder)
+        byModel = try fields.decodeIfPresent([String: TokenBreakdown].self, forKey: .byModel) ?? [:]
+    }
+
+    var hasData: Bool { totalTokens != nil || cacheHitPct != nil || totals.hasData || !byModel.isEmpty }
 }
 
 struct ChatContext: Decodable {
+    struct Category: Decodable {
+        let name: String
+        let tokens: Int
+    }
     let totalTokens: Int?
     let maxTokens: Int?
     let percentage: Double?
+    let contextTokens: Int?
+    let contextWindow: Int?
+    let contextPercent: Double?
+    let categories: [Category]?
+    let isAutoCompactEnabled: Bool?
+    let autoCompactThreshold: Int?
+
+    var used: Int? { totalTokens ?? contextTokens }
+    var capacity: Int? { maxTokens ?? contextWindow }
+    var fractionUsed: Double? {
+        guard let used, used >= 0, let capacity, capacity > 0 else { return nil }
+        let fraction = (percentage ?? contextPercent).map { $0 / 100 } ?? Double(used) / Double(capacity)
+        return min(1, max(0, fraction))
+    }
 }
 
 struct ChatPin: Decodable, Identifiable {

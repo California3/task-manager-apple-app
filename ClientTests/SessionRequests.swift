@@ -142,6 +142,25 @@ struct SessionRequests {
         expect("PATCH", "/session-1", body: ["model":""], reply: stateRow(model: "", running: false))
         try await api.changeModel(to: "", from: stopped)
         print("PASS session model catalog, 1M, reset, active and stopped sessions, busy and identity guards")
+        let detail = #"{"total_tokens":100,"input_tokens":60,"output_tokens":20,"cache_read_input_tokens":18,"cache_creation_input_tokens":2,"cost_usd":0.12,"estimated_cost_usd":0.01,"cache_hit_pct":22.5,"by_model":{"orbit_v2":{"input_tokens":60,"cost_usd":0.12}}}"#
+        expect("GET", "/session-1/cost-tokens", reply: detail)
+        let usage = try await api.usage(sid)
+        try check(usage.totalTokens == 100 && usage.cacheHitPct == 22.5 && usage.totals.cacheReadInputTokens == 18 &&
+                  usage.totals.estimatedCostUsd == 0.01 && usage.byModel["orbit_v2"]?.costUsd == 0.12, "usage breakdown")
+        expect("GET", "/session-1/cost-tokens", reply: #"{"total_tokens":null,"cost_usd":null,"by_model":{}}"#)
+        try check(try await !api.usage(sid).hasData, "missing usage")
+        expect("GET", "/session-1/cost-tokens", reply: #"{"cost_usd":0,"output_tokens":0}"#)
+        try check(try await api.usage(sid).hasData, "zero usage")
+        for (payload, fraction): (String, Double?) in [
+            (#"{"ok":true,"data":{"totalTokens":125,"maxTokens":1000,"percentage":12.5}}"#, 0.125),
+            (#"{"ok":true,"data":{"context_tokens":250,"context_window":1000}}"#, 0.25),
+            (#"{"ok":true,"data":{"totalTokens":0,"maxTokens":0}}"#, nil),
+            (#"{"ok":false,"data":{"totalTokens":400,"maxTokens":800}}"#, nil)
+        ] {
+            expect("GET", "/session-1/sdk/context-usage", reply: payload)
+            try check(try await api.context(sid)?.fractionUsed == fraction, "context window")
+        }
+        print("PASS token and cost breakdowns, zero versus unavailable usage, native and plugin context windows")
         try check(Interceptor.pending.isEmpty, "all expected requests consumed")
         try await verifyTranscript()
         print("PASS create, rename, star, unpin, legacy list, pagination, full and message-bound forks, response identity and denied writes")
