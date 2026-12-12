@@ -33,7 +33,7 @@ final class WorkspaceFlowTests: XCTestCase {
             tree.name = "Accessibility hierarchy at failure"
             tree.lifetime = .keepAlways
             self.add(tree)
-            self.capture(app, "Screen at failure")
+            self.capture("Screen at failure")
         }
         if landscape {
             waitUntil("The iPad window must be landscape.") { app.frame.width > app.frame.height }
@@ -101,10 +101,18 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testConnectAndChatOverHTTPS() throws {
+        let monitor = addUIInterruptionMonitor(withDescription: "Decline saving the synthetic credential") { prompt in
+            let decline = prompt.buttons["Not Now"]
+            guard prompt.label == "Save Password?" || prompt.staticTexts["Save Password?"].exists,
+                  decline.exists else { return false }
+            decline.tap()
+            return true
+        }
+        defer { removeUIInterruptionMonitor(monitor) }
         let app = try openChat(login: true)
-        let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
+        let composer = app.textViews["chat-composer"]
         let message = "Check " + UUID().uuidString.prefix(8)
-        composer.tap()
+        focusAfterLogin(composer, in: app)
         composer.typeText(message)
         app.buttons["chat-send"].tap()
         let reply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Received " + message)).firstMatch
@@ -115,11 +123,28 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launch()
         enterChat("sample", in: app)
         let next = "Restored " + UUID().uuidString.prefix(8)
-        composer.tap()
+        focusAfterLogin(composer, in: app)
         composer.typeText(next)
         app.buttons["chat-send"].tap()
         let restoredReply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Received " + next)).firstMatch
         XCTAssertTrue(restoredReply.waitForExistence(timeout: 15))
+    }
+
+    @MainActor
+    private func focusAfterLogin(_ composer: XCUIElement, in app: XCUIApplication) {
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let keyboard = app.keyboards.firstMatch
+        let deadline = Date.now.addingTimeInterval(20)
+        repeat {
+            for scene in [system, app] {
+                let decline = scene.buttons["Not Now"].firstMatch
+                if (scene.staticTexts["Save Password?"].firstMatch.exists || scene.sheets["Save Password?"].firstMatch.exists),
+                   decline.exists, decline.isHittable { decline.tap() }
+            }
+            composer.tap()
+            if keyboard.waitForExistence(timeout: 2) { return }
+        } while Date.now < deadline
+        XCTFail("The chat keyboard did not open after the connection form closed.")
     }
 
     @MainActor
@@ -240,7 +265,7 @@ final class WorkspaceFlowTests: XCTestCase {
         editor.typeText("/rev")
         let result = app.buttons["completion-/review-notes"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
-        capture(app, withTab ? "Keyboard skill suggestions" : "Touch skill suggestions")
+        capture(withTab ? "Keyboard skill suggestions" : "Touch skill suggestions")
         if withTab {
             editor.typeKey(XCUIKeyboardKey.tab.rawValue, modifierFlags: [])
         } else {
@@ -255,7 +280,7 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertFalse(reply.exists)
         app.buttons["chat-send"].tap()
         XCTAssertTrue(reply.waitForExistence(timeout: 15))
-        capture(app, "Chat bubbles and composer")
+        capture("Chat bubbles and composer")
     }
 
     @MainActor
@@ -279,7 +304,7 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertTrue(marker.exists && marker.isHittable, "Middle-of-history reference turn must be visible before switching.")
         let offset = marker.frame.midY - history.frame.minY
-        capture(app, "iPad field notes before switching")
+        capture("iPad field notes before switching")
         listB.tap()
         let garden = app.descendants(matching: .any).matching(identifier: "chat-turn-garden-intro").firstMatch
         XCTAssertTrue(garden.waitForExistence(timeout: 12))
@@ -289,14 +314,14 @@ final class WorkspaceFlowTests: XCTestCase {
         editor.tap()
         editor.typeText("Water seedlings")
         waitForValue("Water seedlings", in: editor)
-        capture(app, "iPad garden conversation with separate draft")
+        capture("iPad garden conversation with separate draft")
         listA.tap()
         waitForValue("Continue field notes", in: editor)
         waitUntil("Return to within one bubble of the earlier reading position.") {
             marker.exists && marker.isHittable && abs(marker.frame.midY - history.frame.minY - offset) <= max(70, marker.frame.height)
         }
         XCTAssertFalse(garden.exists)
-        capture(app, "iPad restored field notes")
+        capture("iPad restored field notes")
         listB.tap()
         XCTAssertTrue(garden.waitForExistence(timeout: 12))
         waitForValue("Water seedlings", in: editor)
@@ -312,8 +337,8 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTFail(message, file: file, line: line)
     }
 
-    @MainActor private func capture(_ app: XCUIApplication, _ name: String) {
-        let frame = XCTAttachment(screenshot: app.screenshot(), quality: .original)
+    @MainActor private func capture(_ name: String) {
+        let frame = XCTAttachment(screenshot: XCUIScreen.main.screenshot(), quality: .original)
         frame.name = name
         frame.lifetime = .keepAlways
         add(frame)

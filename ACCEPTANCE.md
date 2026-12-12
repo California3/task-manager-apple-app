@@ -13,7 +13,7 @@ Record the revision, Xcode build, SDK, simulator runtime, device or simulator mo
 | Accessibility | With accessibility text sizes, VoiceOver, Reduce Transparency and both appearances, navigate through the list, messages, composer and error recovery. | Controls have intelligible labels. Text stays readable, can wrap, and remains reachable with the keyboard open. |
 | Tasks and todos | In the demo open Build weekly report, inspect progress and logs, then create and complete a todo. Repeat the hinge sequence while composing a todo. | The selected task, its progress and logs, and the unfinished todo survive each transition. |
 
-Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script builds the iOS 18+ app against SDK 27.1 and runs the native flow on an iPhone 17 (runtime 27.0) and iPhone Duo (runtime 27.1), plus two targeted iPad Pro 11-inch (M5) cases on runtime 27.0. It creates disposable simulators, installs a short-lived test CA in each, and starts a loopback-only HTTPS peer. The chat test enters the address and synthetic credential in Settings, opens a session, sends from the keyboard and checks the streamed reply. The suite also exercises session controls and demo task/todo rotation. Set `APPLE_CHECK_RESULTS` to a fresh directory to retain the per-device xcresults and simulator capability inventory. The manual workflow preserves these for three days.
+Run `scripts/check-iphone.sh` on a Mac with Xcode 27.1 selected. The script builds the iOS 18+ app against SDK 27.1 and runs the native flow on an iPhone 17 (runtime 27.0) and iPhone Duo (runtime 27.1), plus iPad Pro 11-inch (M5) on runtime 27.0. The landscape batch below selects five cases; the full suite also covers tasks, session controls and activity. It creates disposable simulators, installs a short-lived test CA in each, and starts a loopback-only HTTPS peer. The chat test enters the address and synthetic credential in Settings, opens a session, sends from the keyboard and checks the streamed reply. The suite also exercises session controls and demo task/todo rotation. Set `APPLE_CHECK_RESULTS` to a fresh directory to retain the per-device xcresults and simulator capability inventory. The manual workflow preserves these for three days.
 
 ## Next simulator batch
 
@@ -63,3 +63,16 @@ The composer supports backend-advertised commands that use ordinary chat message
 ## Landscape batch
 
 The manual workflow defaults to the landscape suite. iPhone 17 exercises Settings, Keychain and a normal relaunch. Other chat checks launch a debug simulator against a unique synthetic loopback instance without writing a profile. iPad starts in landscape, captures both conversation histories and verifies two independent drafts and the screen position of a middle transcript turn. Touch and Tab each exercise skill selection and explicit send in a fresh instance. A failed UI assertion retains the app hierarchy and an original screenshot. Duo runs a chat control on its own simulator; an inner-display result requires a separate recorded hinge state.
+
+
+### December 12 simulator results
+
+[Run 4](https://github.com/California3/task-manager-apple-app/actions/runs/49015966118) tested `1ef6e95` on the standard Xcode 27 image. Xcode 27.1 (27A9275), the device and simulator SDKs at 27.1, and the Release device build were verified.
+
+| Device | Observed outcome |
+| --- | --- |
+| iPad Pro 11-inch (M5), 27.0, landscape | The sidebar switched between two distinct histories. Both drafts survived the round trip, and the middle reading marker returned within the asserted tolerance of one bubble. Touch and Tab both displayed a skill suggestion. The editor still held the search prefix after selection in each case. Explicit send was not reached. |
+| iPhone Duo, 27.1 | Touch displayed the skill suggestion, but the editor still held the search prefix after selection. The runner recorded no hinge state. |
+| iPhone 17, 27.0 | The Settings connection opened the chat. The recording shows a delayed system Save Password prompt before the first message could be typed. Relaunch and the second reply were not reached. |
+
+The next device run should verify completed skill insertion, parameter entry and a streamed reply on both input paths, plus login, first send and send after relaunch on iPhone. The screen-level screenshot capture also needs verification in landscape. Full-frame iPad video remains available for comparison at 19 and 25 seconds in the Tab case of run 4.
