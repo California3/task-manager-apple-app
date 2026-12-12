@@ -3,6 +3,12 @@ import UIKit
 
 enum ComposerKey { case next, previous, choose, dismiss }
 
+struct ComposerReplacement {
+    let id = UUID()
+    let text: String
+    let selection: NSRange
+}
+
 final class CompletionTextView: UITextView {
     var handle: ((ComposerKey) -> Void)?
     var offeringChoices = false
@@ -29,7 +35,7 @@ struct ComposerTextView: UIViewRepresentable {
     @Binding var selection: NSRange
     @Binding var focused: Bool
     @Binding var composing: Bool
-    let editRevision: Int
+    let replacement: ComposerReplacement?
     let sendRevision: Int
     let choices: Bool
     let handle: (ComposerKey) -> Void
@@ -54,12 +60,18 @@ struct ComposerTextView: UIViewRepresentable {
         defer { context.coordinator.syncing = false }
         let coordinator = context.coordinator
         // UIKit owns typing and marked text. Only explicit external edits replace its buffer.
-        if view.markedTextRange == nil &&
-            (coordinator.editRevision != editRevision || coordinator.sendRevision != sendRevision) {
-            coordinator.editRevision = editRevision
+        if view.markedTextRange == nil {
+            let didSend = coordinator.sendRevision != nil && coordinator.sendRevision != sendRevision
+            if coordinator.sendRevision == nil {
+                coordinator.apply(text, selection: selection, to: view)
+            } else if didSend {
+                coordinator.apply(text, selection: NSRange(location: (text as NSString).length, length: 0), to: view)
+            } else if let replacement, coordinator.replacementID != replacement.id {
+                // The represented view may update before the parent draft binding is re-read.
+                coordinator.apply(replacement.text, selection: replacement.selection, to: view)
+            }
+            coordinator.replacementID = replacement?.id
             coordinator.sendRevision = sendRevision
-            if view.text != text { view.text = text }
-            if Range(selection, in: text) != nil, view.selectedRange != selection { view.selectedRange = selection }
         }
         view.offeringChoices = choices
         view.handle = handle
@@ -78,9 +90,15 @@ struct ComposerTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var owner: ComposerTextView
         var syncing = false
-        var editRevision: Int?
+        var replacementID: UUID?
         var sendRevision: Int?
         init(_ owner: ComposerTextView) { self.owner = owner }
+
+        func apply(_ text: String, selection: NSRange, to view: UITextView) {
+            if view.text != text { view.text = text }
+            if Range(selection, in: text) != nil, view.selectedRange != selection { view.selectedRange = selection }
+            view.invalidateIntrinsicContentSize()
+        }
 
         func textViewDidChange(_ view: UITextView) {
             guard !syncing else { return }

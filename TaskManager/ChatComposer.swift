@@ -13,7 +13,7 @@ struct ChatComposer: View {
     let openActivity: () -> Void
     let send: () -> Void
 
-    @State private var editRevision = 0
+    @State private var replacement: ComposerReplacement?
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var composing = false
     @State private var choosingFile = false
@@ -42,13 +42,13 @@ struct ChatComposer: View {
 
     var body: some View {
         VStack(spacing: 4) {
-            if hasChoices {
+            if hasChoices, let offer = displayed {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 1) {
                             ForEach(Array(options.enumerated()), id: \.element.id) { index, option in
                                 Button {
-                                    accept(option)
+                                    accept(option, for: offer)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(verbatim: option.token).font(.body.weight(.medium))
@@ -93,7 +93,7 @@ struct ChatComposer: View {
                     Image(systemName: "plus").frame(width: 44, height: 44)
                 }.accessibilityLabel("Composer tools")
                 ComposerTextView(text: $draft, selection: $selection, focused: $focused, composing: $composing,
-                                 editRevision: editRevision, sendRevision: sendRevision, choices: hasChoices, handle: handle)
+                                 replacement: replacement, sendRevision: sendRevision, choices: hasChoices, handle: handle)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty {
                             Text("Message").foregroundStyle(.secondary).padding(.top, 10)
@@ -139,9 +139,7 @@ struct ChatComposer: View {
                 let reference = try await api.upload(bytes, filename: url.lastPathComponent, in: conversation.id)
                 try Task.checkCancellation()
                 let edit = ChatAttachment.insert(reference, in: draft, selection: selection)
-                draft = edit.0
-                selection = edit.1
-                editRevision += 1
+                replaceDraft(with: edit.0, selection: edit.1)
                 toolError = nil
                 focused = true
             } catch { if !Task.isCancelled { toolError = error.localizedDescription } }
@@ -207,21 +205,26 @@ struct ChatComposer: View {
     }
 
     private func handle(_ key: ComposerKey) {
-        guard hasChoices else { return }
+        guard let offer = displayed, !options.isEmpty else { return }
         switch key {
         case .next: selected = (selected + 1) % options.count
         case .previous: selected = (selected + options.count - 1) % options.count
-        case .choose: if options.indices.contains(selected) { accept(options[selected]) }
+        case .choose: if options.indices.contains(selected) { accept(options[selected], for: offer) }
         case .dismiss: dismissed = trigger
         }
     }
 
-    private func accept(_ option: SlashOption) {
-        guard hasChoices, let result = trigger?.inserting(option.token, in: draft) else { return }
+    private func accept(_ option: SlashOption, for offer: SlashTrigger) {
+        // A picker tap may move focus before its action. Recheck the original fragment in the current draft.
+        guard let result = offer.inserting(option.token, in: draft) else { return }
         options = []
-        draft = result.text
-        selection = result.selection
-        editRevision += 1
+        replaceDraft(with: result.text, selection: result.selection)
         focused = true
+    }
+
+    private func replaceDraft(with text: String, selection: NSRange) {
+        draft = text
+        self.selection = selection
+        replacement = ComposerReplacement(text: text, selection: selection)
     }
 }
