@@ -15,6 +15,7 @@ struct ConversationsView: View {
     @State private var editor: ConversationEditorMode?
     @State private var updatingStars: Set<String> = []
     @State private var listRevision = UUID()
+    @State private var visibility = NavigationSplitViewVisibility.all
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
 
     private var matches: [Conversation] {
@@ -25,7 +26,7 @@ struct ConversationsView: View {
     }
 
     var body: some View {
-        NavigationSplitView(preferredCompactColumn: $preferredColumn) {
+        NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $preferredColumn) {
             List(selection: $selected) {
                 if let error { Text(error).foregroundStyle(.red) }
                 ForEach(matches) { session in
@@ -175,6 +176,7 @@ private struct TranscriptView: View {
     @State private var history = ConversationHistory()
     @State private var fetchingOlder = false
     @State private var sending = false
+    @State private var sendRevision = 0
     @State private var streamBusy: Bool?
     @State private var compactPending = false
     @State private var streamError: String?
@@ -221,9 +223,10 @@ private struct TranscriptView: View {
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
+            .accessibilityIdentifier("chat-history")
             .scrollPosition(id: $visibleTurn, anchor: .top)
             .onChange(of: visibleTurn) { _, turn in
-                if history.loaded, revealID == nil, !followsLatest, let turn, turn != "chat-bottom" {
+                if history.loaded, !restoringPosition, revealID == nil, !followsLatest, let turn, turn != "chat-bottom" {
                     readingAnchor = turn
                 }
             }
@@ -233,11 +236,11 @@ private struct TranscriptView: View {
                 geometry.visibleRect.maxY >= geometry.contentSize.height - 60
             } action: { _, nearBottom in
                 followsLatest = nearBottom
-                if nearBottom && history.loaded && revealID == nil { readingAnchor = nil }
+                if nearBottom && history.loaded && !restoringPosition && revealID == nil { readingAnchor = nil }
             }
             .defaultScrollAnchor(followsLatest ? .bottom : nil, for: .sizeChanges)
             .onChange(of: history.turns.last?.id) { previous, _ in
-                if followsLatest && revealID == nil {
+                if followsLatest && !restoringPosition && revealID == nil {
                     withAnimation(reduceMotion || previous == nil ? nil : .easeOut(duration: 0.18)) {
                         proxy.scrollTo("chat-bottom", anchor: .bottom)
                     }
@@ -254,7 +257,7 @@ private struct TranscriptView: View {
                     followsLatest = false
                     await Task.yield()
                     try Task.checkCancellation()
-                    proxy.scrollTo(id, anchor: .center)
+                    proxy.scrollTo(id, anchor: restoringPosition ? .top : .center)
                 } catch {
                     if !Task.isCancelled {
                         if restoringPosition { readingAnchor = nil } else { actionError = error.localizedDescription }
@@ -281,7 +284,7 @@ private struct TranscriptView: View {
                     }
                     if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
                         ChatComposer(api: api, conversation: conversation, draft: $draft, focused: $composerFocused,
-                                     sending: sending, busy: streamBusy ?? conversation.replying ?? false, openInfo: { composerFocused = false; panel = .information },
+                                     sendRevision: sendRevision, sending: sending, busy: streamBusy ?? conversation.replying ?? false, openInfo: { composerFocused = false; panel = .information },
                                      openActivity: { composerFocused = false; panel = .activity }, send: { Task { await send() } })
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
@@ -383,9 +386,10 @@ private struct TranscriptView: View {
         streamBusy = nil
         streamError = nil
         let restore = !history.loaded ? readingAnchor : nil
+        if restore != nil { restoringPosition = true }
         do {
             try await refreshHistory()
-            if let restore { restoringPosition = true; revealID = restore }
+            if let restore { revealID = restore }
             let bytes = try await api.live(conversation.id)
             try await refreshHistory()
             for try await line in bytes.lines where line.hasPrefix("data:") {
@@ -429,7 +433,7 @@ private struct TranscriptView: View {
         let message = draft
         do {
             try await api.send(message, to: conversation.id)
-            if draft == message { draft = "" }
+            if draft == message { draft = ""; sendRevision += 1 }
             actionError = nil
             followsLatest = true
             if streamError != nil { generation += 1 }

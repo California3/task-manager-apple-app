@@ -50,6 +50,11 @@ struct ControlRoundTrip {
         try require(try await blue.history(sid).messages.contains { $0.role == "user" && $0.text == invocation },
                     "skill plus arguments use normal message route")
         print("PASS scoped skills, command aliases, Unicode cursor, literal invocation with arguments")
+        let reading = try await red.history("reading")
+        let garden = try await red.history("garden")
+        try require(reading.messages.count == 40 && reading.messages[19].uuid == "read-20", "stable reading checkpoint")
+        try require(garden.messages.map(\.id) == ["garden-intro"], "distinct second conversation")
+        print("PASS independent landscape fixture transcripts and stable reading checkpoint")
         let workers = try await red.subagents(sid)
         try require(workers.count == 1 && workers[0].finalSummary == "Two notes reviewed", "filter worker parent")
         try require(try await blue.subagents(sid).first?.title == "Blue worker", "worker backend scope")

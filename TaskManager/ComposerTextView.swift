@@ -29,6 +29,8 @@ struct ComposerTextView: UIViewRepresentable {
     @Binding var selection: NSRange
     @Binding var focused: Bool
     @Binding var composing: Bool
+    let editRevision: Int
+    let sendRevision: Int
     let choices: Bool
     let handle: (ComposerKey) -> Void
 
@@ -50,7 +52,12 @@ struct ComposerTextView: UIViewRepresentable {
         context.coordinator.owner = self
         context.coordinator.syncing = true
         defer { context.coordinator.syncing = false }
-        if view.markedTextRange == nil {
+        let coordinator = context.coordinator
+        // UIKit owns typing and marked text. Only explicit external edits replace its buffer.
+        if view.markedTextRange == nil &&
+            (coordinator.editRevision != editRevision || coordinator.sendRevision != sendRevision) {
+            coordinator.editRevision = editRevision
+            coordinator.sendRevision = sendRevision
             if view.text != text { view.text = text }
             if Range(selection, in: text) != nil, view.selectedRange != selection { view.selectedRange = selection }
         }
@@ -71,6 +78,8 @@ struct ComposerTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var owner: ComposerTextView
         var syncing = false
+        var editRevision: Int?
+        var sendRevision: Int?
         init(_ owner: ComposerTextView) { self.owner = owner }
 
         func textViewDidChange(_ view: UITextView) {

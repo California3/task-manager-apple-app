@@ -59,3 +59,7 @@ The simulator script records the model, device type, runtime and UDID beside eac
 A Duo simulator destination establishes the device model only. The previous runner's simctl and simctl io help exposed no hinge or pose command. Attach separate Device Hub evidence before labeling a capture as an inner or outer display. A rotation changes orientation only. Keep unverified poses out of the comparison page.
 
 The composer supports backend-advertised commands that use ordinary chat messages, skill spelling from runner metadata, profile-specific skill lookup, confirmed model and compact controls in session information, file references, and stopping a supported reply. Desktop controls for mode changes, context clearing, emulated goals, queue editing, workspace browsing and mentions are separate features. Browser window capture is platform-specific.
+
+## Landscape batch
+
+The manual workflow defaults to the landscape suite. iPhone 17 exercises Settings, Keychain and a normal relaunch. Other chat checks launch a debug simulator against a unique synthetic loopback instance without writing a profile. iPad starts in landscape, captures both conversation histories and verifies two independent drafts and the screen position of a middle transcript turn. Touch and Tab each exercise skill selection and explicit send in a fresh instance. A failed UI assertion retains the app hierarchy and an original screenshot. Duo runs a chat control on its own simulator; an inner-display result requires a separate recorded hinge state.

@@ -18,14 +18,30 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func openChat(_ sid: String = "sample") throws -> XCUIApplication {
+    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("The HTTPS peer runs on the simulator host.")
         #else
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
-        XCUIDevice.shared.orientation = .portrait
+        if !login { app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString }
+        XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
         app.launch()
+        addTeardownBlock { @MainActor in
+            guard (self.testRun?.failureCount ?? 0) > 0, app.state == .runningForeground else { return }
+            let tree = XCTAttachment(string: app.debugDescription)
+            tree.name = "Accessibility hierarchy at failure"
+            tree.lifetime = .keepAlways
+            self.add(tree)
+            self.capture(app, "Screen at failure")
+        }
+        if landscape {
+            waitUntil("The iPad window must be landscape.") { app.frame.width > app.frame.height }
+        }
+        if !login {
+            enterChat(sid, in: app)
+            return app
+        }
         let address = app.textFields["Server URL"]
         XCTAssertTrue(address.waitForExistence(timeout: 8))
         address.tap()
@@ -85,7 +101,7 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testConnectAndChatOverHTTPS() throws {
-        let app = try openChat()
+        let app = try openChat(login: true)
         let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
         let message = "Check " + UUID().uuidString.prefix(8)
         composer.tap()
@@ -207,29 +223,32 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testComposerCompletesSkillBeforeExplicitSend() throws {
-        let app = try openChat()
-        let tablet = UIDevice.current.userInterfaceIdiom == .pad
-        if tablet {
-            XCUIDevice.shared.orientation = .landscapeLeft
-            let selected = app.buttons["chat-session-sample"]
-            XCTAssertTrue(selected.waitForExistence(timeout: 8))
-            XCTAssertTrue(selected.isHittable)
-            capture(app, "iPad sidebar and selected conversation")
-        }
-        defer { XCUIDevice.shared.orientation = .portrait }
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        try completeSkill(in: app, withTab: false)
+    }
+
+    @MainActor
+    func testLandscapeSkillCompletionWithTab() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad keyboard acceptance") }
+        let app = try openChat(landscape: true)
+        try completeSkill(in: app, withTab: true)
+    }
+
+    @MainActor private func completeSkill(in app: XCUIApplication, withTab: Bool) throws {
         let editor = app.textViews["chat-composer"]
         editor.tap()
         editor.typeText("/rev")
         let result = app.buttons["completion-/review-notes"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
-        capture(app, "Skill suggestions")
-        if tablet {
+        capture(app, withTab ? "Keyboard skill suggestions" : "Touch skill suggestions")
+        if withTab {
             editor.typeKey(XCUIKeyboardKey.tab.rawValue, modifierFlags: [])
         } else {
             result.tap()
         }
         waitForValue("/review-notes ", in: editor)
         editor.typeText("sample notes")
+        waitForValue("/review-notes sample notes", in: editor)
         let reply = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chat-turn-", "Received /review-notes sample notes")
         ).firstMatch
@@ -237,6 +256,60 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["chat-send"].tap()
         XCTAssertTrue(reply.waitForExistence(timeout: 15))
         capture(app, "Chat bubbles and composer")
+    }
+
+    @MainActor
+    func testLandscapeChatSwitchRestoresDraftAndReadingPosition() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad sidebar acceptance") }
+        let app = try openChat("reading", landscape: true)
+        let listA = app.buttons["chat-session-reading"]
+        let listB = app.buttons["chat-session-garden"]
+        let editor = app.textViews["chat-composer"]
+        let history = app.scrollViews["chat-history"]
+        let marker = app.descendants(matching: .any).matching(identifier: "chat-turn-read-20").firstMatch
+        XCTAssertTrue(listA.isHittable && listB.isHittable)
+        editor.tap()
+        editor.typeText("Continue field notes")
+        waitForValue("Continue field notes", in: editor)
+        let lower = history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.76))
+        let upper = history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.36))
+        for _ in 0..<25 {
+            if marker.exists, marker.isHittable, history.frame.insetBy(dx: 0, dy: 20).contains(marker.frame) { break }
+            upper.press(forDuration: 0.1, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.2)
+        }
+        XCTAssertTrue(marker.exists && marker.isHittable, "Middle-of-history reference turn must be visible before switching.")
+        let offset = marker.frame.midY - history.frame.minY
+        capture(app, "iPad field notes before switching")
+        listB.tap()
+        let garden = app.descendants(matching: .any).matching(identifier: "chat-turn-garden-intro").firstMatch
+        XCTAssertTrue(garden.waitForExistence(timeout: 12))
+        XCTAssertFalse(marker.exists)
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        XCTAssertEqual(editor.value as? String ?? "", "")
+        editor.tap()
+        editor.typeText("Water seedlings")
+        waitForValue("Water seedlings", in: editor)
+        capture(app, "iPad garden conversation with separate draft")
+        listA.tap()
+        waitForValue("Continue field notes", in: editor)
+        waitUntil("Return to within one bubble of the earlier reading position.") {
+            marker.exists && marker.isHittable && abs(marker.frame.midY - history.frame.minY - offset) <= max(70, marker.frame.height)
+        }
+        XCTAssertFalse(garden.exists)
+        capture(app, "iPad restored field notes")
+        listB.tap()
+        XCTAssertTrue(garden.waitForExistence(timeout: 12))
+        waitForValue("Water seedlings", in: editor)
+    }
+
+    @MainActor private func waitUntil(_ message: String, file: StaticString = #filePath,
+                                      line: UInt = #line, _ condition: () -> Bool) {
+        let deadline = Date.now.addingTimeInterval(12)
+        repeat {
+            if condition() { return }
+            RunLoop.current.run(until: Date.now.addingTimeInterval(0.15))
+        } while Date.now < deadline
+        XCTFail(message, file: file, line: line)
     }
 
     @MainActor private func capture(_ app: XCUIApplication, _ name: String) {

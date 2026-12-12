@@ -1,6 +1,14 @@
 name: Verify Apple client
 on:
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Simulator acceptance scope
+        type: choice
+        default: landscape
+        options:
+          - landscape
+          - full
 
 permissions:
   contents: read
@@ -19,6 +27,7 @@ jobs:
       - name: Build and test iPhone, Duo and iPad
         run: scripts/check-iphone.sh
         env:
+          APPLE_CHECK_SUITE: ${{ inputs.suite }}
           APPLE_CHECK_RESULTS: ${{ runner.temp }}/apple-results
       - uses: actions/upload-artifact@v4
         if: always()

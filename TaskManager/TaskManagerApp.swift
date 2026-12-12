@@ -53,6 +53,14 @@ private struct AppWindow: View {
         }
         .task {
             guard api == nil, !showingDemo else { return }
+            #if DEBUG && targetEnvironment(simulator)
+            if let key = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"],
+               let instance = UUID(uuidString: key),
+               let url = URL(string: "https://127.0.0.1:18443/test-" + instance.uuidString) {
+                api = TaskManagerAPI(baseURL: url, token: "simulator-only")
+                return
+            }
+            #endif
             if savedDemo {
                 showingDemo = true
             } else if let url = try? TaskManagerAPI.serverURL(savedServer),

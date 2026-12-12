@@ -50,9 +50,20 @@ for model in 'iPhone 17' 'iPhone Duo' 'iPad Pro 11-inch (M5)'; do
   devices+=("$udid")
   printf '%s\t%s\t%s\t%s\n' "$model" "$type" "$runtime" "$udid" >> "$results/destinations.tsv"
   tests=()
+  suite=${APPLE_CHECK_SUITE:-full}
+  case "$suite" in full|landscape) ;; *) echo "Unknown suite: $suite" >&2; exit 2 ;; esac
+  prefix=WorkspaceUITests/WorkspaceFlowTests
   if [[ "$model" == iPad* ]]; then
-    tests=(-only-testing:WorkspaceUITests/WorkspaceFlowTests/testComposerCompletesSkillBeforeExplicitSend
-           -only-testing:WorkspaceUITests/WorkspaceFlowTests/testInspectSessionActivity)
+    tests=("-only-testing:$prefix/testLandscapeChatSwitchRestoresDraftAndReadingPosition"
+           "-only-testing:$prefix/testComposerCompletesSkillBeforeExplicitSend"
+           "-only-testing:$prefix/testLandscapeSkillCompletionWithTab")
+    if [[ "$suite" == full ]]; then tests+=("-only-testing:$prefix/testInspectSessionActivity"); fi
+  elif [[ "$suite" == landscape && "$model" == 'iPhone 17' ]]; then
+    tests=("-only-testing:$prefix/testConnectAndChatOverHTTPS")
+  elif [[ "$suite" == landscape ]]; then
+    tests=("-only-testing:$prefix/testComposerCompletesSkillBeforeExplicitSend")
+  elif [[ "$model" == 'iPhone Duo' ]]; then
+    tests=("-skip-testing:$prefix/testConnectAndChatOverHTTPS")
   fi
   xcrun simctl boot "$udid"
   xcrun simctl bootstatus "$udid" -b

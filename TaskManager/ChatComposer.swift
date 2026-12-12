@@ -6,12 +6,14 @@ struct ChatComposer: View {
     let conversation: Conversation
     @Binding var draft: String
     @Binding var focused: Bool
+    let sendRevision: Int
     let sending: Bool
     let busy: Bool
     let openInfo: () -> Void
     let openActivity: () -> Void
     let send: () -> Void
 
+    @State private var editRevision = 0
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var composing = false
     @State private var choosingFile = false
@@ -91,7 +93,7 @@ struct ChatComposer: View {
                     Image(systemName: "plus").frame(width: 44, height: 44)
                 }.accessibilityLabel("Composer tools")
                 ComposerTextView(text: $draft, selection: $selection, focused: $focused, composing: $composing,
-                                 choices: hasChoices, handle: handle)
+                                 editRevision: editRevision, sendRevision: sendRevision, choices: hasChoices, handle: handle)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty {
                             Text("Message").foregroundStyle(.secondary).padding(.top, 10)
@@ -139,6 +141,7 @@ struct ChatComposer: View {
                 let edit = ChatAttachment.insert(reference, in: draft, selection: selection)
                 draft = edit.0
                 selection = edit.1
+                editRevision += 1
                 toolError = nil
                 focused = true
             } catch { if !Task.isCancelled { toolError = error.localizedDescription } }
@@ -218,6 +221,7 @@ struct ChatComposer: View {
         options = []
         draft = result.text
         selection = result.selection
+        editRevision += 1
         focused = true
     }
 }

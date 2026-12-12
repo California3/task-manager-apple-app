@@ -20,6 +20,11 @@ class Chat:
         self.model = "orbit"
         self.used = 250
         self.turns = [self.turn("assistant", "Ready for a message")]
+        if sid == "reading":
+            self.turns = [dict(self.turn("assistant", f"Field note {n}: the next observation follows the marked trail."),
+                               uuid=f"read-{n:02d}") for n in range(1, 41)]
+        elif sid == "garden":
+            self.turns = [dict(self.turn("assistant", "Garden journal: seedlings opened today."), uuid="garden-intro")]
         self.archive = self.turn("assistant", "Archived checkpoint")
         self.archive["uuid"] = "archived-checkpoint"
         self.pins = {self.archive["uuid"]: {"uuid": self.archive["uuid"], "preview": "Archived checkpoint",
@@ -63,7 +68,7 @@ class Handler(BaseHTTPRequestHandler):
         instance, _, path = url.path.partition("/api/")
         with self.server.store_lock:
             if instance not in self.server.instances:
-                self.server.instances[instance] = {sid: Chat(sid) for sid in ("sample", "working", "paused", "paused-codex")}
+                self.server.instances[instance] = {sid: Chat(sid) for sid in ("sample", "working", "paused", "paused-codex", "reading", "garden")}
             return self.server.instances[instance], path.split("/"), parse_qs(url.query), instance
 
     def do_GET(self):
