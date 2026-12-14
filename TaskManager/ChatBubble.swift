@@ -16,10 +16,12 @@ struct ChatBubble: View {
                     Text(outgoing ? "You" : "Assistant").font(.caption.weight(.semibold))
                     if pinned { Label("Pinned", systemImage: "pin.fill").font(.caption2) }
                 }.foregroundStyle(.secondary)
-                Text(verbatim: turn.text)
-                    .font(.body)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+                if outgoing {
+                    Text(verbatim: turn.text).textSelection(.enabled)
+                } else {
+                    ChatMarkdown(source: turn.text).equatable()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             .background {
