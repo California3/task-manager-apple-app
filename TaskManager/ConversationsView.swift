@@ -176,7 +176,7 @@ private struct TranscriptView: View {
     @State private var history = ConversationHistory()
     @State private var fetchingOlder = false
     @State private var sending = false
-    @State private var sendRevision = 0
+    @State private var confirmedSend: ConfirmedChatSend?
     @State private var streamBusy: Bool?
     @State private var compactPending = false
     @State private var streamError: String?
@@ -284,7 +284,7 @@ private struct TranscriptView: View {
                     }
                     if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
                         ChatComposer(api: api, conversation: conversation, draft: $draft, focused: $composerFocused,
-                                     sendRevision: sendRevision, sending: sending, busy: streamBusy ?? conversation.replying ?? false, openInfo: { composerFocused = false; panel = .information },
+                                     confirmedSend: confirmedSend, sending: sending, busy: streamBusy ?? conversation.replying ?? false, openInfo: { composerFocused = false; panel = .information },
                                      openActivity: { composerFocused = false; panel = .activity }, send: { Task { await send() } })
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
@@ -433,7 +433,10 @@ private struct TranscriptView: View {
         let message = draft
         do {
             try await api.send(message, to: conversation.id)
-            if draft == message { draft = ""; sendRevision += 1 }
+            if draft == message {
+                draft = ""
+                confirmedSend = ConfirmedChatSend(submitted: message)
+            }
             actionError = nil
             followsLatest = true
             if streamError != nil { generation += 1 }

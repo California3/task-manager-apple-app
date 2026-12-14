@@ -6,7 +6,7 @@ struct ChatComposer: View {
     let conversation: Conversation
     @Binding var draft: String
     @Binding var focused: Bool
-    let sendRevision: Int
+    let confirmedSend: ConfirmedChatSend?
     let sending: Bool
     let busy: Bool
     let openInfo: () -> Void
@@ -93,7 +93,7 @@ struct ChatComposer: View {
                     Image(systemName: "plus").frame(width: 44, height: 44)
                 }.accessibilityLabel("Composer tools")
                 ComposerTextView(text: $draft, selection: $selection, focused: $focused, composing: $composing,
-                                 replacement: replacement, sendRevision: sendRevision, choices: hasChoices, handle: handle)
+                                 replacement: replacement, confirmedSend: confirmedSend, choices: hasChoices, handle: handle)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty {
                             Text("Message").foregroundStyle(.secondary).padding(.top, 10)

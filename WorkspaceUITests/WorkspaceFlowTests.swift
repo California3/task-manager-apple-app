@@ -117,7 +117,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["chat-send"].tap()
         let reply = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Received " + message)).firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 15))
-        XCTAssertFalse((composer.value as? String)?.contains(message) == true)
+        waitForValue("", in: composer)
         app.terminate()
         app.launchArguments = []
         app.launch()

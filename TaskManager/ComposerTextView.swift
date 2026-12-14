@@ -3,6 +3,11 @@ import UIKit
 
 enum ComposerKey { case next, previous, choose, dismiss }
 
+struct ConfirmedChatSend {
+    let id = UUID()
+    let submitted: String
+}
+
 struct ComposerReplacement {
     let id = UUID()
     let text: String
@@ -36,7 +41,7 @@ struct ComposerTextView: UIViewRepresentable {
     @Binding var focused: Bool
     @Binding var composing: Bool
     let replacement: ComposerReplacement?
-    let sendRevision: Int
+    let confirmedSend: ConfirmedChatSend?
     let choices: Bool
     let handle: (ComposerKey) -> Void
 
@@ -61,17 +66,19 @@ struct ComposerTextView: UIViewRepresentable {
         let coordinator = context.coordinator
         // UIKit owns typing and marked text. Only explicit external edits replace its buffer.
         if view.markedTextRange == nil {
-            let didSend = coordinator.sendRevision != nil && coordinator.sendRevision != sendRevision
-            if coordinator.sendRevision == nil {
+            if !coordinator.initialized {
                 coordinator.apply(text, selection: selection, to: view)
-            } else if didSend {
-                coordinator.apply(text, selection: NSRange(location: (text as NSString).length, length: 0), to: view)
+                coordinator.initialized = true
+            } else if let confirmedSend, coordinator.confirmationID != confirmedSend.id {
+                if view.text == confirmedSend.submitted {
+                    coordinator.apply("", selection: NSRange(location: 0, length: 0), to: view)
+                }
             } else if let replacement, coordinator.replacementID != replacement.id {
                 // The represented view may update before the parent draft binding is re-read.
                 coordinator.apply(replacement.text, selection: replacement.selection, to: view)
             }
             coordinator.replacementID = replacement?.id
-            coordinator.sendRevision = sendRevision
+            coordinator.confirmationID = confirmedSend?.id
         }
         view.offeringChoices = choices
         view.handle = handle
@@ -91,7 +98,8 @@ struct ComposerTextView: UIViewRepresentable {
         var owner: ComposerTextView
         var syncing = false
         var replacementID: UUID?
-        var sendRevision: Int?
+        var confirmationID: UUID?
+        var initialized = false
         init(_ owner: ComposerTextView) { self.owner = owner }
 
         func apply(_ text: String, selection: NSRange, to view: UITextView) {
