@@ -3,12 +3,11 @@ import SwiftUI
 struct SessionInfoView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
-    let pins: SessionPins
-    let revealPin: (String) -> Void
     @Binding var sending: Bool
     @Binding var streamBusy: Bool?
     private var busy: Bool { sending || streamBusy == true }
     @Binding var compactPending: Bool
+    var embedded = false
     @Environment(\.dismiss) private var dismiss
     @State private var usage: ChatUsage?
     @State private var context: ChatContext?
@@ -20,11 +19,37 @@ struct SessionInfoView: View {
     @State private var controls: RunnerControls?
     @State private var catalog: SessionModelCatalog?
     @State private var choice = SessionModelChoice("")
+    @State private var choosingModel = false
+    @State private var effort = ""
+    @State private var thinking = ThinkingMode.adaptive
+    @State private var budgetText = "16000"
+    @FocusState private var budgetFocused: Bool
+
+    private enum ThinkingMode: String, CaseIterable {
+        case adaptive = "Adaptive"
+        case off = "Off"
+        case fixed = "Fixed budget"
+    }
+
+    private static let effortOptions = [("", "Default"), ("low", "Low"), ("medium", "Medium"),
+                                        ("high", "High"), ("xhigh", "Extra high"), ("max", "Max")]
+
+    private var proposedThinkingBudget: Int? {
+        switch thinking {
+        case .adaptive: return nil
+        case .off: return 0
+        case .fixed: return Int(budgetText.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    private var thinkingBudgetValid: Bool { thinking != .fixed || (proposedThinkingBudget ?? 0) > 0 }
+
     @State private var confirmingModel = false
     @State private var confirmingCompact = false
     @State private var writing = false
     @State private var loadingControls = true
     @State private var notice: String?
+    @State private var reasoningNotice: String?
     @State private var controlError: String?
     @State private var loadRevision = UUID()
 
@@ -32,59 +57,73 @@ struct SessionInfoView: View {
         loadingControls || writing || compactPending || busy || state?.replying != false || state?.locked != false
     }
 
-    @State private var loading = true
-
     var body: some View {
-        NavigationStack {
-            List {
-                if loading { ProgressView("Loading session information") }
-                controlSections
-                SessionUsageSections(usage: usage, context: context, showsContext: controls?.supports("context_usage") == true,
-                                     loading: loadingUsage, usageError: usageError, contextError: contextError)
-                NavigationLink {
-                    SessionActivityView(api: api, conversation: conversation)
-                } label: { Label("Session activity", systemImage: "list.bullet.rectangle") }
-                NavigationLink {
-                    PinnedMessagesView(pins: pins, api: api, session: conversation.id, reveal: revealPin)
-                } label: { Label("Pinned messages", systemImage: "pin") }
+        if embedded { contents }
+        else {
+            NavigationStack {
+                contents.navigationTitle("Session settings")
+                    .toolbar { Button("Done") { dismiss() }.disabled(writing) }
             }
-            .navigationTitle("Session information")
-            .toolbar { Button("Done") { dismiss() }.disabled(writing) }
-            .interactiveDismissDisabled(writing)
-            .task { await reload() }
-            .refreshable {
-                await reload()
-                if !writing, !busy, state?.replying == false, controlError == nil { compactPending = false }
+        }
+    }
+
+    private var contents: some View {
+        Group {
+            if loadingControls && catalog == nil && (state == nil || controls?.supports("model_set") == true) && controlError == nil {
+                ProgressView("Loading session settings")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("session-settings-progress")
+            } else {
+                List {
+                    Section("Session information") {
+                        if let runner = state?.runner ?? conversation.runner {
+                            LabeledContent("Runner", value: runner)
+                        }
+                        let isRunning = state?.running ?? conversation.running
+                        if let isRunning {
+                            LabeledContent("Status", value: isRunning ? "Running" : "Session paused")
+                        }
+                    }
+                    controlSections
+                    reasoningSection
+                    SessionUsageSections(usage: usage, context: context, showsContext: state?.running == true && controls?.supports("context_usage") == true,
+                                         loading: loadingUsage, usageError: usageError, contextError: contextError)
+                }
+                .widePageRail(.settings, paneOwnsBackground: embedded)
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await reload()
+                    if !writing, !busy, state?.replying == false, controlError == nil { compactPending = false }
+                }
             }
-            .onChange(of: busy) { _, active in
-                if !active { Task { await loadControls(); await refreshUsage() } }
+        }
+        .fullScreenCover(isPresented: $choosingModel) {
+            if let snapshot = state, let catalog {
+                SessionModelBrowser(runner: snapshot.runner, runnerLabel: controls?.label ?? snapshot.runner,
+                                    catalog: catalog, choice: choice, current: SessionModelChoice(snapshot.model ?? ""), reload: {
+                    try await api.modelCatalog(for: snapshot, refresh: true)
+                }) { selection, refreshed in
+                    guard !blocked, state?.id == snapshot.id, state?.model == snapshot.model else { return }
+                    self.catalog = refreshed
+                    choice = selection
+                }
             }
+        }
+        .interactiveDismissDisabled(writing)
+        .task { await reload() }
+        .onChange(of: busy) { _, active in
+            if !active { Task { await loadControls(); await refreshUsage() } }
         }
     }
 
     @ViewBuilder private var controlSections: some View {
         if let state, let catalog, controls?.supports("model_set") == true {
             Section("Session model") {
-                Picker("Model", selection: $choice.base) {
-                    Text("Runner default").tag("")
-                    let choices = catalog.choices
-                    if !choice.base.isEmpty && !choices.contains(where: { $0.id == choice.base }) {
-                        Text(verbatim: choice.base).tag(choice.base)
-                    }
-                    ForEach(choices) { Text(verbatim: $0.label).tag($0.id) }
+                Button { choosingModel = true } label: {
+                    LabeledContent("Model", value: catalog.displayName(for: choice))
                 }
-                .pickerStyle(.menu)
                 .accessibilityIdentifier("session-model-picker")
-                .disabled(blocked)
-                .onChange(of: choice.base) { _, base in
-                    if base.isEmpty || catalog.supports1M != true { choice.extended = false }
-                }
-                if catalog.supports1M == true {
-                    Toggle("1M context window", isOn: $choice.extended)
-                        .disabled(blocked || choice.base.isEmpty)
-                        .accessibilityIdentifier("session-model-1m")
-                }
-                if catalog.choices.isEmpty { Text("The server returned no model choices.").font(.footnote) }
+                .disabled(blocked || catalog.catalogSource == "unsupported")
                 LabeledContent("Current", value: currentModelLabel(state, catalog))
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Current model")
@@ -132,6 +171,56 @@ struct SessionInfoView: View {
         }
     }
 
+    @ViewBuilder private var reasoningSection: some View {
+        if let state, let controls, controls.supports("effort_set") || controls.supports("thinking_set") {
+            let disabled = blocked || !state.running
+            Section {
+                if controls.supports("effort_set") {
+                    Picker("Reasoning effort", selection: $effort) {
+                        ForEach(Self.effortOptions, id: \.0) { option in
+                            Text(option.1).tag(option.0)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("session-reasoning-effort")
+                    .disabled(disabled)
+                    Button("Apply effort") { Task { await applyEffort(state) } }
+                        .accessibilityIdentifier("session-reasoning-apply")
+                        .disabled(disabled || effort == state.reasoningEffort)
+                }
+                if controls.supports("thinking_set") {
+                    Picker("Extended thinking", selection: $thinking) {
+                        ForEach(ThinkingMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .accessibilityIdentifier("session-thinking-mode")
+                    .disabled(disabled)
+                    if thinking == .fixed {
+                        TextField("Token budget", text: $budgetText)
+                            .keyboardType(.numberPad)
+                            .focused($budgetFocused)
+                            .accessibilityIdentifier("session-thinking-budget")
+                            .disabled(disabled)
+                    }
+                    Button("Apply thinking") {
+                        budgetFocused = false
+                        Task { await applyThinking(state) }
+                    }
+                    .accessibilityIdentifier("session-thinking-apply")
+                    .disabled(disabled || !thinkingBudgetValid || proposedThinkingBudget == state.thinkingBudget)
+                }
+            } header: {
+                Text("Reasoning")
+            } footer: {
+                if let reasoningNotice { Text(reasoningNotice).accessibilityIdentifier("session-reasoning-notice") }
+                if !state.running { Text("Resume the session before changing its reasoning settings.") }
+                else if state.replying || busy { Text("Wait for the current reply to finish before applying changes.") }
+            }
+        }
+    }
+
     private func currentModelLabel(_ state: SessionControlState, _ catalog: SessionModelCatalog) -> String {
         if let model = state.model, !model.isEmpty { return model }
         if let name = catalog.configuredDefault, !name.isEmpty { return "Default · " + name }
@@ -139,7 +228,8 @@ struct SessionInfoView: View {
     }
 
     @MainActor private func loadControls() async {
-        guard !writing, let runner = conversation.runner else { return }
+        guard !writing else { return }
+        guard let runner = conversation.runner else { loadingControls = false; return }
         let revision = UUID()
         loadRevision = revision
         loadingControls = true
@@ -152,6 +242,16 @@ struct SessionInfoView: View {
             try Task.checkCancellation()
             guard revision == loadRevision else { return }
             if state == nil || state?.model != snapshot.model { choice = SessionModelChoice(snapshot.model ?? "") }
+            if state == nil || state?.reasoningEffort != snapshot.reasoningEffort { effort = snapshot.reasoningEffort }
+            if state == nil || state?.thinkingBudget != snapshot.thinkingBudget {
+                switch snapshot.thinkingBudget {
+                case .none: thinking = .adaptive
+                case .some(0): thinking = .off
+                case .some(let budget):
+                    thinking = .fixed
+                    budgetText = String(budget)
+                }
+            }
             receivedState = true
             state = snapshot
             controls = descriptor
@@ -177,7 +277,7 @@ struct SessionInfoView: View {
         usageRevision = revision
         loadingUsage = true
         async let billing = api.usage(conversation.id)
-        if controls?.supports("context_usage") == true {
+        if state?.running == true && controls?.supports("context_usage") == true {
             do {
                 let result = try await api.context(conversation.id)
                 guard !Task.isCancelled, revision == usageRevision else { return }
@@ -215,6 +315,32 @@ struct SessionInfoView: View {
         await refreshUsage()
     }
 
+    @MainActor private func applyEffort(_ snapshot: SessionControlState) async {
+        guard !blocked, snapshot.running else { return }
+        let selected = effort
+        writing = true
+        reasoningNotice = nil
+        do {
+            try await api.setReasoningEffort(selected, from: snapshot)
+            reasoningNotice = "Reasoning effort saved."
+        } catch { reasoningNotice = error.localizedDescription }
+        writing = false
+        await loadControls()
+    }
+
+    @MainActor private func applyThinking(_ snapshot: SessionControlState) async {
+        guard !blocked, snapshot.running, thinkingBudgetValid else { return }
+        let selected = proposedThinkingBudget
+        writing = true
+        reasoningNotice = nil
+        do {
+            try await api.setThinkingBudget(selected, from: snapshot)
+            reasoningNotice = "Extended thinking saved."
+        } catch { reasoningNotice = error.localizedDescription }
+        writing = false
+        await loadControls()
+    }
+
     @MainActor private func requestCompact(_ snapshot: SessionControlState) async {
         guard !blocked, snapshot.running else { return }
         writing = true
@@ -233,8 +359,6 @@ struct SessionInfoView: View {
     }
 
     @MainActor private func reload() async {
-        loading = true
-        defer { loading = false }
         await loadControls()
         await refreshUsage()
     }

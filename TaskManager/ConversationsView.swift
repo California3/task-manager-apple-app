@@ -1,95 +1,337 @@
 import SwiftUI
+import CryptoKit
+
+// The Mac compatibility split host owns the area above the detail stack.
+// A page background alone can leave that area white while the adjacent rail
+// has already switched to the grouped canvas. Keep native navigation controls.
+private struct ConversationSplitDetailsCanvas: ViewModifier {
+    let color: Color
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                if active { color.ignoresSafeArea(.container) }
+            }
+    }
+}
 
 struct ConversationsView: View {
     let api: TaskManagerAPI
     let settings: () -> Void
     @State private var sessions: [Conversation] = []
+    @State private var groups: [ConversationGroup] = []
+    @State private var scope: ConversationScope = .all
+    @State private var chosenScope: ConversationScope?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var transcriptAtEnd: String?
+    @State private var unreadCompletions: [String: Date] = [:]
+    @AppStorage("taskManagerUnreadCompletionsV1") private var rememberedCompletions = Data()
+    private static let completionLifetime: TimeInterval = 7 * 24 * 60 * 60
+
+    private var completionNamespace: String {
+        SHA256.hash(data: Data(api.baseURL.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func loadRememberedCompletions() {
+        let saved = (try? JSONDecoder().decode([String: [String: Date]].self, from: rememberedCompletions)) ?? [:]
+        unreadCompletions = (saved[completionNamespace] ?? [:]).filter {
+            Date().timeIntervalSince($0.value) < Self.completionLifetime
+        }
+    }
+
+    private func saveRememberedCompletions() {
+        var saved = (try? JSONDecoder().decode([String: [String: Date]].self, from: rememberedCompletions)) ?? [:]
+        let now = Date()
+        saved = saved.mapValues { $0.filter { now.timeIntervalSince($0.value) < Self.completionLifetime } }
+            .filter { !$0.value.isEmpty }
+        saved[completionNamespace] = unreadCompletions.isEmpty ? nil : unreadCompletions
+        if let bytes = try? JSONEncoder().encode(saved) { rememberedCompletions = bytes }
+    }
+
+    @State private var rosterPollID = UUID()
+    @State private var confirmedAwaitingSessions: Set<String> = []
+    @State private var awaitingFromHistory: Set<String> = []
+    @State private var lastAwaitingScan: Date?
+
+    @State private var groupName = ""
+    @State private var addingGroup = false
+    @State private var groupToRename: ConversationGroup?
+    @State private var renamingGroup = false
+    @Environment(\.horizontalSizeClass) private var navigationWidth
+    @State private var groupSearch = ""
+    @State private var lastSelection: [ConversationScope: String] = [:]
+    @State private var changingGroup = false
+    private struct NewSessionRoute: Identifiable {
+        let id = UUID()
+        let group: String?
+    }
+    @State private var newSessionRoute: NewSessionRoute?
+    @State private var rowPanel: SessionRowPanel?
+    @State private var forkCandidate: Conversation?
+    @State private var forkingSession = false
+    @State private var maintenanceCandidate: SessionMaintenance?
+    @State private var maintainingSessions: Set<String> = []
+
+    private enum SessionMaintenance {
+        case stop(Conversation)
+        case delete(Conversation)
+
+        var session: Conversation {
+            switch self {
+            case .stop(let session), .delete(let session): session
+            }
+        }
+        var action: String {
+            switch self {
+            case .stop: "Stop session"
+            case .delete: "Delete session"
+            }
+        }
+        var warning: String {
+            switch self {
+            case .stop(let session):
+                return "Stop “\(session.displayTitle)” and interrupt its current work? You can still read its conversation history."
+            case .delete(let session):
+                let workspace: String
+                if session.isTmForkSubdir == true {
+                    workspace = "The workspace folder Task Manager created for this fork may also be deleted."
+                } else if session.isExternalWs == true {
+                    workspace = "The external workspace folder is kept."
+                } else {
+                    workspace = "The managed workspace may also be deleted."
+                }
+                return "Permanently delete “\(session.displayTitle)”? Its conversation history may be removed. \(workspace)"
+            }
+        }
+    }
+
+    private enum SessionRowPanel: Identifiable {
+        case preview(Conversation)
+        case files(Conversation)
+
+        var id: String {
+            switch self {
+            case .preview(let session): "preview-" + session.id
+            case .files(let session): "files-" + session.id
+            }
+        }
+    }
+
     @Binding var selected: String?
     @Binding var readingAnchors: [String: String]
     @Binding var drafts: [String: String]
+    @Binding var draftFiles: [String: [DraftChatAttachment]]
+    @Binding var usesGroupedSurface: Bool
+    @Environment(\.workspacePanePalette) private var palette
+    @State private var groupedSurfaceSession: String?
     @State private var search = ""
+    @State private var messageSearch: MessageSearch?
+    @State private var messageSearchRetry = UUID()
+    @State private var searchDestination: TaskManagerAPI.MessageSearchHit.ID?
+
+    private struct MessageSearch {
+        let term: String
+        let server: URL
+        let result: Result<[TaskManagerAPI.MessageSearchHit], Error>
+    }
+
+    private struct MessageSearchRequest: Equatable {
+        let term: String
+        let retry: UUID
+        let server: URL
+    }
+
+    private var searchTerm: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSearchMessages: Bool { searchTerm.unicodeScalars.count >= 2 }
     @State private var loading = true
     @State private var error: String?
 
+    @State private var composerModes: [String: ComposerMode] = [:]
+    @State private var draftSelections: [String: NSRange] = [:]
     @State private var starredOnly = false
     @State private var editor: ConversationEditorMode?
     @State private var updatingStars: Set<String> = []
     @State private var listRevision = UUID()
+    @State private var previews: [String: RowPreview] = [:]
+    @State private var loadingPreviews: Set<String> = []
+
+    private struct RowPreview {
+        let version: RowPreviewKey
+        let text: String?
+    }
+
+    private struct RowPreviewKey: Equatable {
+        let revision: UUID
+        let updatedAt: Double?
+    }
     @State private var visibility = NavigationSplitViewVisibility.all
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
+    @State private var duoHingeClosed: Bool?
+    @State private var duoFullyOpen = false
+    @State private var duoPartiallyOpen = false
+    @State private var horizontalDivision: CGRect?
+    @State private var bookShowsGroups = false
+    @State private var conversationWindowSize: CGSize = .zero
+
+    private enum CompactRoute: Hashable {
+        case sessions(ConversationScope)
+        case conversation(String)
+    }
+
+    private var isCompactNavigation: Bool { navigationWidth == .compact || horizontalDivision != nil }
+
+    private var conversationWindowIsLandscape: Bool {
+        conversationWindowSize.width > conversationWindowSize.height
+    }
+
+    private var usesDuoBookLayout: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        // Lets layout regression run without relying on an XCTest hinge driver.
+        let fixture = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] != nil
+            && ProcessInfo.processInfo.environment["TM_UI_DUO_BOOK"] == "1"
+        #else
+        let fixture = false
+        #endif
+        return horizontalDivision == nil && (duoPartiallyOpen || fixture) && conversationWindowIsLandscape && navigationWidth == .regular
+    }
+
+    private var collapsesGroupsAfterPicking: Bool {
+        navigationWidth == .regular && (duoFullyOpen || usesDuoBookLayout)
+    }
 
     private var matches: [Conversation] {
         sessions.filter {
-            (!starredOnly || $0.starred == true) &&
-            (search.isEmpty || $0.displayTitle.localizedCaseInsensitiveContains(search))
+            scope.includes($0) && (!starredOnly || $0.starred == true) &&
+            (searchTerm.isEmpty || $0.displayTitle.localizedCaseInsensitiveContains(searchTerm))
         }
     }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $preferredColumn) {
-            List(selection: $selected) {
-                if let error { Text(error).foregroundStyle(.red) }
-                ForEach(matches) { session in
-                    NavigationLink(value: session.id) {
-                        HStack {
-                            Label(session.displayTitle, systemImage: session.locked == true ? "lock" : "bubble.left")
-                            if session.starred == true {
-                                Spacer()
-                                Image(systemName: "star.fill").accessibilityLabel("Starred")
-                            }
-                        }
-                    }
-                    .accessibilityIdentifier("chat-session-\(session.id)")
-                    .contextMenu {
-                        if session.locked != true {
-                            Button("Rename", systemImage: "pencil") { editor = .rename(session) }
-                        }
-                        Button(session.starred == true ? "Remove star" : "Star conversation",
-                               systemImage: session.starred == true ? "star.slash" : "star") {
-                            Task { await toggleStar(session) }
-                        }.disabled(updatingStars.contains(session.id))
-                    }
-                }
+        if #available(iOS 27.1, *) {
+            conversationsNavigation.onHingeChange { _, context in
+                duoHingeClosed = context.hinge.map { $0.status == .closed }
+                duoFullyOpen = context.hinge?.status == .fullyOpen
+                duoPartiallyOpen = context.hinge?.status == .partiallyOpen
             }
-            .overlay {
-                if matches.isEmpty && error == nil {
-                    if loading { ProgressView() } else {
-                        ContentUnavailableView(search.isEmpty ? (starredOnly ? "No starred conversations" : "No conversations") : "No search results",
-                                               systemImage: starredOnly ? "star" : "bubble.left")
-                    }
-                }
-            }
-            .navigationTitle("Chats")
-            .searchable(text: $search)
-            .toolbar {
-                Button("New chat", systemImage: "square.and.pencil") { editor = .create }
-                Menu {
-                    Toggle("Starred only", isOn: $starredOnly)
-                    Button("Servers", systemImage: "server.rack", action: settings)
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
-                } label: { Label("Chat list options", systemImage: "ellipsis.circle") }
-            }
-            .refreshable { await reload() }
-        } detail: {
-            if let conversation = sessions.first(where: { $0.id == selected }) {
-                if conversation.locked == true {
-                    ContentUnavailableView("Conversation locked", systemImage: "lock",
-                                           description: Text("Unlock this session on the server to view its messages."))
-                } else {
-                    let sid = conversation.id
-                    TranscriptView(
-                        api: api, conversation: conversation,
-                        readingAnchor: Binding(get: { readingAnchors[sid] }, set: { readingAnchors[sid] = $0 }),
-                        draft: Binding(get: { drafts[sid] ?? "" }, set: { drafts[sid] = $0 }),
-                        openFork: { branch in open(branch, select: selected == sid) }
-                    )
-                    .id(sid)
+        } else {
+            conversationsNavigation
+        }
+    }
+
+    private var conversationsNavigation: some View {
+        Group {
+            if #available(iOS 27.1, *), usesDuoBookLayout {
+                bookNavigation
+            } else if isCompactNavigation {
+                CompactNavigationHost(routes: compactRoutes, onNavigate: applyCompactRoutes) {
+                    groupDirectory
+                } sessions: {
+                    sessionList
+                } detail: { id in
+                    conversationDetail(id)
                 }
             } else {
-                ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
+                NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $preferredColumn) {
+                    groupDirectory
+                } content: {
+                    sessionList
+                } detail: {
+                    // The detail column owns push navigation independently
+                    // of the group and session selection columns.
+                    NavigationStack {
+                        conversationDetail(selected)
+                    }
+                }
+                .navigationSplitViewStyle(.balanced)
+                .modifier(ConversationSplitDetailsCanvas(
+                    color: palette.grouped,
+                    active: ProcessInfo.processInfo.isiOSAppOnMac && usesGroupedSurface
+                ))
             }
         }
-        .navigationSplitViewStyle(.balanced)
+        .background {
+            if #available(iOS 27.1, *) {
+                DuoHorizontalDivisionProbe(observesHinge: duoPartiallyOpen) { horizontalDivision = $0 }
+            }
+        }
+        .onGeometryChange(for: CGSize.self) { proxy in
+            proxy.size
+        } action: { size in
+            conversationWindowSize = size
+        }
+        .onChange(of: groupedSurfaceSession != nil && groupedSurfaceSession == selected, initial: true) { _, grouped in
+            usesGroupedSurface = grouped
+        }
+        .onChange(of: usesDuoBookLayout) { _, book in
+            // Enter book posture on the existing conversation, not on Groups.
+            if book { bookShowsGroups = false }
+        }
+        .onChange(of: navigationWidth, initial: true) { _, width in
+            if width == .regular, chosenScope == nil {
+                chosenScope = scope
+            }
+        }
+        .onChange(of: collapsesGroupsAfterPicking) { _, opened in
+            // Carry the active chat into the two-column layout. Presenting
+            // Groups over it would intercept the first gesture after unfolding.
+            if opened, selected != nil { visibility = .doubleColumn }
+        }
+        .onChange(of: selected) { _, sid in
+            if let sid, sessions.contains(where: { $0.id == sid && scope.includes($0) }) {
+                lastSelection[scope] = sid
+            }
+        }
+        .sheet(item: $newSessionRoute) { route in
+            NewSessionEditor(api: api, groups: groups, group: route.group) { options in
+                let created = try await api.newConversation(options)
+                open(created)
+            }
+        }
+        .fullScreenCover(item: $rowPanel) { panel in
+            NavigationStack {
+                Group {
+                    switch panel {
+                    case .preview(let session):
+                        SessionHistoryPreview(api: api, session: session)
+                    case .files(let session):
+                        WorkspaceFilesScreen(api: api, sessionID: session.id)
+                    }
+                }
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { rowPanel = nil }
+                    }
+                }
+            }
+        }
+        .alert("Fork conversation?", isPresented: Binding(
+            get: { forkCandidate != nil }, set: { if !$0 { forkCandidate = nil } }
+        ), presenting: forkCandidate) { session in
+            Button("Cancel", role: .cancel) {}
+            Button("Fork") { Task { await forkFromList(session) } }
+        } message: { session in
+            Text("Create a new conversation from “\(session.displayTitle)”? The original stays unchanged.")
+        }
+        .alert(maintenanceCandidate?.action ?? "", isPresented: Binding(
+            get: { maintenanceCandidate != nil }, set: { if !$0 { maintenanceCandidate = nil } }
+        ), presenting: maintenanceCandidate) { action in
+            Button("Cancel", role: .cancel) {}
+            Button(action.action, role: .destructive) { Task { await performMaintenance(action) } }
+        } message: { action in
+            Text(verbatim: action.warning)
+        }
+        .alert("New group", isPresented: $addingGroup) {
+            TextField("Group name", text: $groupName)
+            Button("Cancel", role: .cancel) {}
+            Button("Create") { Task { await createGroup() } }.disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .fullScreenCover(item: $groupToRename) { original in
+            ChatGroupRenameEditor(original: original) { name in
+                try await renameGroup(original, to: name)
+            }
+        }
         .sheet(item: $editor) { mode in
             ConversationEditor(mode: mode) { title in
                 switch mode {
@@ -105,7 +347,760 @@ struct ConversationsView: View {
                 }
             }
         }
-        .task { await reload() }
+        .task {
+            loadRememberedCompletions()
+            await reload()
+        }
+        .onChange(of: unreadCompletions) { _, _ in saveRememberedCompletions() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                let revision = rosterPollID
+                // Full roster includes transcript-backed asks; keep most polls lightweight.
+                let scan = lastAwaitingScan.map { Date.now.timeIntervalSince($0) >= 48 } ?? true
+                if let refreshed = try? await api.conversations(includeAwaitingHistory: scan),
+                   !Task.isCancelled, rosterPollID == revision {
+                    if scan { applyAwaitingScan(refreshed) }
+                    applyRoster(refreshed)
+                }
+            }
+        }
+    }
+
+    // The native split view treats column widths as preferences. Book posture
+    // needs an exact boundary, independently of the directory's visibility.
+    @available(iOS 27.1, *)
+    private var bookNavigation: some View {
+        GeometryReader { proxy in
+            // The outer edge can reserve room for the Duo system rail. The
+            // hinge bisects the physical window, not this asymmetric safe area.
+            let insets = proxy.safeAreaInsets
+            let half = max(0, ((proxy.size.width + insets.trailing - insets.leading - 1) / 2).rounded(.down))
+            HStack(spacing: 0) {
+                NavigationStack {
+                    Group {
+                        if bookShowsGroups { groupDirectory } else { sessionList }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button(bookShowsGroups ? "Conversations" : "Groups",
+                                   systemImage: "sidebar.left") { bookShowsGroups.toggle() }
+                                .accessibilityIdentifier("chat-book-groups-toggle")
+                        }
+                        .axisBehavior(.horizontalOnly)
+                    }
+                }
+                .frame(width: half)
+                Rectangle().fill(.separator).frame(width: 1)
+                NavigationStack { conversationDetail(selected) }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private var compactRoutes: [CompactRoute] {
+        if let selected { return [.sessions(scope), .conversation(selected)] }
+        return chosenScope == nil ? [] : [.sessions(scope)]
+    }
+
+    private func applyCompactRoutes(_ path: [CompactRoute]) {
+        if case .sessions(let next) = path.first, next != scope {
+            selectScope(next, resetSearch: true)
+        }
+        chosenScope = path.isEmpty ? nil : scope
+        if case .conversation(let id) = path.last {
+            selected = id
+        } else {
+            selected = nil
+        }
+    }
+
+    // Native navigation can publish its reset path while an adaptive layout
+    // mounts. Keep that path local, and only propagate a pop once the current
+    // destination has appeared. Real Back and swipe gestures still use the
+    // native stack, including a direct pop to Groups from its back menu.
+    private struct CompactNavigationHost<Root: View, Sessions: View, Detail: View>: View {
+        let routes: [CompactRoute]
+        let onNavigate: ([CompactRoute]) -> Void
+        let root: () -> Root
+        let sessions: () -> Sessions
+        let detail: (String) -> Detail
+        @State private var path: [CompactRoute]
+        @State private var displayedRoute: CompactRoute?
+
+        init(routes: [CompactRoute], onNavigate: @escaping ([CompactRoute]) -> Void,
+             @ViewBuilder root: @escaping () -> Root,
+             @ViewBuilder sessions: @escaping () -> Sessions,
+             @ViewBuilder detail: @escaping (String) -> Detail) {
+            self.routes = routes
+            self.onNavigate = onNavigate
+            self.root = root
+            self.sessions = sessions
+            self.detail = detail
+            _path = State(initialValue: routes)
+        }
+
+        var body: some View {
+            NavigationStack(path: Binding(get: { path }, set: { proposed in
+                guard proposed != path else { return }
+                if proposed.count < path.count, displayedRoute != path.last { return }
+                path = proposed
+                onNavigate(proposed)
+            })) {
+                root()
+                    .navigationDestination(for: CompactRoute.self) { route in
+                        Group {
+                            switch route {
+                            case .sessions:
+                                sessions()
+                            case .conversation(let id):
+                                detail(id)
+                            }
+                        }
+                        .onAppear {
+                            if path.last == route { displayedRoute = route }
+                        }
+                    }
+            }
+            .onChange(of: routes) { _, next in
+                guard next != path else { return }
+                displayedRoute = nil
+                path = next
+            }
+        }
+    }
+
+    private var directorySelection: Binding<ConversationScope?> {
+        Binding(get: { chosenScope }, set: { next in
+            // A dismantled split view sheds List selections; this is not
+            // equivalent to navigating back in the new compact stack.
+            if let next { chooseDirectoryScope(next) }
+        })
+    }
+
+    private var splitSessionSelection: Binding<String?> {
+        Binding(get: { selected }, set: { next in
+            if let next { selected = next }
+        })
+    }
+
+    private func chooseDirectoryScope(_ next: ConversationScope) {
+        chosenScope = next
+        selectScope(next, resetSearch: true)
+        // Keep the session list and chat side by side on the Duo inner
+        // display; the system sidebar button still reopens the directory.
+        if usesDuoBookLayout {
+            bookShowsGroups = false
+            visibility = .doubleColumn
+        } else if collapsesGroupsAfterPicking {
+            visibility = .doubleColumn
+        }
+    }
+
+    private var groupCounts: [String: Int] {
+        sessions.reduce(into: [:]) { counts, session in
+            if let group = session.groupId { counts[group, default: 0] += 1 }
+        }
+    }
+
+    private var groupDirectory: some View {
+        let term = groupSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleGroups = groups.filter { term.isEmpty || $0.name.localizedCaseInsensitiveContains(term) }
+        let counts = groupCounts
+        return List(selection: isCompactNavigation || usesDuoBookLayout ? nil : directorySelection) {
+            if let error { Text(error).foregroundStyle(.red) }
+            if term.isEmpty {
+                Section("Quick Access") {
+                    directoryRow("All", icon: "square.grid.2x2", value: .all)
+                    directoryRow("Active", icon: "waveform", value: .active)
+                    directoryRow("Today", icon: "calendar", value: .today)
+                    directoryRow("Loop", icon: "repeat", value: .loop)
+                }
+            }
+            Section("Session groups") {
+                if term.isEmpty {
+                    directoryRow("Ungrouped", icon: "tray", value: .unclassified,
+                                 count: sessions.filter { $0.groupId == nil }.count)
+                }
+                ForEach(visibleGroups) { group in
+                    directoryRow(group.name, icon: "folder", value: .group(group.id), count: counts[group.id, default: 0])
+                        .contextMenu { renameGroupAction(group) }
+                }
+                if !term.isEmpty && visibleGroups.isEmpty {
+                    Text("No matching groups").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationTitle("Groups")
+        .navigationBarTitleDisplayMode(navigationWidth == .regular ? .inline : .automatic)
+        .accessibilityIdentifier("chat-group-directory")
+        .overlay { if loading && sessions.isEmpty { ProgressView() } }
+        .modifier(ConversationDirectorySearch(query: $groupSearch, compact: isCompactNavigation,
+                                              prompt: "Find a group", id: "chat-group-bottom-search",
+                                              showsCompactSearch: true))
+        .toolbar {
+            if navigationWidth != .regular {
+                Button("New group", systemImage: "folder.badge.plus", action: presentNewGroup)
+            }
+            Menu {
+                if navigationWidth == .regular {
+                    Button("New group", systemImage: "folder.badge.plus", action: presentNewGroup)
+                }
+                Button("Servers", systemImage: "server.rack", action: settings)
+                Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
+            } label: { Label("Group options", systemImage: "ellipsis.circle") }
+        }
+        .refreshable { await reload() }
+        .navigationSplitViewColumnWidth(min: 205, ideal: 228, max: 290)
+    }
+
+    private func presentNewGroup() {
+        groupName = ""
+        addingGroup = true
+    }
+
+    private func directoryRow(_ title: String, icon: String, value: ConversationScope, count: Int? = nil) -> some View {
+        Group {
+            if isCompactNavigation {
+                NavigationLink(value: CompactRoute.sessions(value)) {
+                    directoryRowLabel(title, icon: icon, count: count)
+                }
+            } else if collapsesGroupsAfterPicking {
+                // A selected NavigationLink may not emit another selection
+                // change. This also closes the drawer when re-picking a group.
+                Button { chooseDirectoryScope(value) } label: {
+                    directoryRowLabel(title, icon: icon, count: count)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(chosenScope == value ? .isSelected : [])
+            } else {
+                NavigationLink(value: value) {
+                    directoryRowLabel(title, icon: icon, count: count)
+                }
+            }
+        }
+        .accessibilityIdentifier(value.accessibilityID)
+        .accessibilityValue(count.map { "\($0) conversations" } ?? "")
+    }
+
+    private func directoryRowLabel(_ title: String, icon: String, count: Int?) -> some View {
+        HStack(spacing: 8) {
+            Label(title, systemImage: icon)
+                .font(.subheadline)
+                .lineLimit(1).truncationMode(.tail)
+            if let count {
+                Spacer(minLength: 3)
+                Text(count.formatted())
+                    .font(.footnote).monospacedDigit().foregroundStyle(.secondary)
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var sessionList: some View {
+        List(selection: isCompactNavigation || usesDuoBookLayout ? nil : splitSessionSelection) {
+            if let error { Text(error).foregroundStyle(.red) }
+            ForEach(ConversationListStatus.allCases) { status in
+                let rows = matches.filter {
+                    $0.listStatus(unreadCompletion: unreadCompletions[$0.id] != nil,
+                                  confirmedAwaiting: isAwaitingOnRoster($0.id)) == status
+                }
+                if !rows.isEmpty {
+                    Section {
+                        ForEach(rows) { session in sessionRow(session) }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Circle().fill(status.tint).frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                            Text(status.title)
+                            Text(rows.count.formatted()).monospacedDigit()
+                                .foregroundStyle(.secondary).accessibilityLabel("\(rows.count) conversations")
+                        }
+                        .accessibilityIdentifier("chat-status-section-" + status.id)
+                    }
+                }
+            }
+            if canSearchMessages {
+                messageSearchSection
+            }
+            if matches.isEmpty && !canSearchMessages && !loading && error == nil {
+                ContentUnavailableView(
+                    search.isEmpty ? "No conversations" : "No search results",
+                    systemImage: search.isEmpty ? "bubble.left.and.bubble.right" : "magnifyingglass"
+                )
+            }
+        }
+        .overlay { if loading && sessions.isEmpty { ProgressView() } }
+        .accessibilityIdentifier("chat-session-list")
+        .navigationTitle(scope.title(groups))
+        .navigationBarTitleDisplayMode(.inline)
+        .modifier(ConversationDirectorySearch(query: $search, compact: isCompactNavigation,
+                                              prompt: "Search chats and messages", id: "chat-session-bottom-search",
+                                              showsCompactSearch: false))
+        .toolbar {
+            Button("New chat", systemImage: "square.and.pencil") { newSessionRoute = NewSessionRoute(group: scope.groupId) }
+            Menu {
+                if let id = scope.groupId, let group = groups.first(where: { $0.id == id }) {
+                    renameGroupAction(group)
+                }
+                Toggle("Starred only", isOn: $starredOnly)
+                Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
+            } label: { Label("Chat list options", systemImage: "ellipsis.circle") }
+                .accessibilityIdentifier("chat-list-options")
+        }
+        .refreshable { await reload() }
+        .task(id: MessageSearchRequest(term: searchTerm, retry: messageSearchRetry, server: api.baseURL)) {
+            await runMessageSearch(searchTerm)
+        }
+        .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 380)
+    }
+
+    private var messageSearchSection: some View {
+        Section("Messages") {
+            if let state = messageSearch, state.term == searchTerm, state.server == api.baseURL {
+                switch state.result {
+                case .success(let hits):
+                    messageSearchRows(hits)
+                case .failure:
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Couldn’t search messages").foregroundStyle(.secondary)
+                        Button("Try again") { messageSearch = nil; messageSearchRetry = UUID() }
+                    }
+                }
+            } else {
+                ProgressView("Searching messages…").controlSize(.small)
+            }
+        }
+    }
+
+    private func messageSearchRows(_ hits: [TaskManagerAPI.MessageSearchHit]) -> some View {
+        let eligible = sessions.filter {
+            $0.locked != true && scope.includes($0) && (!starredOnly || $0.starred == true)
+        }
+        let allowed = Dictionary(eligible.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let visible = hits.filter { allowed[$0.sessionID] != nil }
+        return Group {
+            if visible.isEmpty {
+                Text("No matching messages in this list").foregroundStyle(.secondary)
+            }
+            ForEach(visible) { hit in
+                if let session = allowed[hit.sessionID] {
+                    messageSearchRow(hit, title: session.displayTitle)
+                }
+            }
+        }
+    }
+
+    private func messageSearchRow(_ hit: TaskManagerAPI.MessageSearchHit, title: String) -> some View {
+        let snippet = hit.snippet?.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ") ?? ""
+        return Button {
+            openSearchHit(hit)
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(snippet.isEmpty ? "Message" : snippet)
+                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                if let role = hit.role?.lowercased(), role == "user" || role == "assistant" {
+                    Text(role == "user" ? "You" : "Assistant")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("chat-search-hit-" + hit.id.eventID)
+    }
+
+    @MainActor private func runMessageSearch(_ term: String) async {
+        guard term.unicodeScalars.count >= 2 else { messageSearch = nil; return }
+        guard messageSearch?.term != term || messageSearch?.server != api.baseURL else { return }
+        messageSearch = nil
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let hits = try await api.searchMessages(term)
+            try Task.checkCancellation()
+            guard searchTerm == term else { return }
+            messageSearch = MessageSearch(term: term, server: api.baseURL, result: .success(hits))
+        } catch {
+            guard !Task.isCancelled, searchTerm == term else { return }
+            messageSearch = MessageSearch(term: term, server: api.baseURL, result: .failure(error))
+        }
+    }
+
+    private func openSearchHit(_ hit: TaskManagerAPI.MessageSearchHit) {
+        guard sessions.contains(where: {
+            $0.id == hit.sessionID && $0.locked != true && scope.includes($0)
+        }) else { return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        searchDestination = hit.id
+        selected = hit.sessionID
+        preferredColumn = .detail
+    }
+
+    @ViewBuilder private func conversationDetail(_ id: String?) -> some View {
+        if let conversation = sessions.first(where: { $0.id == id }) {
+            if conversation.locked == true {
+                ContentUnavailableView("Conversation locked", systemImage: "lock",
+                                       description: Text("Unlock this session on the server to view its messages."))
+            } else {
+                let sid = conversation.id
+                TranscriptView(
+                    api: api, conversation: conversation, duoHingeClosed: duoHingeClosed,
+                    duoInnerLayout: duoFullyOpen || usesDuoBookLayout || horizontalDivision != nil,
+                    duoPartiallyOpen: duoPartiallyOpen,
+                    allowsTimelinePreview: conversationWindowIsLandscape && (UIDevice.current.userInterfaceIdiom == .pad || duoFullyOpen),
+                    searchEvent: Binding(
+                        get: { searchDestination?.sessionID == sid ? searchDestination?.eventID : nil },
+                        set: { if $0 == nil, searchDestination?.sessionID == sid { searchDestination = nil } }
+                    ),
+                    readingAnchor: Binding(get: { readingAnchors[sid] }, set: { readingAnchors[sid] = $0 }),
+                    draft: Binding(get: { drafts[sid] ?? "" }, set: { drafts[sid] = $0 }),
+                    draftSelection: Binding(get: {
+                        draftSelections[sid] ?? NSRange(location: drafts[sid]?.utf16.count ?? 0, length: 0)
+                    }, set: { draftSelections[sid] = $0 }),
+                    draftFiles: Binding(get: { draftFiles[sid] ?? [] }, set: { draftFiles[sid] = $0 }),
+                    composerMode: Binding(get: { composerModes[sid] ?? .agent }, set: { composerModes[sid] = $0 }),
+                    openFork: { branch in open(branch, select: selected == sid) },
+                    onDetailSurface: { grouped in
+                        if grouped, selected == sid { groupedSurfaceSession = sid }
+                        else if groupedSurfaceSession == sid { groupedSurfaceSession = nil }
+                    },
+                    onReplyState: { noteReplyState($0, in: sid) },
+                    onAwaitingState: { pending in
+                        if pending { confirmedAwaitingSessions.insert(sid) }
+                        else {
+                            confirmedAwaitingSessions.remove(sid)
+                            awaitingFromHistory.remove(sid)
+                        }
+                    },
+                    onAtEnd: { atEnd in
+                        if atEnd, selected == sid, scenePhase == .active {
+                            transcriptAtEnd = sid
+                            if unreadCompletions.removeValue(forKey: sid) != nil { saveRememberedCompletions() }
+                        } else if transcriptAtEnd == sid {
+                            transcriptAtEnd = nil
+                        }
+                    }
+                )
+                .id(sid)
+            }
+        } else {
+            ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
+        }
+    }
+
+    private func selectScope(_ next: ConversationScope, resetSearch: Bool) {
+        guard scope != next else { return }
+        if let selected { lastSelection[scope] = selected }
+        if resetSearch { search = "" }
+        scope = next
+        // Compact and tabletop navigation open the list, never an old chat.
+        if isCompactNavigation {
+            selected = nil
+        } else if let last = lastSelection[next],
+                  sessions.contains(where: { $0.id == last && next.includes($0) }) {
+            selected = last
+        } else if let selected, !sessions.contains(where: { $0.id == selected && next.includes($0) }) {
+            self.selected = nil
+        }
+    }
+
+    @ViewBuilder private func sessionLink<Label: View>(
+        _ id: String, @ViewBuilder label: () -> Label
+    ) -> some View {
+        if isCompactNavigation {
+            NavigationLink(value: CompactRoute.conversation(id), label: label)
+        } else if usesDuoBookLayout {
+            Button { selected = id } label: {
+                label().contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(selected == id ? .isSelected : [])
+            .listRowBackground(selected == id ? Color.accentColor.opacity(0.14) : Color.clear)
+        } else {
+            NavigationLink(value: id, label: label)
+        }
+    }
+
+    private func sessionRow(_ session: Conversation) -> some View {
+        let version = RowPreviewKey(revision: listRevision, updatedAt: session.updatedAt)
+        let preview = session.locked == true ? nil : previews[session.id]?.text
+        return sessionLink(session.id) {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: session.locked == true ? "lock" : "bubble.left")
+                    .font(.subheadline)
+                    .foregroundStyle(selected == session.id ? AnyShapeStyle(.primary) : AnyShapeStyle(.tint))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(session.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(2)
+                    if let preview {
+                        Text(verbatim: preview)
+                            .font(.footnote)
+                            .foregroundStyle(selected == session.id ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                            .lineLimit(2)
+                            .accessibilityIdentifier("chat-session-preview-\(session.id)")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if session.starred == true {
+                    Image(systemName: "star.fill").font(.caption).accessibilityLabel("Starred")
+                }
+            }
+            .padding(.vertical, 3)
+        }
+        .accessibilityIdentifier("chat-session-\(session.id)")
+        .task(id: version) { await loadPreview(for: session, version: version) }
+        .contextMenu {
+            Button(session.starred == true ? "Remove star" : "Star conversation",
+                   systemImage: session.starred == true ? "star.slash" : "star") {
+                Task { await toggleStar(session) }
+            }
+            .accessibilityIdentifier("chat-session-action-star")
+            .disabled(updatingStars.contains(session.id))
+            if !groups.isEmpty || session.groupId != nil {
+                Menu("Move to group", systemImage: "folder") {
+                    if session.groupId != nil {
+                        Button("Ungrouped") { Task { await move(session, to: nil) } }
+                    }
+                    ForEach(groups.filter { $0.id != session.groupId }) { group in
+                        Button(group.name) { Task { await move(session, to: group.id) } }
+                    }
+                }
+                .accessibilityIdentifier("chat-session-action-move")
+                .disabled(changingGroup)
+            }
+            if session.locked != true {
+                Divider()
+                Button("Preview", systemImage: "eye") { rowPanel = .preview(session) }
+                    .accessibilityIdentifier("chat-session-action-preview")
+                Button("Fork", systemImage: "arrow.triangle.branch") { forkCandidate = session }
+                    .accessibilityIdentifier("chat-session-action-fork")
+                    .disabled(forkingSession)
+                Button("Workspace files", systemImage: "folder") { rowPanel = .files(session) }
+                    .accessibilityIdentifier("chat-session-action-files")
+                Button("Rename", systemImage: "pencil") { editor = .rename(session) }
+                Divider()
+                if session.running == true {
+                    Button("Stop session", systemImage: "power", role: .destructive) {
+                        maintenanceCandidate = .stop(session)
+                    }
+                    .accessibilityIdentifier("chat-session-action-stop")
+                    .disabled(maintainingSessions.contains(session.id))
+                }
+                Button("Delete session", systemImage: "trash", role: .destructive) {
+                    maintenanceCandidate = .delete(session)
+                }
+                .accessibilityIdentifier("chat-session-action-delete")
+                .disabled(maintainingSessions.contains(session.id))
+            }
+        }
+    }
+
+    @MainActor private func forkFromList(_ session: Conversation) async {
+        guard !forkingSession, sessions.contains(where: { $0.id == session.id && $0.locked != true }) else { return }
+        forkingSession = true
+        defer { forkingSession = false }
+        do {
+            let branch = try await api.fork(session.id)
+            rosterPollID = UUID()
+            open(branch)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @MainActor private func performMaintenance(_ action: SessionMaintenance) async {
+        let sid = action.session.id
+        guard let current = sessions.first(where: { $0.id == sid }), current.locked != true,
+              maintainingSessions.insert(sid).inserted else { return }
+        defer { maintainingSessions.remove(sid) }
+        do {
+            switch action {
+            case .stop:
+                guard current.running == true else { return }
+                try await api.stopSession(sid)
+            case .delete:
+                try await api.deleteSession(sid)
+                rosterPollID = UUID()
+                listRevision = UUID()
+                applyRoster(sessions.filter { $0.id != sid })
+                previews[sid] = nil
+                lastSelection = lastSelection.filter { $0.value != sid }
+                if selected == sid {
+                    selected = nil
+                    preferredColumn = .content
+                }
+            }
+            await reload()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private struct SessionHistoryPreview: View {
+        let api: TaskManagerAPI
+        let session: Conversation
+        @State private var entries: [ChatEvent]?
+        @State private var error: String?
+
+        var body: some View {
+            Group {
+                if let error {
+                    ContentUnavailableView {
+                        Label("Couldn’t load preview", systemImage: "bubble.left")
+                    } description: {
+                        Text(error)
+                    } actions: {
+                        Button("Retry") { Task { await load() } }
+                    }
+                } else if let entries, entries.isEmpty {
+                    ContentUnavailableView("No recent messages to preview", systemImage: "bubble.left")
+                } else if let entries {
+                    List {
+                        Section("Recent messages · Read only") {
+                            ForEach(entries) { event in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(verbatim: String(displayText(event).prefix(2400)))
+                                        .font(.subheadline)
+                                        .textSelection(.enabled)
+                                    ChatMessageMetadata(model: event.displayModel, timestamp: event.messageDate,
+                                                        outgoing: event.role == "user")
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 4)
+                            }
+                        }
+                    }
+                    .refreshable { await load() }
+                } else {
+                    ProgressView("Loading preview…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .navigationTitle(session.displayTitle)
+            .accessibilityIdentifier("chat-session-history-preview")
+            .task { await load() }
+        }
+
+        private func displayText(_ event: ChatEvent) -> String {
+            let text = event.role == "assistant" ? event.text : ChatArtifactReference.plainDisplay(event.text)
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        @MainActor private func load() async {
+            error = nil
+            do {
+                let page = try await api.history(session.id)
+                try Task.checkCancellation()
+                var seen = Set<String>()
+                entries = Array(page.messages.filter {
+                    $0.hasText && !displayText($0).isEmpty && seen.insert($0.id).inserted
+                }.suffix(12))
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
+    }
+
+    // List rows are lazy. Reuse previews until the session list changes, and
+    // cap concurrent tail requests instead of fetching all session histories.
+    @MainActor private func loadPreview(for session: Conversation, version: RowPreviewKey) async {
+        guard session.locked != true, previews[session.id]?.version != version else { return }
+        do {
+            try await Task.sleep(for: .milliseconds(120))
+            while loadingPreviews.count >= 4 || loadingPreviews.contains(session.id) {
+                try await Task.sleep(for: .milliseconds(90))
+            }
+            try Task.checkCancellation()
+            guard previews[session.id]?.version != version, listRevision == version.revision else { return }
+            loadingPreviews.insert(session.id)
+            defer { loadingPreviews.remove(session.id) }
+            let preview = try await api.conversationPreview(session.id)
+            try Task.checkCancellation()
+            guard listRevision == version.revision else { return }
+            previews[session.id] = RowPreview(version: version, text: preview)
+        } catch {
+            // A preview failing must not replace the list or block opening a chat.
+        }
+    }
+
+    private func renameGroupAction(_ group: ConversationGroup) -> some View {
+        Button("Rename group…", systemImage: "pencil") {
+            groupToRename = group
+        }
+        .accessibilityIdentifier("chat-group-rename")
+        .disabled(renamingGroup)
+    }
+
+    static fileprivate func normalizedGroupName(_ name: String) -> String {
+        name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static fileprivate func validGroupName(_ name: String) -> Bool {
+        !name.isEmpty && name.unicodeScalars.count <= 80
+            && !["unclassified", "未分类"].contains(name.lowercased())
+            && !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+    }
+
+    @MainActor private func renameGroup(_ original: ConversationGroup, to name: String) async throws {
+        guard !renamingGroup, Self.validGroupName(name), original.name != name else {
+            throw ConversationGroupRenameFailure.invalid
+        }
+        renamingGroup = true
+        defer { renamingGroup = false }
+        do {
+            let refreshed = try await api.renameConversationGroup(original, to: name)
+            listRevision = UUID() // Do not let an older directory refresh replace this receipt.
+            groups = refreshed
+        } catch ConversationGroupRenameFailure.stale {
+            await reload()
+            throw ConversationGroupRenameFailure.stale
+        } catch ConversationGroupRenameFailure.unverified {
+            await reload()
+            throw ConversationGroupRenameFailure.unverified
+        } catch ConversationGroupRenameFailure.duplicate {
+            throw ConversationGroupRenameFailure.duplicate
+        } catch {
+            throw ConversationGroupRenameFailure.unavailable
+        }
+    }
+
+    @MainActor private func createGroup() async {
+        let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        do {
+            let group = try await api.createGroup(name)
+            groups.append(group)
+            let next = ConversationScope.group(group.id)
+            selectScope(next, resetSearch: true)
+            chosenScope = next
+            preferredColumn = .content
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+
+    @MainActor private func move(_ session: Conversation, to group: String?) async {
+        guard !changingGroup else { return }
+        changingGroup = true
+        defer { changingGroup = false }
+        do {
+            try await api.moveConversation(session.id, from: session.groupId, to: group)
+            rosterPollID = UUID()
+            listRevision = UUID()
+            if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                sessions[index].groupId = group
+                if selected == session.id, !scope.includes(sessions[index]) {
+                    selected = nil
+                    preferredColumn = .content
+                }
+            }
+            error = nil
+        } catch { self.error = error.localizedDescription }
     }
 
     private func open(_ session: Conversation, select: Bool = true) {
@@ -115,6 +1110,8 @@ struct ConversationsView: View {
         guard select else { return }
         search = ""
         starredOnly = false
+        if !scope.includes(session) { scope = session.groupId.map(ConversationScope.group) ?? .all }
+        chosenScope = scope
         selected = session.id
         preferredColumn = .detail
         error = nil
@@ -126,6 +1123,7 @@ struct ConversationsView: View {
         defer { updatingStars.remove(session.id) }
         do {
             let starred = try await api.setStarred(session.starred != true, for: session.id)
+            rosterPollID = UUID()
             listRevision = UUID()
             if let index = sessions.firstIndex(where: { $0.id == session.id }) {
                 sessions[index].starred = starred
@@ -134,14 +1132,69 @@ struct ConversationsView: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func isAwaitingOnRoster(_ id: String) -> Bool {
+        confirmedAwaitingSessions.contains(id) || awaitingFromHistory.contains(id)
+    }
+
+    private func applyAwaitingScan(_ roster: [Conversation]) {
+        awaitingFromHistory = Set(roster.filter {
+            $0.running != false && $0.locked != true && $0.awaitingUserQuestion == true
+        }.map(\.id))
+        lastAwaitingScan = .now
+    }
+
+    @MainActor private func noteReplyState(_ busy: Bool, in sid: String) {
+        guard let index = sessions.firstIndex(where: { $0.id == sid }), sessions[index].replying != busy else { return }
+        var updated = sessions
+        updated[index].replying = busy
+        // A poll already in flight may describe a state older than the SSE frame.
+        rosterPollID = UUID()
+        applyRoster(updated)
+    }
+
+    @MainActor private func applyRoster(_ next: [Conversation]) {
+        let previous = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let now = Date()
+        let liveIDs = Set(next.filter { $0.running != false && $0.locked != true }.map(\.id))
+        confirmedAwaitingSessions.formIntersection(liveIDs)
+        awaitingFromHistory.formIntersection(liveIDs)
+        let existing = Set(next.map(\.id))
+        unreadCompletions = unreadCompletions.filter { existing.contains($0.key) && now.timeIntervalSince($0.value) < Self.completionLifetime }
+        for current in next {
+            if current.replying == true || current.running != true {
+                unreadCompletions.removeValue(forKey: current.id)
+            } else if let old = previous[current.id],
+                      (old.replying == true || old.hasBackgroundWork),
+                      !current.hasBackgroundWork, current.awaitingUserQuestion != true,
+                      !isAwaitingOnRoster(current.id),
+                      transcriptAtEnd != current.id {
+                unreadCompletions[current.id] = now
+            }
+        }
+        sessions = next
+        if let atEnd = transcriptAtEnd { unreadCompletions.removeValue(forKey: atEnd) }
+    }
+
     @MainActor private func reload() async {
         let revision = UUID()
+        rosterPollID = revision
         listRevision = revision
         do {
+            async let groupRequest = try? api.groups()
             let result = try await api.conversations()
+            let updatedGroups = await groupRequest
             try Task.checkCancellation()
             guard listRevision == revision else { return }
-            sessions = result
+            applyRoster(result)
+            let visibleIDs = Set(result.filter { $0.locked != true }.map(\.id))
+            previews = previews.filter { visibleIDs.contains($0.key) }
+            if let updatedGroups {
+                groups = updatedGroups
+                if let id = scope.groupId, !groups.contains(where: { $0.id == id }) {
+                    selectScope(.all, resetSearch: false)
+                    if chosenScope != nil { chosenScope = .all }
+                }
+            }
             error = nil
         } catch {
             if !Task.isCancelled && listRevision == revision { self.error = error.localizedDescription }
@@ -150,202 +1203,1539 @@ struct ConversationsView: View {
     }
 }
 
+private struct ChatGroupRenameEditor: View {
+    let original: ConversationGroup
+    let save: @MainActor (String) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspacePanePalette) private var palette
+    @FocusState private var focused: Bool
+    @State private var draft: String
+    @State private var saving = false
+    @State private var problem: ConversationGroupRenameFailure?
+
+    init(original: ConversationGroup, save: @escaping @MainActor (String) async throws -> Void) {
+        self.original = original
+        self.save = save
+        _draft = State(initialValue: original.name)
+    }
+
+    private var cleanName: String { ConversationsView.normalizedGroupName(draft) }
+    private var canSave: Bool {
+        !saving && (problem == nil || problem == .duplicate || problem == .unavailable)
+            && cleanName != original.name && ConversationsView.validGroupName(cleanName)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Group name", text: $draft)
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .disabled(saving)
+                        .accessibilityIdentifier("chat-group-rename-name")
+                        .onSubmit { Task { await submit() } }
+                } footer: {
+                    Text("Group names are shared across devices. Use up to 80 characters.")
+                }
+                if saving {
+                    Section { ProgressView("Saving…") }
+                } else if let problem {
+                    Section {
+                        Label(problem.localizedDescription, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .workspacePaneCanvas(palette.grouped)
+            .navigationTitle("Rename group")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { Task { await submit() } }
+                        .disabled(!canSave)
+                        .accessibilityIdentifier("chat-group-rename-save")
+                }
+            }
+        }
+        .interactiveDismissDisabled(saving)
+    }
+
+    @MainActor private func submit() async {
+        guard canSave else { return }
+        let name = cleanName
+        saving = true
+        focused = false
+        problem = nil
+        defer { saving = false }
+        do {
+            try await save(name)
+            dismiss()
+        } catch {
+            problem = error as? ConversationGroupRenameFailure ?? .unavailable
+        }
+    }
+}
+
+private enum ConversationGroupRenameFailure: LocalizedError, Equatable {
+    case invalid, stale, duplicate, unavailable, unverified
+
+    var errorDescription: String? {
+        switch self {
+        case .invalid: "Enter a valid, different group name."
+        case .stale: "This group changed on the server. Reopen Rename to review its current name."
+        case .duplicate: "A group with this name already exists."
+        case .unavailable: "Couldn’t check this group. Try again after reconnecting."
+        case .unverified: "The save could not be verified. Check the current name before trying again."
+        }
+    }
+}
+
+private extension TaskManagerAPI {
+    func renameConversationGroup(_ original: ConversationGroup, to name: String) async throws -> [ConversationGroup] {
+        guard let current = try await groups().first(where: { $0.id == original.id }),
+              current.name == original.name else { throw ConversationGroupRenameFailure.stale }
+        do {
+            let updated: ConversationGroup = try await request(
+                ["api", "claudes", "groups", original.id], method: "PATCH",
+                body: JSONEncoder().encode(["name": name])
+            )
+            guard updated.id == original.id, updated.name == name else {
+                throw ConversationGroupRenameFailure.unverified
+            }
+            let refreshed = try await groups()
+            guard refreshed.contains(where: { $0.id == original.id && $0.name == name }) else {
+                throw ConversationGroupRenameFailure.unverified
+            }
+            return refreshed
+        } catch TaskManagerAPI.Failure.http(409) {
+            throw ConversationGroupRenameFailure.duplicate
+        } catch TaskManagerAPI.Failure.http(404) {
+            throw ConversationGroupRenameFailure.stale
+        } catch {
+            // The PATCH may already have succeeded. Do not re-send it automatically.
+            throw ConversationGroupRenameFailure.unverified
+        }
+    }
+}
+
+private extension ConversationListStatus {
+    var tint: Color {
+        switch self {
+        case .awaiting: .orange
+        case .attending: .blue
+        case .working: .purple
+        case .watching: .teal
+        case .finished: .orange
+        case .idle: .green
+        case .ended: .secondary
+        }
+    }
+}
+
+private struct ConversationDirectorySearch: ViewModifier {
+    @Binding var query: String
+    let compact: Bool
+    let prompt: String
+    let id: String
+    let showsCompactSearch: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if compact {
+            if showsCompactSearch {
+                content.searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                                   prompt: Text(verbatim: prompt))
+            } else {
+                content.searchable(text: $query, prompt: Text(verbatim: prompt))
+            }
+        } else {
+            content.workspaceBottomSearch(query: $query, prompt: prompt, id: id)
+        }
+    }
+}
+
+private struct ChatScrollEdgeEffect: ViewModifier {
+    let showsBottomGlass: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content
+                .scrollEdgeEffectHidden(true, for: .top)
+                .scrollEdgeEffectStyle(showsBottomGlass ? .soft : nil, for: .bottom)
+        } else {
+            content
+        }
+    }
+}
+
+private struct SessionTitleGlass: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(Color(uiColor: .systemBackground), in: Capsule())
+        } else if #available(iOS 26.0, *) {
+            content.glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.18)).interactive(), in: Capsule())
+        } else {
+            content.background(.regularMaterial, in: Capsule())
+        }
+    }
+}
+
+private struct FixedChatTitle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 27.0, *) {
+            content.toolbarMinimizationBehavior(.never, for: .navigationBar)
+        } else {
+            content
+        }
+    }
+}
+
+private enum ConversationScope: Hashable {
+    case all, active, today, loop, unclassified, group(String)
+
+    var groupId: String? { if case .group(let id) = self { return id }; return nil }
+    var isGroup: Bool { groupId != nil || self == .unclassified }
+    var accessibilityID: String {
+        if let groupId { return "chat-group-" + groupId }
+        return "chat-scope-" + String(describing: self)
+    }
+
+    func title(_ groups: [ConversationGroup]) -> String {
+        switch self {
+        case .all: "All Chats"
+        case .active: "Active Chats"
+        case .today: "Today"
+        case .loop: "Loop"
+        case .unclassified: "Unclassified"
+        case .group(let id): groups.first(where: { $0.id == id })?.name ?? "Group"
+        }
+    }
+
+    func includes(_ session: Conversation) -> Bool {
+        switch self {
+        case .all: return true
+        case .active: return session.running == true || session.replying == true
+        case .today:
+            guard let stamp = session.updatedAt ?? session.createdAt else { return false }
+            return Calendar.current.isDateInToday(Date(timeIntervalSince1970: stamp))
+        case .loop: return session.scheduleArmed == true
+        case .unclassified: return session.groupId == nil
+        case .group(let id): return session.groupId == id
+        }
+    }
+}
+
 private enum ConversationPanel: String, Identifiable {
-    case information, pins, activity
+    case pins, activity, watchers, artifacts, artifactReference, queue
+
     var id: Self { self }
 }
 
+/// A narrow window alone doesn't identify the outer display: an ordinary
+/// iPhone and an inner-screen split window can have the same size class.
+@available(iOS 27.1, *)
+struct DuoOuterToolbarObserver<Content: View>: View {
+    @Environment(\.toolbarVerticalEdge) private var edge
+    @Environment(\.horizontalSizeClass) private var width
+    let hingeClosed: Bool?
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        // Resolve placement in this render rather than inserting a horizontal
+        // strip for one frame and relocating it via a State callback.
+        let outer = UIDevice.current.userInterfaceIdiom == .phone
+            && edge == .trailing && width == .compact && hingeClosed != false
+        content(outer)
+            .toolbarVerticalCompressionBehavior(outer ? .prefersToolbarItems : .automatic)
+    }
+}
+
+// Form-level actions are distinct from row actions and the chat composer.
+private struct PagePrimaryAction: ViewModifier {
+    let title: String
+    let icon: String
+    let identifier: String
+    let enabled: Bool
+    let visible: Bool
+    let hingeClosed: Bool?
+    let action: () -> Void
+
+    func body(content: Content) -> some View {
+        if visible {
+            if #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone {
+                DuoOuterToolbarObserver(hingeClosed: hingeClosed) { outer in
+                    content.toolbar {
+                        if outer {
+                            ToolbarItem(placement: .topBarTrailing) { button(iconOnly: true) }
+                                .axisBehavior(.verticalPreferred)
+                                .visibilityPriority(.high)
+                        } else {
+                            ToolbarItem(placement: .topBarTrailing) { button(iconOnly: false) }
+                                .axisBehavior(.horizontalOnly)
+                        }
+                    }
+                }
+            } else {
+                content.toolbar {
+                    ToolbarItem(placement: .confirmationAction) { button(iconOnly: false) }
+                }
+            }
+        } else {
+            content
+        }
+    }
+
+    @ViewBuilder private func button(iconOnly: Bool) -> some View {
+        let control = Button(action: action) {
+            if iconOnly { Image(systemName: icon).accessibilityHidden(true) }
+            else { Text(title) }
+        }
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+        .disabled(!enabled)
+        if #available(iOS 26.0, *) {
+            control.buttonStyle(.glassProminent)
+        } else {
+            control.buttonStyle(.borderedProminent)
+        }
+    }
+}
+
+extension View {
+    func pagePrimaryAction(_ title: String, icon: String = "checkmark", identifier: String? = nil,
+                           enabled: Bool = true, visible: Bool = true, hingeClosed: Bool? = nil,
+                           action: @escaping () -> Void) -> some View {
+        modifier(PagePrimaryAction(title: title, icon: icon, identifier: identifier ?? title,
+                                   enabled: enabled, visible: visible, hingeClosed: hingeClosed, action: action))
+    }
+}
+
+private struct SessionDetailToolbarCompression: ViewModifier {
+    let preferItems: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *), preferItems {
+            content.toolbarVerticalCompressionBehavior(.prefersToolbarItems)
+        } else {
+            content
+        }
+    }
+}
+
 private struct TranscriptView: View {
+    @Environment(\.workspaceUsesSideTabs) private var workspaceUsesSideTabs
     let api: TaskManagerAPI
     let conversation: Conversation
+    let duoHingeClosed: Bool?
+    let duoInnerLayout: Bool
+    let duoPartiallyOpen: Bool
+    @State private var tabletopDivision: CGRect?
+    let allowsTimelinePreview: Bool
+    @State private var timelinePreviewFits = false
+    @State private var latestTimeline: SessionTimelineEntry?
+    @Binding var searchEvent: String?
     @Binding var readingAnchor: String?
     @Binding var draft: String
+    @Binding var draftSelection: NSRange
+    @Binding var draftFiles: [DraftChatAttachment]
+    @Binding var composerMode: ComposerMode
     let openFork: (Conversation) -> Void
+    let onDetailSurface: (Bool) -> Void
+    let onReplyState: (Bool) -> Void
+    let onAwaitingState: (Bool) -> Void
+    let onAtEnd: (Bool) -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var visibleTurn: String?
+    private static let transcriptEnd = "chat-transcript-end"
+    @State private var transcriptPosition = ScrollPosition(idType: String.self)
     @State private var composerFocused = false
+    @State private var transcriptBottomSafeArea: CGFloat = 0
     @State private var panel: ConversationPanel?
+    @State private var inlineArtifactReference: ChatArtifactReference.Item?
+    @State private var navigation = TranscriptNavigation()
+    @State private var pendingReveal: TranscriptNavigation.Target?
+    @State private var deferredPanel: ConversationPanel?
     @State private var pins = SessionPins()
-    @State private var pendingReveal: String?
-    @State private var revealID: String?
-    @State private var restoringPosition = false
     @State private var focusedMessage: String?
     @State private var confirmFork = false
     @State private var forkPoint: ChatEvent?
+    @State private var messageFork: MessageForkRoute?
+    @State private var pendingWorkerRoute: MessageForkRoute?
+    @State private var selectionMessage: SelectableChatMessage?
+    @State private var menuNotice: String?
+    @State private var savingMessageNote = false
+    @State private var messageForkCapability: Bool?
+
     @State private var forking = false
     @State private var history = ConversationHistory()
+    @State private var livePreview = StreamPreview()
+    @State private var livePreviewID = "chat-live-" + UUID().uuidString
+    @State private var settledPreviewIDs: [String: String] = [:]
+    @State private var canonicalIDsByPreview: [String: String] = [:]
     @State private var fetchingOlder = false
+    @State private var historyTrackingPull = false
+    @State private var historyPullArmed = false
+    @State private var olderRequest: UUID?
+    @State private var tailRequest = 0
+    @State private var viewportRevision = 0
+    @State private var lastAnchoredViewport: TailViewport?
+    @State private var finishedPreview: UUID?
+    @State private var historyIdle = true
+    @State private var historyAtTop = false
+    @State private var bufferedOlder: (cursor: String, page: ChatPage)?
+    @State private var suppressHistoryIndicator = false
+    @State private var useLazyTranscript = false
     @State private var sending = false
+    @State private var canChooseMode = false
+    @State private var supportsContextUsage = false
+    @State private var fetchedWatchers: ComposerWatchers?
+    private var watchers: ComposerWatchers? { conversation.rosterWatchers ?? fetchedWatchers }
+    @State private var artifacts: [ComposerArtifact] = []
+    @State private var queue: ComposerQueue?
+    @State private var queueRevision = 0
+    @State private var queueMutating = false
+    @State private var queueError: String?
+    @State private var confirmClearQueue = false
+    @State private var activeSubagents: Int?
+    @State private var nativeTaskFallback = 0
+    @State private var backgroundTaskFallback = 0
+    private var workerCount: Int {
+        (activeSubagents ?? conversation.runningSubagents ?? 0)
+            + (paused ? 0 : (conversation.runningTasks ?? nativeTaskFallback))
+            + (conversation.runningBgTasks ?? backgroundTaskFallback)
+    }
     @State private var confirmedSend: ConfirmedChatSend?
+    @State private var runnerRetry: ChatRetryPresentation?
+    @State private var uncertainOutgoing: Set<String> = []
+    @State private var retryConfirmation: PendingRetry?
+
+    private struct PendingRetry {
+        let id: String
+        let text: String
+    }
+
+    private var turnBusy: Bool { runnerRetry != nil || (streamBusy ?? conversation.replying ?? false) }
+
+    @Environment(\.isWideWorkspace) private var wideWorkspace
+    @Environment(\.workspacePanePalette) private var palette
+    @State private var restoredDraft: ComposerReplacement?
     @State private var streamBusy: Bool?
+    @State private var chatPermissions: [ChatPermissionRequest] = []
+    @State private var chatPermissionStreamOwner: UUID?
+    @State private var runnerQuestionStreamOwner: UUID?
+    @State private var runnerQuestions: [RunnerQuestion] = []
+    @State private var sendingRunnerQuestions: Set<String> = []
+    @State private var answeredRunnerQuestions: Set<String> = []
+    @State private var unconfirmedRunnerQuestions: Set<String> = []
+    @State private var submittedChatPermissions: Set<String> = []
+    @State private var sendingChatPermissions: Set<String> = []
+
+    @State private var streamReplyPhase: String?
     @State private var compactPending = false
-    @State private var streamError: String?
+    @State private var reconnecting = false
     @State private var actionError: String?
     @State private var generation = 0
-    @State private var followsLatest = true
+    @State private var liveConfirmed = false
+    @State private var resuming = false
+    @State private var serverStopped = false
+    @State private var showsSessionDetails = false
+    @State private var showsWorkspaceFiles = false
+    @State private var deferredWorkspaceFiles = false
+    @State private var detailPage: SessionPage = .chat
+    @State private var selectedDetailFile: WorkspaceFileRoute?
+    @State private var selectedMemoryNote: SessionMemoryRoute?
+    @State private var pendingTimelineDate: Date?
+
+    private var paused: Bool { !liveConfirmed && (conversation.running != true || serverStopped) }
+
+    private var hasLiveAwaitingInput: Bool {
+        guard liveConfirmed, !serverStopped, conversation.locked != true else { return false }
+        let permission = chatPermissionStreamOwner != nil && chatPermissions.contains {
+            !submittedChatPermissions.contains($0.id) && history.toolResults[$0.id] == nil
+        }
+        let question = runnerQuestionStreamOwner != nil && runnerQuestions.contains {
+            !answeredRunnerQuestions.contains($0.id) && !unconfirmedRunnerQuestions.contains($0.id)
+        }
+        return permission || question
+    }
+
+    private var chatPhase: String {
+        if resuming { return "Resuming…" }
+        if paused { return "Session paused" }
+        if hasLiveAwaitingInput || conversation.awaitingUserQuestion == true { return "Awaiting input" }
+        if let runnerRetry { return runnerRetry.status.shortTitle }
+        if streamBusy ?? conversation.replying ?? false {
+            switch streamReplyPhase ?? conversation.replyingPhase {
+            case "thinking": return "Thinking"
+            case "tool": return "Tooling"
+            case "responding": return "Responding"
+            case "working": return "Working"
+            default: return "Replying"
+            }
+        }
+        if conversation.hasBackgroundWork { return "Working" }
+        if conversation.hasWatchers { return "Watching" }
+        return "Running"
+    }
+    @State private var showsSessionTitle = true
+    @State private var isPastJumpThreshold = false
+    // Per-gesture bookkeeping is deliberately not observable. Only real
+    // visibility changes should invalidate the chat body during a fling.
+    @State private var titleMotion = TranscriptTitleMotion()
+    @State private var visibleCompletionRow: String?
+    @State private var restoringSceneReadingPosition = false
+    @State private var transcriptRowVisible = false
+    @State private var viewportRecoveryFailed = false
+    @State private var attemptedViewportRecovery = false
+    @State private var lastVisibleCanonicalRow: String?
+    @State private var sceneViewport = SceneTranscriptViewport()
+    @State private var transcriptViewportID = UUID()
+    @State private var transcriptReloadRequest: UUID?
+    @State private var initialProgressVisible = false
+    @State private var initialHistoryError: String?
+
+    private var supportsComposer: Bool {
+        ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true
+    }
+
+    private func composerBottomAdjustment(usesDuoOuterToolbar: Bool) -> CGFloat {
+        // Focus on Mac uses a hardware keyboard and doesn't add a bottom
+        // keyboard inset. Keep the same window gutter while editing.
+        if ProcessInfo.processInfo.isiOSAppOnMac { return 12 }
+
+        // On conventional phones the composer sits next to the system tab area.
+        // Do not consume that spacing to mimic the Duo's floating controls.
+        if UIDevice.current.userInterfaceIdiom == .phone, horizontalSizeClass == .compact,
+           !duoInnerLayout, !usesDuoOuterToolbar {
+            return composerFocused ? 4 : 14
+        }
+
+        // On touch devices, don't add a second gap above the software keyboard.
+        guard !composerFocused else { return 0 }
+        if !duoInnerLayout && UIDevice.current.userInterfaceIdiom == .pad { return 12 }
+        guard horizontalSizeClass == .compact || duoInnerLayout else { return 0 }
+        // Remove only part of the resting bottom inset. Keep a minimum gutter
+        // above the home gesture and never borrow from the keyboard inset.
+        let maximum: CGFloat = horizontalSizeClass == .compact ? 16 : 12
+        return -min(maximum, max(0, transcriptBottomSafeArea - 12))
+    }
+
+    private var viewportMayBeBlank: Bool {
+        history.loaded && !history.turns.isEmpty && livePreview.isEmpty
+            && !transcriptRowVisible && navigation.target == nil && !navigation.dragging && !historyTrackingPull
+    }
+
+    /// Only viewport changes, never scroll offset or streaming row height.
+    /// Coarsen to whole points so fractional keyboard/layout updates coalesce.
+    private struct Viewport: Equatable {
+        var size: CGSize
+        var top: CGFloat
+        var bottom: CGFloat
+
+        init(_ geometry: ScrollGeometry) {
+            size = CGSize(width: geometry.containerSize.width.rounded(),
+                          height: geometry.containerSize.height.rounded())
+            top = geometry.contentInsets.top.rounded()
+            bottom = geometry.contentInsets.bottom.rounded()
+        }
+    }
+
+    private struct TitleScrollSample: Equatable {
+        let viewport: Viewport
+        let offset: CGFloat
+        let distanceFromBottom: CGFloat
+
+        init(_ geometry: ScrollGeometry) {
+            viewport = Viewport(geometry)
+            let minimum = -geometry.contentInsets.top
+            let maximum = max(minimum, geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+            offset = min(maximum, max(minimum, geometry.contentOffset.y)).rounded()
+            distanceFromBottom = (maximum - geometry.contentOffset.y).rounded()
+        }
+    }
+
+    private struct ReadingOffset: Equatable {
+        let width: CGFloat
+        let y: CGFloat
+
+        init(_ geometry: ScrollGeometry) {
+            width = geometry.containerSize.width.rounded()
+            let extent = max(0, geometry.contentSize.height + geometry.contentInsets.top
+                             + geometry.contentInsets.bottom - geometry.containerSize.height)
+            y = min(extent, max(0, geometry.contentOffset.y + geometry.contentInsets.top)).rounded()
+        }
+    }
+
+    // Non-observable: recording the scroll offset must not redraw the chat
+    // or the workspace on every frame of a drag.
+    private final class SceneTranscriptViewport {
+        var current: ReadingOffset?
+        var lastActive: ReadingOffset?
+        var suspended: ReadingOffset?
+    }
+
+    private struct TailViewport: Equatable {
+        let request: Int
+        let revision: Int
+        let keyboardFocused: Bool
+    }
+
+    private struct TailLayoutPass: Equatable {
+        let viewport: TailViewport
+        let canAnchor: Bool
+    }
+
+    private var tailLayoutPass: TailLayoutPass {
+        TailLayoutPass(viewport: TailViewport(request: tailRequest, revision: viewportRevision,
+                                              keyboardFocused: composerFocused),
+                       canAnchor: scenePhase == .active && historyIdle && navigation.tracksBottom && !historyTrackingPull
+                           && (!history.turns.isEmpty || !livePreview.isEmpty))
+    }
+
+    private var hasTranscriptContent: Bool {
+        !history.turns.isEmpty || !livePreview.isEmpty || !chatPermissions.isEmpty || !runnerQuestions.isEmpty
+    }
+
+    private var waitingForInitialHistory: Bool {
+        !history.loaded && !hasTranscriptContent && initialHistoryError == nil
+    }
+
+    private func returnToSessionActivity() {
+        messageFork = nil
+        deferredPanel = .activity
+    }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 16) {
-                    if history.before != nil {
-                        Button("Load older messages") {
-                            Task { await older() }
-                        }.disabled(fetchingOlder || revealID != nil)
-                    }
-                    if !history.loaded && streamError == nil { ProgressView("Loading conversation") }
-                    if history.loaded && history.turns.isEmpty { Text("No text messages yet").foregroundStyle(.secondary) }
-                    ForEach(history.turns) { turn in
-                        ChatBubble(turn: turn, pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id)
-                        .contextMenu {
-                            if let uuid = turn.uuid, !uuid.isEmpty {
-                                Button("Fork through this message", systemImage: "arrow.triangle.branch") {
-                                    forkPoint = turn
-                                    confirmFork = true
-                                }.disabled(forking)
-                                let saved = pins.ids.contains(uuid)
-                                Button(saved ? "Unpin message" : "Pin message", systemImage: saved ? "pin.slash" : "pin") {
-                                    Task {
-                                        if saved { await pins.remove(uuid, api: api, session: conversation.id) }
-                                        else { await pins.save(turn, api: api, session: conversation.id) }
-                                        actionError = pins.error
-                                    }
-                                }.disabled(!pins.loaded || pins.pending.contains(uuid))
+        if #available(iOS 27.1, *) {
+            DuoOuterToolbarObserver(hingeClosed: duoHingeClosed) { outer in
+                transcript(usesDuoOuterToolbar: outer)
+            }
+        } else {
+            transcript(usesDuoOuterToolbar: false)
+        }
+    }
+
+    private func transcriptSpacing(before turn: ChatEvent) -> CGFloat {
+        guard turn.hasToolCalls, !turn.hasText,
+              let preceding = history.precedingTurn(before: turn.id),
+              preceding.hasToolCalls, !preceding.hasText else { return 16 }
+        return 4
+    }
+
+    private var orphanedChatPermissions: [ChatPermissionRequest] {
+        guard !chatPermissions.isEmpty else { return [] }
+        let rendered = Set(history.turns.flatMap { event in
+            event.assistantParts.compactMap { part -> String? in
+                if case .tool(let call) = part { return call.id }
+                return nil
+            }
+        })
+        return chatPermissions.filter { !rendered.contains($0.id) && history.toolResults[$0.id] == nil }
+    }
+
+    @ViewBuilder private func permissionOrTool(_ call: ChatToolCall) -> some View {
+        let result = history.toolResults[call.id]
+        let request = chatPermissions.first { $0.id == call.id && $0.tool == call.name }
+        let pending = request != nil && result == nil && chatPermissionStreamOwner != nil &&
+            scenePhase == .active && liveConfirmed && !serverStopped &&
+            conversation.locked != true && !submittedChatPermissions.contains(call.id)
+        let actual = request?.call ?? call
+        if call.name == "AskUserQuestion",
+           let input = actual.input, let json = try? JSONEncoder().encode(input) {
+            AskUserQuestionCard(toolUseID: call.id, inputJSON: json, pending: pending, result: result?.text) { content in
+                try await submitChatPermission(call, allow: false, content: content)
+            }
+        } else if call.name == "ExitPlanMode" || request != nil {
+            ChatPermissionDecisionCard(call: actual, pending: pending, result: result) { allow, mode, content in
+                try await submitChatPermission(call, allow: allow, mode: mode, content: content)
+            }
+        } else {
+            ChatToolRecordView(call: call, result: result, sessionBusy: streamBusy ?? conversation.replying ?? false)
+        }
+    }
+
+    @MainActor private func submitChatPermission(_ call: ChatToolCall, allow: Bool,
+                                               mode: String? = nil, content: String? = nil) async throws {
+        guard scenePhase == .active, chatPermissionStreamOwner != nil, liveConfirmed,
+              !serverStopped, conversation.locked != true, history.toolResults[call.id] == nil,
+              chatPermissions.contains(where: { $0.id == call.id && $0.tool == call.name }),
+              !submittedChatPermissions.contains(call.id),
+              sendingChatPermissions.insert(call.id).inserted else { throw ChatPermissionIssue.noLongerConfirmed }
+        defer { sendingChatPermissions.remove(call.id) }
+        do {
+            try await api.answerChatPermission(in: conversation.id, toolUseID: call.id,
+                                               allow: allow, mode: mode, content: content)
+        } catch {
+            if TaskManagerAPI.sendResultIsUncertain(error) {
+                // A reply could have been accepted before the connection failed. The
+                // server must emit this request again before another deliberate attempt.
+                chatPermissions.removeAll { $0.id == call.id }
+                throw ChatPermissionIssue.noLongerConfirmed
+            }
+            throw error
+        }
+        submittedChatPermissions.insert(call.id)
+        if navigation.tracksBottom { tailRequest += 1 }
+        // Keep a pre-transcript card visible until its transcript record arrives.
+    }
+
+    @MainActor private func submitRunnerQuestion(_ question: RunnerQuestion, choice: RunnerQuestion.Choice) async throws {
+        guard conversation.runner == "pi", let owner = runnerQuestionStreamOwner, liveConfirmed,
+              !serverStopped, conversation.locked != true,
+              scenePhase == .active, runnerQuestions.contains(question),
+              !answeredRunnerQuestions.contains(question.id), !unconfirmedRunnerQuestions.contains(question.id),
+              sendingRunnerQuestions.insert(question.id).inserted else { throw ChatPermissionIssue.noLongerConfirmed }
+        defer { sendingRunnerQuestions.remove(question.id) }
+        do {
+            try await api.answerRunnerQuestion(in: conversation.id, request: question, choice: choice)
+        } catch {
+            if TaskManagerAPI.sendResultIsUncertain(error) {
+                if runnerQuestionStreamOwner == owner { unconfirmedRunnerQuestions.insert(question.id) }
+                throw ChatPermissionIssue.noLongerConfirmed
+            }
+            throw error
+        }
+        answeredRunnerQuestions.insert(question.id)
+        if runnerQuestionStreamOwner == owner { runnerQuestions.removeAll { $0.id == question.id } }
+        if navigation.tracksBottom { tailRequest += 1 }
+    }
+
+    // Keep the preview and its confirmed message in the same lazy layout
+    // slot. The collection adds only one virtual row, not a copy of history.
+    private struct TranscriptRows: RandomAccessCollection {
+        struct Row: Identifiable {
+            let id: String
+            let turn: ChatEvent
+            let streaming: Bool
+        }
+
+        let turns: [ChatEvent]
+        let preview: ChatEvent?
+        let settledIDs: [String: String]
+
+        var startIndex: Int { 0 }
+        var endIndex: Int { turns.count + (preview == nil ? 0 : 1) }
+
+        subscript(position: Int) -> Row {
+            if position == turns.count, let preview {
+                return Row(id: preview.id, turn: preview, streaming: true)
+            }
+            let turn = turns[position]
+            return Row(id: settledIDs[turn.id] ?? turn.id, turn: turn, streaming: false)
+        }
+    }
+
+    private var transcriptRows: TranscriptRows {
+        TranscriptRows(turns: history.turns, preview: livePreview.isEmpty ? nil :
+            ChatEvent(id: livePreviewID, uuid: nil, timestamp: "", role: "assistant",
+                      text: livePreview.text, model: livePreview.model ?? conversation.model),
+                       settledIDs: settledPreviewIDs)
+    }
+
+    // The final saved output, not a streaming placeholder or pending echo,
+    // is what the Finished marker represents.
+    private var completionRow: String? {
+        (history.turns.last { $0.role == "assistant" && !$0.isLocalEcho }
+         ?? history.turns.last { !$0.isLocalEcho })?.id
+    }
+
+    private func transcriptRowID(_ canonicalID: String) -> String {
+        settledPreviewIDs[canonicalID] ?? canonicalID
+    }
+
+    private func canonicalTranscriptID(_ rowID: String) -> String {
+        canonicalIDsByPreview[rowID] ?? rowID
+    }
+
+    @discardableResult
+    private func adoptPreviewIfMatched(among added: [ChatEvent]) -> Bool {
+        // Do not reidentify an older replay, an unmatched replacement, or
+        // multiple split turns as the single transient preview row.
+        guard !livePreview.isEmpty else { return false }
+        let textTurns = added.filter { $0.role == "assistant" && !$0.trimmedText.isEmpty }
+        guard textTurns.count == 1, let turn = textTurns.first,
+              turn.trimmedText == livePreview.text.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        settledPreviewIDs[turn.id] = livePreviewID
+        canonicalIDsByPreview[livePreviewID] = turn.id
+        return true
+    }
+
+    // A lazy stack estimates the height of hidden rows. Mixed chat rows
+    // (short bubbles, tables, tools) can revise that estimate during a fling,
+    // changing the native thumb even though the reader moves smoothly.
+    // Measure bounded text transcripts exactly; keep large/attachment-heavy
+    // history lazy, so opening a chat doesn't start offscreen image work.
+    private func canMeasureEntireTranscript(_ turns: [ChatEvent]) -> Bool {
+        guard turns.count <= 120 else { return false }
+        var remainingBytes = 96_000
+        var remainingParts = 240
+        for turn in turns {
+            guard turn.photos.isEmpty, !turn.text.contains("./uploads/") else { return false }
+            remainingBytes -= turn.text.utf8.count
+            remainingParts -= turn.assistantParts.count
+            guard remainingBytes >= 0, remainingParts >= 0 else { return false }
+        }
+        return true
+    }
+
+    @ViewBuilder
+    private func transcriptStack(glassOverlap: CGFloat) -> some View {
+        if useLazyTranscript {
+            LazyVStack(alignment: .leading, spacing: 0) { transcriptContents(glassOverlap: glassOverlap) }
+                .scrollTargetLayout()
+        } else {
+            VStack(alignment: .leading, spacing: 0) { transcriptContents(glassOverlap: glassOverlap) }
+                .scrollTargetLayout()
+        }
+    }
+
+    @ViewBuilder
+    private func transcriptContents(glassOverlap: CGFloat) -> some View {
+        let completionRow = self.completionRow
+        ForEach(transcriptRows) { row in
+            let turn = row.turn
+            // Each server turn occupies exactly one layout slot,
+            // even when its tool/thinking/text presentation changes.
+            VStack(alignment: .leading, spacing: 0) {
+                if turn.hasToolCalls || turn.hasThinking {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(turn.assistantParts.enumerated()), id: \.offset) { _, part in
+                            switch part {
+                            case .tool(let call):
+                                permissionOrTool(call)
+                            case .thinking(let text):
+                                ChatThinkingRecord(text: text)
+                            case .text(let text):
+                                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    ChatBubble(
+                                        turn: ChatEvent(id: turn.id, uuid: turn.uuid,
+                                                        timestamp: turn.timestamp, role: turn.role, text: text,
+                                                        model: turn.model),
+                                        pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
+                                        openFullMessage: { source in readFullMessage(turn.id, source: source) }
+                                    )
+                                }
                             }
                         }
-                        .accessibilityIdentifier("chat-turn-" + turn.id)
-                        .id(turn.id)
                     }
-                    Color.clear.frame(height: 1).id("chat-bottom")
+                } else {
+                    ChatBubble(
+                        turn: turn, pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
+                        streaming: row.streaming, keepMetadataHeight: row.id != turn.id,
+                        retry: {
+                            guard turn.isLocalEcho, let clientID = turn.clientID else { return }
+                            Task { await retrySend(clientID: clientID, text: turn.text) }
+                        },
+                        editInComposer: {
+                            guard turn.isLocalEcho, let clientID = turn.clientID else { return }
+                            history.removeLocal(clientID)
+                            let recovered = ComposerMode.decode(turn.text)
+                            if draft.isEmpty && draftFiles.isEmpty && canChooseMode { composerMode = recovered.mode }
+                            restoreDraft(draft.isEmpty ? recovered.text : recovered.text + "\n\n" + draft)
+                            composerFocused = true
+                        },
+                        artifactSessionID: conversation.id,
+                        openArtifact: { artifact in
+                            inlineArtifactReference = artifact
+                            showConversationPanel(.artifactReference)
+                        },
+                        openFullMessage: { source in readFullMessage(turn.id, source: source) },
+                        imageAPI: api, imageSessionID: conversation.id
+                    )
                 }
-                .scrollTargetLayout()
-                .padding()
+                if (turn.hasToolCalls || turn.hasThinking), !turn.photos.isEmpty {
+                    ChatBubble(turn: ChatEvent(id: turn.id, uuid: turn.uuid, timestamp: turn.timestamp,
+                                               role: turn.role, text: "", model: turn.model, photos: turn.photos),
+                               pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
+                               imageAPI: api, imageSessionID: conversation.id)
+                }
+            }
+            .contextMenu {
+                if let uuid = turn.uuid, !uuid.isEmpty, !turn.isLocalEcho {
+                    messageActions(turn, uuid: uuid)
+                }
+            }
+            .accessibilityIdentifier(row.streaming ? "chat-stream-preview" : "chat-turn-" + turn.id)
+            .overlay(alignment: .bottomLeading) {
+                if !row.streaming, turn.id == completionRow {
+                    Color.clear.frame(width: 1, height: 1)
+                        .onGeometryChange(for: Bool.self) { proxy in
+                            let end = proxy.frame(in: .scrollView).maxY
+                            guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+                            return end > 1 && end <= viewport.height - glassOverlap + 2
+                        } action: { shown in
+                            if shown { visibleCompletionRow = turn.id }
+                            else if visibleCompletionRow == turn.id { visibleCompletionRow = nil }
+                        }
+                        .id(turn.id)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+            }
+            // Keep the same identity and gap before and after finalization.
+            .padding(.top, transcriptSpacing(before: turn))
+            .id(row.id)
+        }
+        ForEach(orphanedChatPermissions) { request in
+            permissionOrTool(request.call)
+                .padding(.bottom, 8)
+        }
+        ForEach(runnerQuestions) { question in
+            RunnerQuestionCard(request: question,
+                               isPending: runnerQuestionStreamOwner != nil && liveConfirmed
+                                   && !serverStopped && scenePhase == .active
+                                   && !unconfirmedRunnerQuestions.contains(question.id)) { choice in
+                try await submitRunnerQuestion(question, choice: choice)
+            }
+            .padding(.bottom, 8)
+        }
+        Color.clear.frame(height: 17 + glassOverlap).id(Self.transcriptEnd)
+    }
+
+    private func updateTranscriptLayout() {
+        // Only graduate to lazy layout; never swap stacks during a user's
+        // drag, fling, or while reading older messages. Images are the
+        // exception on initial load so their offscreen tasks won't start.
+        guard !useLazyTranscript, !canMeasureEntireTranscript(history.turns),
+              historyIdle, !historyTrackingPull, navigation.tracksBottom else { return }
+        useLazyTranscript = true
+        tailRequest += 1
+    }
+
+    private func transcript(usesDuoOuterToolbar: Bool) -> some View {
+        // Keep the existing composer/keyboard viewport and scroll anchor.
+        // Text notices use their own glass backing independently of that layout.
+        let showsLookup = history.loaded && navigation.target != nil && hasTranscriptContent
+        let hasFooterNotice = showsLookup || menuNotice != nil || actionError != nil || reconnecting
+        let glassOverlap: CGFloat = tabletopDivision == nil && !hasFooterNotice && !paused && supportsComposer
+            && (canChooseMode || !usesDuoOuterToolbar) ? 48 : 0
+        let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
+        let layout = tabletopDivision.map { AnyLayout(DuoTabletopChatLayout(division: $0)) }
+            ?? AnyLayout(VStackLayout(spacing: hasFooterNotice ? 8 : -glassOverlap))
+        return layout {
+            ScrollView {
+                transcriptStack(glassOverlap: glassOverlap)
+                .padding(.horizontal, wideWorkspace ? 22 : 16)
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
+            .id(transcriptViewportID)
+            .onChange(of: canMeasureEntireTranscript(history.turns)) { _, _ in updateTranscriptLayout() }
+            .onChange(of: navigation.tracksBottom) { _, _ in updateTranscriptLayout() }
             .accessibilityIdentifier("chat-history")
-            .scrollPosition(id: $visibleTurn, anchor: .top)
-            .onChange(of: visibleTurn) { _, turn in
-                if history.loaded, !restoringPosition, revealID == nil, !followsLatest, let turn, turn != "chat-bottom" {
-                    readingAnchor = turn
+#if DEBUG
+            .modifier(TranscriptExtentTestProbe())
+#endif
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded {
+                if composerFocused { composerFocused = false }
+            })
+            .modifier(ChatScrollEdgeEffect(showsBottomGlass: glassOverlap > 0))
+            .scrollBounceBehavior(history.before == nil ? .basedOnSize : .always)
+            .scrollIndicators(suppressHistoryIndicator ? .never : .automatic, axes: .vertical)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                abs(geometry.contentOffset.y + geometry.contentInsets.top) <= 2
+            } action: { _, atTop in
+                historyAtTop = atTop
+                applyBufferedHistoryIfAtTop()
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                Self.isHistoryPull(geometry)
+            } action: { _, overThreshold in
+                if overThreshold, historyTrackingPull, history.before != nil, !fetchingOlder {
+                    historyPullArmed = true
                 }
+            }
+            .onScrollPhaseChange { previous, phase, context in
+                guard scenePhase == .active else { return }
+                if phase == .tracking || phase == .interacting {
+                    // A new finger gesture always takes precedence over a
+                    // pending foreground correction.
+                    sceneViewport.suspended = nil
+                    restoringSceneReadingPosition = false
+                }
+                // SwiftUI can batch the geometry and finger-lift callbacks on
+                // iPad. Read the last authoritative geometry while leaving the
+                // gesture too, before resetting the pull latch.
+                if (previous == .tracking || previous == .interacting),
+                   Self.isHistoryPull(context.geometry), history.before != nil, !fetchingOlder {
+                    historyPullArmed = true
+                }
+                historyIdle = phase == .idle
+                switch phase {
+                case .tracking:
+                    titleMotion.beginGesture(at: TitleScrollSample(context.geometry).offset)
+                case .interacting:
+                    if previous != .tracking {
+                        titleMotion.beginGesture(at: TitleScrollSample(context.geometry).offset)
+                    }
+                    navigation.beginDrag()
+                    updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: true)
+                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry))
+                case .decelerating:
+                    if navigation.dragging { updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: false) }
+                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry))
+                case .idle:
+                    if navigation.dragging { updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: false) }
+                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry), ended: true)
+                default: break
+                }
+                switch phase {
+                case .tracking, .interacting:
+                    historyTrackingPull = true
+                case .idle:
+                    let shouldLoad = historyPullArmed
+                    historyTrackingPull = false
+                    historyPullArmed = false
+                    applyBufferedHistoryIfAtTop()
+                    if shouldLoad { olderRequest = UUID() }
+                default:
+                    historyTrackingPull = false
+                }
+            }
+            .onScrollGeometryChange(for: TitleScrollSample.self) { TitleScrollSample($0) } action: { previous, current in
+                guard navigation.dragging else { return }
+                // A LazyVStack revises its height estimate during real finger
+                // scrolling; only a viewport resize resets the direction.
+                guard previous.viewport == current.viewport else {
+                    titleMotion.rebase(at: current.offset)
+                    return
+                }
+                updateSessionTitle(at: current, isDirect: historyTrackingPull)
+            }
+            .onScrollGeometryChange(for: TranscriptJumpZone.self) { geometry in
+                TranscriptJumpZone(distance: Self.distanceFromBottom(geometry))
+            } action: { _, zone in
+                if let visible = zone.visibility, visible != isPastJumpThreshold { isPastJumpThreshold = visible }
+                if zone == .near { setSessionTitleVisibility(true) }
+            }
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.001) { ids in
+                let visible = ids.contains { $0 != Self.transcriptEnd }
+                if transcriptRowVisible != visible { transcriptRowVisible = visible }
+                if scenePhase == .active, sceneViewport.suspended == nil,
+                   !navigation.tracksBottom, let row = ids.lazy.map(canonicalTranscriptID).first(where: history.isCanonicalTurn),
+                   lastVisibleCanonicalRow != row {
+                    lastVisibleCanonicalRow = row
+                }
+            }
+            .overlay {
+                if canRecoverViewport {
+                    VStack(spacing: 6) {
+                        Text("Can’t see the messages?")
+                            .font(.footnote)
+                            .foregroundStyle(.primary)
+                            .multilineTextAlignment(.center)
+                        Button("Show latest") { resetTranscriptViewport() }
+                            .font(.footnote.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("chat-recover-viewport")
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 12)
+                    .modifier(WorkspaceNoticeSurface(raised: true))
+                    .padding(.horizontal, 16)
+                    .accessibilityIdentifier("chat-viewport-recovery-notice")
+                } else if waitingForInitialHistory && initialProgressVisible {
+                    ProgressView("Loading conversation")
+                        .font(.footnote)
+                        .accessibilityIdentifier("chat-initial-progress")
+                        .allowsHitTesting(false)
+                } else if history.loaded && !hasTranscriptContent, let target = navigation.target {
+                    VStack(spacing: 10) {
+                        ProgressView(lookupTitle(target))
+                            .font(.footnote)
+                            .accessibilityIdentifier("chat-locate-progress")
+                        Button("Show latest") { jumpToLatest() }
+                            .font(.footnote.weight(.semibold))
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("chat-locate-show-latest")
+                    }
+                    .padding(12)
+                    .modifier(WorkspaceNoticeSurface(raised: true))
+                    .padding(.horizontal, 16)
+                } else if history.loaded && !hasTranscriptContent && navigation.target == nil {
+                    if history.before != nil {
+                        Button { olderRequest = UUID() } label: {
+                            VStack(spacing: 7) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .font(.title2).accessibilityHidden(true)
+                                Text("Show earlier messages").font(.subheadline.weight(.medium))
+                            }
+                            .padding(12)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.tint)
+                        .accessibilityIdentifier("chat-show-earlier")
+                        .disabled(fetchingOlder)
+                    } else {
+                        VStack(spacing: 7) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.title2).accessibilityHidden(true)
+                            Text((streamBusy ?? conversation.replying ?? false)
+                                 ? "Waiting for a reply…" : "No messages yet")
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("chat-empty-transcript")
+                        .allowsHitTesting(false)
+                    }
+                } else if let initialHistoryError, !history.loaded, !hasTranscriptContent {
+                    ContentUnavailableView {
+                        Label("Couldn’t load conversation", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                    } description: {
+                        Text(initialHistoryError)
+                    } actions: {
+                        Button("Retry") { generation += 1 }
+                            .accessibilityIdentifier("chat-retry-history")
+                    }
+                }
+            }
+            .task(id: olderRequest) {
+                guard let request = olderRequest else { return }
+                await older()
+                if olderRequest == request { olderRequest = nil }
+            }
+            .task(id: waitingForInitialHistory) {
+                initialProgressVisible = false
+                guard waitingForInitialHistory else { return }
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                initialProgressVisible = waitingForInitialHistory
+            }
+            .overlay(alignment: .top) {
+                if fetchingOlder && !showsLookup {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(9)
+                        .modifier(WorkspaceNoticeSurface(radius: 22, raised: true))
+                        .padding(.top, 4)
+                        .accessibilityLabel("Loading older messages")
+                        .accessibilityIdentifier("chat-older-progress")
+                        .allowsHitTesting(false)
+                }
+            }
+            .scrollPosition($transcriptPosition, anchor: .top)
+            .onScrollGeometryChange(for: ReadingOffset.self) { ReadingOffset($0) } action: { _, current in
+                sceneViewport.current = current
+                if scenePhase == .active && sceneViewport.suspended == nil {
+                    sceneViewport.lastActive = current
+                }
+            }
+            .onChange(of: scenePhase) { old, new in
+                guard old == .active, new != .active else { return }
+                if navigation.dragging {
+                    updateReadingIntent(nearBottom: navigation.followsLatest, ended: true)
+                }
+                historyIdle = true
+                historyTrackingPull = false
+                historyPullArmed = false
+                sceneViewport.suspended = navigation.target == nil && !navigation.tracksBottom
+                    ? (sceneViewport.suspended ?? sceneViewport.lastActive) : nil
+                restoringSceneReadingPosition = sceneViewport.suspended != nil
+            }
+            .task(id: scenePhase) {
+                guard scenePhase == .active, history.loaded else { return }
+                await restoreForegroundViewport()
+            }
+            .task(id: suppressHistoryIndicator) {
+                guard suppressHistoryIndicator else { return }
+                do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
+                suppressHistoryIndicator = false
             }
             .scrollDismissesKeyboard(.interactively)
+            // During a Duo navigation transition history can arrive before the
+            // toolbar and composer insets settle. Let layout anchor the first
+            // page; reserve explicit jumps for sends and the jump button.
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.visibleRect.maxY >= geometry.contentSize.height - 60
+                Self.isNearBottom(geometry)
             } action: { _, nearBottom in
-                followsLatest = nearBottom
-                if nearBottom && history.loaded && !restoringPosition && revealID == nil { readingAnchor = nil }
+                // Layout changes (keyboard, hinge, or a growing reply) do not
+                // imply the reader scrolled. Only their gesture changes intent.
+                if scenePhase == .active { updateReadingIntent(nearBottom: nearBottom) }
             }
-            .defaultScrollAnchor(followsLatest ? .bottom : nil, for: .sizeChanges)
-            .onChange(of: history.turns.last?.id) { previous, _ in
-                if followsLatest && !restoringPosition && revealID == nil {
-                    withAnimation(reduceMotion || previous == nil ? nil : .easeOut(duration: 0.18)) {
-                        proxy.scrollTo("chat-bottom", anchor: .bottom)
-                    }
+            .defaultScrollAnchor(navigation.tracksBottom ? .bottom : nil, for: .sizeChanges)
+            .onScrollGeometryChange(for: Viewport.self) { Viewport($0) } action: { _, _ in
+                if navigation.tracksBottom { viewportRevision += 1 }
+            }
+            .task(id: tailLayoutPass) {
+                let pass = tailLayoutPass
+                guard pass.canAnchor, pass.viewport != lastAnchoredViewport else { return }
+                // Happy's chat keeps keyboard/inset updates separate from
+                // changes to the rows. Let SwiftUI finish the viewport update
+                // (and any native scroll animation) before correcting once.
+                do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                guard pass == tailLayoutPass, !Task.isCancelled,
+                      pass.viewport != lastAnchoredViewport else { return }
+                // Mark first: the correction itself may publish a new scroll
+                // phase. Never run another correction for that same layout.
+                lastAnchoredViewport = pass.viewport
+                // An estimated content edge can appear correct with the last
+                // real rows still outside the viewport. Anchor the stable
+                // terminal row once, after the resized viewport is ready.
+                scrollToTranscriptEnd(useTailRow: true)
+            }
+            .task(id: viewportMayBeBlank && historyIdle) {
+                guard viewportMayBeBlank, historyIdle else {
+                    if transcriptRowVisible { attemptedViewportRecovery = false }
+                    viewportRecoveryFailed = false
+                    return
                 }
-            }
-            .task(id: revealID) {
-                guard let id = revealID else { return }
-                do {
-                    if !history.loaded { try await refreshHistory() }
-                    let pages = try await history.pagesToReveal(id) { try await api.history(conversation.id, before: $0) }
-                    try Task.checkCancellation()
-                    for (cursor, page) in pages { history.prepend(page, requested: cursor) }
-                    if !restoringPosition { focusedMessage = id }
-                    followsLatest = false
-                    await Task.yield()
-                    try Task.checkCancellation()
-                    proxy.scrollTo(id, anchor: restoringPosition ? .top : .center)
-                } catch {
-                    if !Task.isCancelled {
-                        if restoringPosition { readingAnchor = nil } else { actionError = error.localizedDescription }
-                    }
+                do { try await Task.sleep(for: .milliseconds(320)) } catch { return }
+                guard scenePhase == .active, sceneViewport.suspended == nil,
+                      viewportMayBeBlank, historyIdle else { return }
+                if !attemptedViewportRecovery && recoverVisibleTranscriptLocally() {
+                    attemptedViewportRecovery = true
+                    do { try await Task.sleep(for: .milliseconds(550)) } catch { return }
                 }
-                if !Task.isCancelled { revealID = nil; restoringPosition = false }
+                viewportRecoveryFailed = viewportMayBeBlank && historyIdle
             }
-            .safeAreaInset(edge: .bottom) {
-                VStack(alignment: .leading) {
-                    if revealID != nil {
-                        HStack {
-                            ProgressView(restoringPosition ? "Restoring reading position" : "Finding pinned message")
-                            Button("Cancel") { revealID = nil }
+            .task(id: history.loaded ? navigation.target : nil) {
+                guard history.loaded, let target = navigation.target else { return }
+                await reveal(target)
+            }
+            .frame(maxHeight: .infinity)
+            DuoTabletopComposerArea(active: tabletopDivision != nil) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if showsLookup, let target = navigation.target {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .accessibilityHidden(true)
+                            Text(lookupTitle(target))
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("chat-reveal-status")
+                            Button("Cancel") {
+                                if case .restore = target { readingAnchor = nil }
+                                navigation.cancelLookup()
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .buttonStyle(.borderless)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("chat-reveal-cancel")
                         }
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .modifier(WorkspaceNoticeSurface())
+                    }
+                    if let menuNotice {
+                        WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
                     }
                     if let actionError {
-                        Text(actionError).font(.footnote)
+                        WorkspaceStatusNotice(actionError, icon: "exclamationmark.circle")
                     }
-                    if let streamError {
-                        HStack {
-                            Text(streamError).font(.footnote)
-                            Button("Reconnect") { generation += 1 }
+                    if reconnecting {
+                        WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
+                                              identifier: "chat-stream-error", actionTitle: "Retry now",
+                                              actionIdentifier: "chat-stream-reconnect") { generation += 1 }
+                    }
+                    if paused {
+                        VStack(spacing: 7) {
+                            Label(chatPhase, systemImage: "pause.circle")
+                                .font(.subheadline.weight(.semibold))
+                                .accessibilityIdentifier("chat-paused")
+                            if supportsComposer {
+                                Button("Resume") {
+                                    guard paused, !resuming else { return }
+                                    resuming = true
+                                    actionError = nil
+                                    generation += 1
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(resuming)
+                                .accessibilityIdentifier("chat-resume")
+                            } else {
+                                Text("Open the web app to resume this runner.").font(.footnote).foregroundStyle(.secondary)
+                            }
                         }
-                    }
-                    if ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true {
-                        ChatComposer(api: api, conversation: conversation, draft: $draft, focused: $composerFocused,
-                                     confirmedSend: confirmedSend, sending: sending, busy: streamBusy ?? conversation.replying ?? false, openInfo: { composerFocused = false; panel = .information },
-                                     openActivity: { composerFocused = false; panel = .activity }, send: { Task { await send() } })
+                        .frame(maxWidth: .infinity)
+                        .padding(12)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    } else if supportsComposer {
+                        ChatComposer(api: api, conversation: conversation, draft: $draft, selection: $draftSelection,
+                                     attachments: $draftFiles, focused: $composerFocused,
+                                     mode: $composerMode, canChooseMode: canChooseMode,
+                                     supportsContextUsage: supportsContextUsage && !showsSessionDetails
+                                         && !showsWorkspaceFiles && detailPage == .chat && panel == nil,
+                                     showsInlineSessionTools: !usesDuoOuterToolbar, pinCount: pins.ids.count,
+                                     workerCount: workerCount, watcherCount: watchers?.count ?? 0, artifactCount: artifacts.count,
+                                     queueCount: queue?.count ?? 0, queueAvailable: queue != nil,
+                                     confirmedSend: confirmedSend, restoredDraft: restoredDraft, sending: sending, busy: turnBusy,
+                                     replyPhase: streamReplyPhase ?? conversation.replyingPhase, runnerRetry: runnerRetry,
+                                     latestTimeline: allowsTimelinePreview && timelinePreviewFits ? latestTimeline : nil,
+                                     openSettings: openSessionSettings, openWorkspaceFiles: openWorkspacePicker, forkDisabled: forking, openFork: askToForkSession,
+                                     openActivity: { composerFocused = false; panel = .activity },
+                                     openPins: { composerFocused = false; panel = .pins },
+                                     openWatchers: { composerFocused = false; panel = .watchers },
+                                     openArtifacts: { composerFocused = false; panel = .artifacts },
+                                     openQueue: { showConversationPanel(.queue) },
+                                     jumpToLatest: showsJumpToLatest ? {
+                                         jumpToLatest(userInitiated: true)
+                                     } : nil,
+                                     forkBusyDraft: busyForkPoint == nil ? nil : { Task { await forkBusyComposerDraft() } },
+                                     send: { Task { await send() } })
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
                     }
                 }
-                .padding(.horizontal).padding(.vertical, 6)
+                .padding(.horizontal, wideWorkspace ? 22 : 14)
+                .padding(.bottom, composerBottomAdjustment(usesDuoOuterToolbar: usesDuoOuterToolbar))
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
-                .background(.bar)
+            }
+        }
+        .background {
+            if #available(iOS 27.1, *) {
+                DuoHorizontalDivisionProbe(observesHinge: duoPartiallyOpen) { tabletopDivision = $0 }
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottom in
+            // Ignore keyboard insets; the compact bottom adjustment only
+            // borrows space from the device's resting home-indicator area.
+            if !composerFocused, bottom <= 50 { transcriptBottomSafeArea = bottom }
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 550 } action: { fits in
+            timelinePreviewFits = fits
+        }
+        .task(id: allowsTimelinePreview && timelinePreviewFits && !showsSessionDetails
+              && supportsComposer && !paused && scenePhase == .active) {
+            guard allowsTimelinePreview, timelinePreviewFits, !showsSessionDetails,
+                  supportsComposer, !paused, scenePhase == .active else { return }
+            while !Task.isCancelled {
+                if let timeline = try? await api.sessionTimeline(conversation.id), !Task.isCancelled {
+                    let newest = SessionTimelineEntry.parse(timeline.markdown).first(where: { $0.clock != nil })
+                    if latestTimeline != newest { latestTimeline = newest }
+                }
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
         .navigationTitle(conversation.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .modifier(FixedChatTitle())
+        .onChange(of: panel == nil && !showsSessionDetails && !showsWorkspaceFiles
+                  && messageFork == nil && selectionMessage == nil && history.loaded
+                  && visibleCompletionRow != nil && visibleCompletionRow == completionRow
+                  && navigation.target == nil && !restoringSceneReadingPosition && scenePhase == .active,
+                  initial: true) { _, atEnd in
+            onAtEnd(atEnd)
+        }
+        .onDisappear {
+            // A navigation or posture change can interrupt an active fling.
+            // Save once on exit instead of rebinding the parent for every row.
+            if navigation.dragging { saveReadingAnchor(nearBottom: navigation.followsLatest) }
+            onAtEnd(false)
+        }
+        .toolbar(workspaceUsesSideTabs || horizontalSizeClass == .compact ? .hidden : .automatic, for: .tabBar)
         .toolbar {
-            Menu {
-                Button("Session information", systemImage: "info.circle") {
-                    composerFocused = false
-                    panel = .information
-                }
-                Button("Session activity", systemImage: "list.bullet.rectangle") {
-                    composerFocused = false
-                    panel = .activity
-                }
-                Button("Pinned messages", systemImage: "pin") {
-                    composerFocused = false
-                    panel = .pins
-                }
-                if conversation.locked != true {
-                    Button("Fork conversation", systemImage: "arrow.triangle.branch") {
-                        forkPoint = nil
-                        confirmFork = true
+            ToolbarItem(placement: .principal) {
+                ZStack {
+                    sessionTitleLabel.hidden().accessibilityHidden(true)
+                    if showsSessionTitle {
+                        Button(action: openSessionSettings) {
+                            sessionTitleLabel.modifier(SessionTitleGlass())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(verbatim: conversation.displayTitle))
+                        .accessibilityValue(chatPhase)
+                        .accessibilityHint("Shows session details")
+                        .accessibilityIdentifier("fixed-chat-title")
+                        .transition(.opacity)
                     }
-                        .disabled(forking)
                 }
-            } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
+            }
+            if #available(iOS 27.1, *), usesDuoOuterToolbar {
+                duoSessionTool("Workers", icon: "person.2", count: workerCount, id: "composer-workers", panel: .activity)
+                if let watchers, watchers.count > 0 {
+                    duoSessionTool("Watchers", icon: "eye", count: watchers.count, id: "composer-watchers", panel: .watchers)
+                }
+                if !artifacts.isEmpty {
+                    duoSessionTool("Artifacts", icon: "doc.richtext", count: artifacts.count,
+                                   id: "composer-artifacts", panel: .artifacts)
+                }
+                if let queue, queue.count > 0 {
+                    duoSessionTool("Queue", icon: "clock", count: queue.count, id: "composer-queue", panel: .queue)
+                }
+                if !pins.ids.isEmpty {
+                    duoSessionTool("Pinned", icon: "pin", count: pins.ids.count, id: "composer-pins", panel: .pins)
+                }
+            }
+            if #available(iOS 27.1, *), duoInnerLayout {
+                // Keep the inner menu out of the vertical glass group that
+                // hosts session actions on the outer display.
+                ToolbarItem(placement: .topBarTrailing) {
+                    conversationActions(hasSessionToolStrip: supportsComposer)
+                }
+                .axisBehavior(.horizontalOnly)
+            } else {
+                ToolbarItem(placement: .primaryAction) {
+                    conversationActions(hasSessionToolStrip: usesDuoOuterToolbar || supportsComposer)
+                }
+            }
+        }
+        .task(id: deferredPanel) {
+            guard let destination = deferredPanel else { return }
+            do { try await Task.sleep(for: .milliseconds(330)) } catch { return }
+            guard deferredPanel == destination else { return }
+            panel = destination
+            deferredPanel = nil
+        }
+        .navigationDestination(isPresented: $showsSessionDetails) {
+            sessionDetailsPage(usesSideTabs: usesDuoOuterToolbar)
+        }
+        .navigationDestination(item: $messageFork) { route in
+            MessageForkView(api: api, parent: conversation, route: route, hingeClosed: duoHingeClosed,
+                            onReturnToActivity: route.existingWorker == nil ? nil : returnToSessionActivity) {
+                Task { await refreshComposerCapsules() }
+            }
+        }
+        .navigationDestination(item: $selectionMessage) { message in
+            ChatMessageSelectionView(text: message.text, fullMessage: message.fullMessage)
+        }
+        .task(id: menuNotice) {
+            guard menuNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            menuNotice = nil
+        }
+        .task(id: deferredWorkspaceFiles) {
+            guard deferredWorkspaceFiles else { return }
+            do { try await Task.sleep(for: .milliseconds(330)) } catch { return }
+            guard deferredWorkspaceFiles else { return }
+            deferredWorkspaceFiles = false
+            showsWorkspaceFiles = true
+        }
+        .navigationDestination(isPresented: $showsWorkspaceFiles) {
+            SessionWorkspaceFilesView(api: api, sessionID: conversation.id) { file in
+                if !draftFiles.contains(where: { $0.reference == file.reference }) { draftFiles.append(file) }
+                dismissComposerKeyboard()
+                showsWorkspaceFiles = false
+            }
+        }
+        .onChange(of: searchEvent, initial: true) { _, event in
+            guard let event else { return }
+            searchEvent = nil
+            actionError = nil
+            cancelOlder()
+            navigation.locate(.search(event))
+        }
+        .onAppear(perform: revealTimelineAfterReturning)
+        .onChange(of: showsSessionDetails, initial: true) { _, presented in
+            // The side tab rail is a sibling of the native tab content.
+            // Follow the navigation route, including an interactive Back,
+            // rather than tinting the glass itself or painting a new strip.
+            onDetailSurface(presented)
+            if !presented { revealTimelineAfterReturning() }
         }
         .sheet(item: $panel, onDismiss: {
+            if let route = pendingWorkerRoute {
+                pendingWorkerRoute = nil
+                messageFork = route
+            }
             if let target = pendingReveal {
                 pendingReveal = nil
                 actionError = nil
-                restoringPosition = false
-                revealID = target
+                cancelOlder()
+                navigation.locate(target)
             }
         }) { sheet in
             switch sheet {
-            case .information:
-                SessionInfoView(api: api, conversation: conversation, pins: pins, revealPin: revealPin,
-                                sending: $sending, streamBusy: $streamBusy, compactPending: $compactPending)
             case .activity:
                 NavigationStack {
-                    SessionActivityView(api: api, conversation: conversation)
-                        .toolbar { Button("Done") { panel = nil } }
+                    SessionActivityView(api: api, conversation: conversation) { worker in
+                        pendingWorkerRoute = MessageForkRoute(mode: .subagent, messageID: "", preview: "",
+                                                              existingWorker: worker)
+                        panel = nil
+                    }
+                    .toolbar { Button("Done") { panel = nil } }
                 }
             case .pins:
                 NavigationStack {
                     PinnedMessagesView(pins: pins, api: api, session: conversation.id, reveal: revealPin)
                         .toolbar { Button("Done") { panel = nil } }
                 }
+            case .watchers:
+                composerPanel("Watchers") {
+                    if let watchers, let wake = watchers.wake {
+                        Section("Scheduled wake") {
+                            Text(watchers.scheduleWakeTitle ?? watchers.scheduleWakeReason ?? "Session timer")
+                            Text(wake, format: .dateTime.hour().minute()).foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(watchers?.tracked ?? []) { tracker in
+                        LabeledContent(tracker.name ?? tracker.id, value: tracker.status ?? "Watching")
+                    }
+                    if watchers?.count ?? 0 == 0 { Text("No active watchers").foregroundStyle(.secondary) }
+                }
+            case .artifacts:
+                ArtifactsListView(api: api, sessionID: conversation.id, artifacts: artifacts,
+                                  refresh: { await refreshComposerCapsules() },
+                                  dismiss: { panel = nil })
+            case .artifactReference:
+                if let artifact = inlineArtifactReference {
+                    NavigationStack {
+                        ArtifactWebView(api: api, sessionID: conversation.id, artifactID: artifact.id)
+                            .navigationTitle(artifact.label)
+                            .toolbar { Button("Done") { panel = nil }.accessibilityIdentifier("artifact-reference-done") }
+                    }
+                }
+            case .queue:
+                composerPanel("Queued messages") {
+                    let messages = queue?.queue ?? []
+                    if let queueError {
+                        Section { Label(queueError, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
+                    }
+                    if messages.isEmpty {
+                        ContentUnavailableView("No queued messages", systemImage: "clock")
+                    } else {
+                        Section {
+                            ForEach(Array(messages.enumerated()), id: \.offset) { index, message in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(index == 0 ? "Up next" : "Position \(index + 1)")
+                                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                    ChatMarkdown(source: ChatArtifactReference.plainDisplay(message)).equatable()
+                                }
+                            }
+                        } footer: {
+                            Text("Messages send in order when the session is ready.")
+                        }
+                        Section {
+                            Button("Edit last queued message", systemImage: "pencil") {
+                                Task { await editLastQueuedMessage() }
+                            }
+                            .accessibilityIdentifier("chat-queue-edit-last")
+                            Button("Clear queue", systemImage: "trash", role: .destructive) {
+                                confirmClearQueue = true
+                            }
+                            .accessibilityIdentifier("chat-queue-clear")
+                        }
+                        .disabled(queueMutating || sending)
+                    }
+                }
+                .confirmationDialog("Clear all queued messages?", isPresented: $confirmClearQueue, titleVisibility: .visible) {
+                    Button("Clear all queued messages", role: .destructive) { Task { await clearQueue() } }
+                } message: {
+                    Text("This removes unsent messages. It does not stop the current reply.")
+                }
             }
         }
         .task { await pins.reload(api, session: conversation.id) }
+        .task(id: conversation.runner) {
+            canChooseMode = false
+            supportsContextUsage = false
+            guard let runner = conversation.runner,
+                  let controls = try? await api.controls(for: runner), !Task.isCancelled else { return }
+            canChooseMode = controls.supports("composer_modes")
+            supportsContextUsage = controls.supports("context_usage")
+            if let fork = controls.features?["fork"] ?? controls.capabilities?["fork"] {
+                messageForkCapability = controls.available != false && fork.supported
+            }
+        }
         .confirmationDialog(forkPoint == nil ? "Fork conversation?" : "Fork through this message?",
                             isPresented: $confirmFork, titleVisibility: .visible) {
             Button("Create fork") {
@@ -365,11 +2755,703 @@ private struct TranscriptView: View {
                 Text("The new conversation will include the full history.")
             }
         }
+        .alert("Delivery not confirmed", isPresented: Binding(
+            get: { retryConfirmation != nil },
+            set: { if !$0 { retryConfirmation = nil } }
+        ), presenting: retryConfirmation) { pending in
+            Button("Send again") { Task { await retrySend(clientID: pending.id, text: pending.text, confirmedRisk: true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The server may already have received this message. Sending again could create a duplicate.")
+        }
+        .task(id: transcriptReloadRequest) {
+            guard let request = transcriptReloadRequest else { return }
+            defer { if transcriptReloadRequest == request { transcriptReloadRequest = nil } }
+            do {
+                try await refreshHistory()
+            } catch {
+                guard !Task.isCancelled else { return }
+                if !history.loaded && history.turns.isEmpty { initialHistoryError = error.localizedDescription }
+                else { actionError = error.localizedDescription }
+            }
+        }
         .task(id: generation) { await connect() }
+        .onChange(of: hasLiveAwaitingInput) { _, awaiting in onAwaitingState(awaiting) }
+        .onDisappear {
+            if hasLiveAwaitingInput { onAwaitingState(false) }
+        }
+        .onChange(of: conversation.running) { old, running in
+            if running == true {
+                serverStopped = false
+                if !resuming && !liveConfirmed { generation += 1 }
+            } else if old == true && !resuming {
+                liveConfirmed = false
+                serverStopped = true
+                generation += 1
+            }
+        }
+        .task(id: finishedPreview) {
+            if finishedPreview != nil { await reconcilePreview() }
+        }
+        .task(id: streamBusy == true) { await refreshComposerArtifacts() }
+        .task(id: [scenePhase == .active, paused, streamBusy == true,
+                   conversation.runningTasks != nil, conversation.runningBgTasks != nil,
+                   conversation.rosterWatchers != nil]) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await refreshWorkerAndWatcherCounts()
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            }
+        }
+        .task(id: [scenePhase == .active, streamBusy ?? conversation.replying ?? false, (queue?.count ?? 0) > 0]) {
+            guard scenePhase == .active, conversation.locked != true else { return }
+            // A successful GET is capability detection; unsupported servers retain normal send.
+            while !Task.isCancelled {
+                await refreshQueue()
+                guard queue != nil, (queue?.count ?? 0) > 0 || (streamBusy ?? conversation.replying ?? false) else { return }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+    }
+
+    private static func isHistoryPull(_ geometry: ScrollGeometry) -> Bool {
+        geometry.contentOffset.y + geometry.contentInsets.top < -40
+    }
+
+    private static func distanceFromBottom(_ geometry: ScrollGeometry) -> CGFloat {
+        let maximumOffset = max(-geometry.contentInsets.top,
+                                geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+        return maximumOffset - geometry.contentOffset.y
+    }
+
+    private static func isNearBottom(_ geometry: ScrollGeometry) -> Bool {
+        distanceFromBottom(geometry) <= 24
+    }
+
+    private func updateReadingIntent(nearBottom: Bool, ended: Bool = false) {
+        guard navigation.dragging else { return }
+        if ended || navigation.followsLatest != nearBottom {
+            navigation.updateDrag(nearBottom: nearBottom, ended: ended)
+        }
+        // The outer workspace stores reading anchors for reopening chats.
+        // Publishing every row during a fling also updates the sidebar.
+        if ended { saveReadingAnchor(nearBottom: nearBottom) }
+    }
+
+    private func saveReadingAnchor(nearBottom: Bool) {
+        guard history.loaded else { return }
+        if nearBottom {
+            if readingAnchor != nil { readingAnchor = nil }
+        } else if let row = transcriptPosition.viewID(type: String.self) {
+            let turn = canonicalTranscriptID(row)
+            if history.isCanonicalTurn(turn), readingAnchor != turn { readingAnchor = turn }
+        }
+    }
+
+    @MainActor private func restoreForegroundViewport() async {
+        guard let saved = sceneViewport.suspended else {
+            if navigation.tracksBottom { tailRequest += 1 }
+            return
+        }
+        // Wait for UIKit to settle its safe area when the app becomes active;
+        // never force an offset when iOS already kept it in place.
+        do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+        guard scenePhase == .active, !Task.isCancelled, sceneViewport.suspended == saved else { return }
+        sceneViewport.suspended = nil
+        sceneViewport.lastActive = saved
+        defer { restoringSceneReadingPosition = false }
+        guard !navigation.tracksBottom, !navigation.dragging, navigation.target == nil else { return }
+        if let current = sceneViewport.current, abs(current.width - saved.width) > 1 {
+            // If the app was rotated in the background, old pixel offsets
+            // cannot describe rewrapped messages. Restore the visible row.
+            _ = recoverVisibleTranscriptLocally()
+        } else if let current = sceneViewport.current, abs(current.y - saved.y) > 2 {
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { transcriptPosition.scrollTo(y: saved.y) }
+        }
+    }
+
+    private func cancelOlder() {
+        historyPullArmed = false
+        olderRequest = nil
+        bufferedOlder = nil
+    }
+
+    private func recoverVisibleTranscriptLocally() -> Bool {
+        // Keep the loaded history and preserve reading intent. Never make a
+        // new request or touch the draft just because SwiftUI lost its offset.
+        if navigation.tracksBottom {
+            scrollToTranscriptEnd(useTailRow: true)
+            return true
+        }
+        guard let anchor = [lastVisibleCanonicalRow, readingAnchor].compactMap({ $0 }).first(where: history.isCanonicalTurn) else {
+            return false
+        }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            transcriptPosition.scrollTo(id: transcriptRowID(anchor), anchor: .top)
+        }
+        return true
+    }
+
+    private func resetTranscriptViewport() {
+        transcriptPosition = ScrollPosition(idType: String.self)
+        jumpToLatest()
+        transcriptRowVisible = false
+        viewportRecoveryFailed = false
+        // Rebuild only the ScrollView. No reconnect/resume, and no mutation
+        // of the chat, draft, staged attachments or queue.
+        transcriptViewportID = UUID()
+    }
+
+    private var sessionTitleLabel: some View {
+        VStack(spacing: 1) {
+            Text(verbatim: conversation.displayTitle)
+                .font(.headline).lineLimit(1).truncationMode(.tail).foregroundStyle(.primary)
+            Text(chatPhase)
+                .font(.caption2.weight(.medium)).lineLimit(1)
+                .foregroundStyle(paused ? Color.secondary : Color.accentColor)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+    }
+
+    private func updateSessionTitle(at sample: TitleScrollSample, isDirect: Bool) {
+        if let visible = titleMotion.visibility(after: sample.offset, distanceFromBottom: sample.distanceFromBottom,
+                                                isDirect: isDirect, currentlyVisible: showsSessionTitle) {
+            setSessionTitleVisibility(visible)
+        }
+    }
+
+    private func setSessionTitleVisibility(_ visible: Bool) {
+        guard visible != showsSessionTitle else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { showsSessionTitle = visible }
+    }
+
+    private func jumpToLatest(userInitiated: Bool = false) {
+        sceneViewport.suspended = nil
+        restoringSceneReadingPosition = false
+        setSessionTitleVisibility(true)
+        cancelOlder()
+        pendingReveal = nil
+        navigation.jumpToLatest()
+        readingAnchor = nil
+        if userInitiated {
+            // The button scrolls directly to the final layout target. Do not
+            // queue the send/initial-load correction for this same viewport:
+            // switching from an estimated edge to a row after the animation
+            // can momentarily redraw the tail at another offset.
+            lastAnchoredViewport = tailLayoutPass.viewport
+            if !reduceMotion, !composerFocused {
+                withAnimation(.easeOut(duration: 0.22)) {
+                    transcriptPosition.scrollTo(id: Self.transcriptEnd, anchor: .bottom)
+                }
+            } else {
+                // The keyboard's own transition must not compete with a
+                // separate scrolling animation.
+                scrollToTranscriptEnd(useTailRow: true)
+            }
+        } else {
+            // A newly inserted send echo may not have laid out yet.
+            tailRequest += 1
+            scrollToTranscriptEnd(useTailRow: true)
+        }
+    }
+
+    private func scrollToTranscriptEnd(useTailRow: Bool = false) {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            if useTailRow {
+                transcriptPosition.scrollTo(id: Self.transcriptEnd, anchor: .bottom)
+            } else {
+                transcriptPosition.scrollTo(edge: .bottom)
+            }
+        }
+    }
+
+    @MainActor private func refreshQueue() async {
+        guard !sending, !queueMutating else { return }
+        let revision = queueRevision
+        if let current = try? await api.composerQueue(conversation.id),
+           !Task.isCancelled, !sending, !queueMutating, revision == queueRevision, current != queue {
+            queue = current
+        }
+    }
+
+    private func restoreDraft(_ text: String) {
+        draft = text
+        draftSelection = NSRange(location: text.utf16.count, length: 0)
+        restoredDraft = ComposerReplacement(text: text, selection: draftSelection)
+    }
+
+    @MainActor private func editLastQueuedMessage() async {
+        guard !queueMutating, !sending, (queue?.count ?? 0) > 0 else { return }
+        queueMutating = true
+        queueRevision += 1
+        defer { queueMutating = false }
+        do {
+            let result = try await api.popQueuedMessage(in: conversation.id)
+            let recovered = ComposerMode.decode(result.message)
+            if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draftFiles.isEmpty {
+                restoreDraft(recovered.text)
+                if canChooseMode { composerMode = recovered.mode }
+            } else {
+                restoreDraft(recovered.text + "\n\n" + draft)
+            }
+            queueError = nil
+            if result.count == 0 { queue = ComposerQueue(count: 0, queue: []) }
+            else if let current = try? await api.composerQueue(conversation.id) { queue = current }
+            // Restore the editable draft without re-opening the keyboard
+            // while the system sheet is still animating off Duo's display.
+            panel = nil
+        } catch {
+            queueError = "Could not move the last message to the composer. It may already have been sent."
+            if let current = try? await api.composerQueue(conversation.id) { queue = current }
+        }
+    }
+
+    @MainActor private func clearQueue() async {
+        guard !queueMutating, !sending, (queue?.count ?? 0) > 0 else { return }
+        queueMutating = true
+        queueRevision += 1
+        defer { queueMutating = false }
+        do {
+            try await api.clearComposerQueue(conversation.id)
+            queue = ComposerQueue(count: 0, queue: [])
+            queueError = nil
+        } catch {
+            queueError = "Could not clear the queue: " + error.localizedDescription
+        }
+    }
+
+    private var showsJumpToLatest: Bool {
+        history.loaded && !history.turns.isEmpty && isPastJumpThreshold && !navigation.followsLatest
+            && navigation.target == nil && !suppressHistoryIndicator
+    }
+
+    private func sessionDetailsPage(usesSideTabs: Bool) -> some View {
+        VStack(spacing: 0) {
+            if !usesSideTabs {
+                Picker("Session details", selection: $detailPage) {
+                    ForEach(SessionPage.allCases) { page in
+                        Text(page.detailsTitle).tag(page)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 480)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .accessibilityIdentifier("session-detail-pages")
+            }
+
+            GeometryReader { viewport in
+                let bottom = viewport.safeAreaInsets.bottom
+                SessionDetailsPager(selection: $detailPage) { page in
+                    AnyView(detailContent(page).safeAreaPadding(.bottom, bottom))
+                }
+                .frame(width: viewport.size.width, height: viewport.size.height + bottom)
+                .clipped()
+                .contentShape(Rectangle())
+                .ignoresSafeArea(.container, edges: .bottom)
+            }
+        }
+        .workspacePaneCanvas(palette.grouped)
+        .toolbarBackground(palette.grouped, for: .navigationBar)
+        .toolbarBackgroundVisibility(ProcessInfo.processInfo.isiOSAppOnMac ? .visible : .hidden,
+                                     for: .navigationBar)
+        .navigationTitle(detailPage.detailsTitle)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.hidden, for: .tabBar)
+        .toolbar {
+            if usesSideTabs {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    ForEach(SessionPage.allCases) { page in
+                        let title = page.detailsTitle
+                        Button {
+                            detailPage = page
+                        } label: {
+                            Label(title, systemImage: detailTabIcon(page))
+                                .labelStyle(.iconOnly)
+                                .foregroundStyle(detailPage == page ? Color.accentColor : Color.primary)
+                        }
+                        .accessibilityLabel(title)
+                        .accessibilityAddTraits(detailPage == page ? .isSelected : [])
+                        .accessibilityValue(detailPage == page ? "Selected" : "")
+                        .accessibilityIdentifier("session-detail-tab-" + page.id)
+                    }
+                }
+            }
+        }
+        .modifier(SessionDetailToolbarCompression(preferItems: usesSideTabs))
+        .navigationDestination(item: $selectedDetailFile) { route in
+            WorkspaceFilePreviewScreen(api: api, sessionID: conversation.id, path: route.path)
+        }
+        .navigationDestination(item: $selectedMemoryNote) { route in
+            SessionMemoryPreviewScreen(api: api, sessionID: conversation.id, route: route)
+        }
+    }
+
+    private func readFullMessage(_ id: String, source: String) {
+        dismissComposerKeyboard()
+        selectionMessage = SelectableChatMessage(id: id, text: source, fullMessage: true)
+    }
+
+    @ViewBuilder private func messageActions(_ turn: ChatEvent, uuid: String) -> some View {
+        let text = turn.messageActionText
+        let canFork = conversation.locked != true &&
+            (messageForkCapability ?? ["sdk", "codex", "claude", "happy"].contains(conversation.runner ?? ""))
+        Section {
+            let pinned = pins.ids.contains(uuid)
+            Button(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin") {
+                Task {
+                    if pinned { await pins.remove(uuid, api: api, session: conversation.id) }
+                    else { await pins.save(turn, api: api, session: conversation.id) }
+                    actionError = pins.error
+                }
+            }
+            .disabled(!pins.loaded || pins.pending.contains(uuid))
+            .accessibilityIdentifier("chat-message-pin-action")
+
+            Button("Fork as new session", systemImage: "arrow.triangle.branch") {
+                dismissComposerKeyboard()
+                forkPoint = turn
+                confirmFork = true
+            }
+            .disabled(!canFork || forking)
+            .accessibilityIdentifier("chat-message-fork-session")
+            Button("Fork to Ask", systemImage: "questionmark.bubble") {
+                openMessageFork(.ask, through: uuid, text: text)
+            }
+            .disabled(!canFork)
+            .accessibilityIdentifier("chat-message-fork-ask")
+            Button("Fork as subagent", systemImage: "person.badge.plus") {
+                openMessageFork(.subagent, through: uuid, text: text)
+            }
+            .disabled(!canFork)
+            .accessibilityIdentifier("chat-message-fork-subagent")
+        }
+        Section {
+            Button("Prepend to Notes", systemImage: "text.insert") {
+                Task { await saveMessageNote(text, prepend: true) }
+            }
+            .disabled(text.isEmpty || savingMessageNote)
+            .accessibilityIdentifier("chat-message-prepend-note")
+            Button("Create a Note", systemImage: "square.and.pencil") {
+                Task { await saveMessageNote(text, prepend: false) }
+            }
+            .disabled(text.isEmpty || savingMessageNote)
+            .accessibilityIdentifier("chat-message-create-note")
+            Button("Copy", systemImage: "document.on.document") {
+                UIPasteboard.general.string = text
+                menuNotice = "Copied message"
+            }
+            .disabled(text.isEmpty)
+            .accessibilityIdentifier("chat-message-copy")
+            Button("Select text", systemImage: "selection.pin.in.out") {
+                dismissComposerKeyboard()
+                selectionMessage = SelectableChatMessage(id: uuid, text: text)
+            }
+            .disabled(text.isEmpty)
+            .accessibilityIdentifier("chat-message-select-text")
+            Button("Quote to input", systemImage: "quote.bubble") {
+                guard let quote = turn.messageQuote else { return }
+                restoreDraft(quote + "\n\n" + draft)
+                composerFocused = true
+            }
+            .disabled(text.isEmpty || paused || !supportsComposer)
+            .accessibilityIdentifier("chat-message-quote")
+            Button("Copy link", systemImage: "link") {
+                guard let link = api.messageLink(in: conversation.id, messageID: uuid) else { return }
+                UIPasteboard.general.url = link
+                menuNotice = "Link copied"
+            }
+            .accessibilityIdentifier("chat-message-copy-link")
+        }
+    }
+
+    private func openMessageFork(_ mode: MessageForkRoute.Mode, through uuid: String, text: String) {
+        dismissComposerKeyboard()
+        messageFork = MessageForkRoute(mode: mode, messageID: uuid, preview: String(text.prefix(220)))
+    }
+
+    @MainActor private func saveMessageNote(_ text: String, prepend: Bool) async {
+        guard !savingMessageNote, !text.isEmpty else { return }
+        savingMessageNote = true
+        defer { savingMessageNote = false }
+        do {
+            if prepend {
+                try await api.prependMessageToSessionNotes(text, in: conversation)
+                menuNotice = "Prepended to Notes"
+            } else {
+                _ = try await api.createNotebookNote(from: text)
+                menuNotice = "Note created"
+            }
+            actionError = nil
+        } catch {
+            actionError = "Could not update NoteBook: " + error.localizedDescription
+        }
+    }
+
+    private func detailTabIcon(_ page: SessionPage) -> String {
+        let name: String
+        switch page {
+        case .chat: name = "info.circle"
+        case .memory: name = "book"
+        case .timeline: name = "clock"
+        case .report: name = "doc.text"
+        case .files: name = "folder"
+        }
+        return detailPage == page ? name + ".fill" : name
+    }
+
+    @ViewBuilder private func detailContent(_ page: SessionPage) -> some View {
+        if page == .chat {
+            SessionInfoView(api: api, conversation: conversation, sending: $sending,
+                            streamBusy: $streamBusy, compactPending: $compactPending, embedded: true)
+        } else if page == .files {
+            WorkspaceFilesPane(api: api, sessionID: conversation.id, paneOwnsBackground: true) {
+                selectedDetailFile = WorkspaceFileRoute(path: $0)
+            }
+        } else {
+            SessionInsightView(api: api, sessionID: conversation.id, page: page) { file in
+                selectedMemoryNote = SessionMemoryRoute(file)
+            } jump: { date in
+                pendingTimelineDate = date
+                showsSessionDetails = false
+            }
+        }
+    }
+
+    private func revealTimelineAfterReturning() {
+        guard !showsSessionDetails, let date = pendingTimelineDate else { return }
+        pendingTimelineDate = nil
+        actionError = nil
+        cancelOlder()
+        navigation.locate(.timeline(date))
+    }
+
+    private func dismissComposerKeyboard() {
+        composerFocused = false
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func openWorkspacePicker() {
+        guard !showsWorkspaceFiles, !deferredWorkspaceFiles else { return }
+        let keyboardWasOpen = composerFocused
+        dismissComposerKeyboard()
+        if keyboardWasOpen { deferredWorkspaceFiles = true }
+        else { showsWorkspaceFiles = true }
+    }
+
+    private func openSessionSettings() {
+        guard !showsSessionDetails else { return }
+        composerFocused = false
+        detailPage = .chat
+        showsSessionDetails = true
+    }
+
+    private func askToForkSession() {
+        composerFocused = false
+        forkPoint = nil
+        confirmFork = true
+    }
+
+    private func conversationActions(hasSessionToolStrip: Bool) -> some View {
+        Menu {
+            Button("Reload messages", systemImage: "arrow.clockwise") {
+                resetTranscriptViewport()
+                transcriptReloadRequest = UUID()
+            }
+                .disabled(transcriptReloadRequest != nil)
+                .accessibilityIdentifier("chat-reload-messages")
+            Button("Copy session title", systemImage: "document.on.document") {
+                UIPasteboard.general.string = conversation.displayTitle
+            }
+            if !supportsComposer || paused {
+                Button("Fork conversation", systemImage: "arrow.triangle.branch", action: askToForkSession)
+                    .disabled(forking)
+            }
+            if !hasSessionToolStrip {
+                Button("Session activity", systemImage: "list.bullet.rectangle") {
+                    composerFocused = false
+                    panel = .activity
+                }
+            }
+            if !hasSessionToolStrip || pins.ids.isEmpty {
+                Button("Pinned messages", systemImage: "pin") {
+                    composerFocused = false
+                    panel = .pins
+                }
+            }
+        } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
+    }
+
+    private func showConversationPanel(_ destination: ConversationPanel) {
+        if destination == .queue { queueError = nil }
+        if composerFocused {
+            // On Duo the vertical toolbar reflows while the keyboard retracts.
+            // Present the sheet after that transition instead of competing with it.
+            composerFocused = false
+            deferredPanel = destination
+        } else if deferredPanel != nil {
+            deferredPanel = destination
+        } else {
+            panel = destination
+        }
+    }
+
+    @available(iOS 27.1, *)
+    private func duoSessionTool(_ title: String, icon: String, count: Int, id: String,
+                                panel destination: ConversationPanel) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button(title, systemImage: icon) {
+                showConversationPanel(destination)
+            }
+            .badge(count)
+            .accessibilityValue(count > 0 ? "\(count)" : "")
+            .accessibilityIdentifier(id)
+        }
+        .axisBehavior(.verticalPreferred)
+        // The reply queue is the most relevant status while the keyboard
+        // squeezes the outer-screen toolbar down to a single action.
+        .visibilityPriority(destination == .queue ? .init(higherThan: .high) : (count > 0 ? .high : .automatic))
+    }
+
+    private func composerPanel<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            List { content() }
+                .navigationTitle(title)
+                .toolbar { Button("Done") { panel = nil } }
+                .refreshable { await refreshComposerCapsules() }
+        }
+    }
+
+    @MainActor private func refreshComposerCapsules() async {
+        async let status: Void = refreshWorkerAndWatcherCounts()
+        await refreshComposerArtifacts()
+        await status
+    }
+
+    @MainActor private func refreshComposerArtifacts() async {
+        if let updated = try? await api.composerArtifacts(conversation.id), !Task.isCancelled {
+            artifacts = updated
+        }
+    }
+
+    @MainActor private func refreshWorkerAndWatcherCounts() async {
+        let sid = conversation.id
+        // Use the roster's live session-scoped totals when offered. Only
+        // older backends need the extra task-list requests.
+        if paused { nativeTaskFallback = 0 }
+        async let pendingWatchers = conversation.rosterWatchers == nil ? try? api.composerWatchers(sid) : nil
+        async let pendingWorkers = try? api.subagents(sid)
+        async let pendingNative = !paused && conversation.runningTasks == nil && conversation.runner == "sdk"
+            ? try? api.nativeTasks(sid) : nil
+        async let pendingBackground = conversation.runningBgTasks == nil ? try? api.backgroundTasks(sid) : nil
+        let (updatedWatchers, updatedWorkers, native, background) =
+            await (pendingWatchers, pendingWorkers, pendingNative, pendingBackground)
+        guard !Task.isCancelled else { return }
+        if let updatedWatchers { fetchedWatchers = updatedWatchers }
+        if let updatedWorkers {
+            activeSubagents = updatedWorkers.filter { WorkerActivityOrder.isActiveSubagent($0.status) }.count
+        }
+        if let native { nativeTaskFallback = native.filter { WorkerActivityOrder.isRunning($0.status) }.count }
+        if let background {
+            backgroundTaskFallback = background.filter { WorkerActivityOrder.isActiveBackground($0.status) }.count
+        }
+    }
+
+    private func lookupTitle(_ target: TranscriptNavigation.Target) -> String {
+        switch target {
+        case .restore: "Restoring reading position"
+        case .pin: "Finding pinned message"
+        case .search: "Finding search result"
+        case .timeline: "Finding timeline message"
+        }
+    }
+
+    @MainActor private func reveal(_ target: TranscriptNavigation.Target) async {
+        do {
+            let id: String
+            let restoring: Bool
+            switch target {
+            case .restore(let row), .pin(let row), .search(let row):
+                id = row
+                restoring = target == .restore(row)
+                // Automatic restoration is an optimization, not a prerequisite
+                // for viewing the latest history. Manual pin lookups stay exhaustive.
+                let pages = try await history.pagesToReveal(id, pageLimit: restoring ? 6 : .max,
+                                                           budget: restoring ? .seconds(2) : nil) {
+                    try await api.history(conversation.id, before: $0)
+                }
+                try Task.checkCancellation()
+                guard navigation.target == target else { return }
+                for (cursor, page) in pages { history.prepend(page, requested: cursor) }
+            case .timeline(let date):
+                id = try await locateTimelineMessage(date)
+                restoring = false
+            }
+            // Let the lazy stack register the fetched rows. A send, new
+            // lookup or drag during either suspension owns the viewport now.
+            await Task.yield()
+            try Task.checkCancellation()
+            guard navigation.target == target else { return }
+            navigation.readHistory()
+            readingAnchor = id
+            if !restoring { focusedMessage = id }
+            transcriptPosition.scrollTo(id: transcriptRowID(id), anchor: restoring ? .top : .center)
+        } catch {
+            guard !Task.isCancelled, navigation.target == target else { return }
+            navigation.cancelLookup()
+            switch target {
+            case .restore:
+                jumpToLatest()
+            case .pin:
+                actionError = error.localizedDescription
+            case .search:
+                actionError = "Couldn’t locate this search result in the conversation."
+            case .timeline:
+                actionError = "Couldn’t locate this timeline entry in chat."
+            }
+        }
+    }
+
+    @MainActor private func locateTimelineMessage(_ date: Date) async throws -> String {
+        let matcher = SessionTimelineAnchor()
+        var older = history.before
+        var seen: Set<String> = []
+        var pages: [(String, ChatPage)] = []
+        // Use the same bounded event lookback as Web. A cursor is provided
+        // by the backend; the displayed date is not an API cursor.
+        while let cursor = older, seen.insert(cursor).inserted, pages.count < 120,
+              (matcher.date(cursor) ?? history.turns.compactMap { matcher.date($0.timestamp) }.min() ?? .distantFuture) > date {
+            let page = try await api.history(conversation.id, before: cursor)
+            try Task.checkCancellation()
+            pages.append((cursor, page))
+            if page.messages.contains(where: { turn in
+                if let time = matcher.date(turn.timestamp) { return time <= date }
+                return false
+            }) { break }
+            older = page.hasMore && page.oldestTs != cursor ? page.oldestTs : nil
+        }
+        try Task.checkCancellation()
+        var updated = history
+        for (cursor, page) in pages { updated.prepend(page, requested: cursor) }
+        guard let match = matcher.choose(updated.turns, near: date) else { throw PinLocationError.missing }
+        if pages.count == 120, updated.before != nil,
+           let oldest = updated.turns.compactMap({ matcher.date($0.timestamp) }).min(), oldest > date {
+            throw PinLocationError.missing
+        }
+        guard navigation.target == .timeline(date) else { throw CancellationError() }
+        history = updated
+        return match
     }
 
     private func revealPin(_ id: String) {
-        pendingReveal = id
+        pendingReveal = .pin(id)
         panel = nil
     }
 
@@ -379,68 +3461,441 @@ private struct TranscriptView: View {
             try await api.history(conversation.id, before: cursor)
         }
         try Task.checkCancellation()
-        for page in pages { history.receiveLatest(page) }
+        var snapshot = history
+        let added = pages.flatMap { snapshot.receiveLatest($0) }
+        // Select before the first page renders: eager layout must not mount
+        // the offscreen image cells of a photo-heavy conversation first.
+        if !history.loaded && !canMeasureEntireTranscript(snapshot.turns) { useLazyTranscript = true }
+        history = snapshot
+        initialHistoryError = nil
+        // An older reply with the same words is not evidence the live turn
+        // landed. Only consider canonical events added by this catch-up.
+        if livePreview.isOrphaned(snapshot: livePreview.text, among: added) {
+            adoptPreviewIfMatched(among: added)
+            livePreview.clear()
+        }
     }
 
+    /// Reconnect loop for the SSE feed. A dropped stream is retried
+    /// automatically with 2/4/8/16/30s backoff so the user never has to leave
+    /// the conversation to see later replies; `Retry now` in the footer just
+    /// skips the wait. Each successful (re)connect catches the history up so
+    /// events that landed during the gap appear without duplicates.
     @MainActor private func connect() async {
+        let permissionOwner = UUID()
+        func resetPermissions() {
+            if chatPermissionStreamOwner == permissionOwner {
+                chatPermissionStreamOwner = nil
+                chatPermissions.removeAll()
+            }
+        }
+        defer { resetPermissions() }
+        let runnerOwner = UUID()
+        func resetRunnerQuestions() {
+            guard runnerQuestionStreamOwner == runnerOwner else { return }
+            runnerQuestionStreamOwner = nil
+            runnerQuestions.removeAll()
+        }
+        defer { resetRunnerQuestions() }
+        runnerRetry = nil
         streamBusy = nil
-        streamError = nil
-        let restore = !history.loaded ? readingAnchor : nil
-        if restore != nil { restoringPosition = true }
+        streamReplyPhase = nil
+        if !history.loaded { initialHistoryError = nil }
+        if !history.loaded, navigation.target == nil, let readingAnchor {
+            navigation.locate(.restore(readingAnchor))
+        }
         do {
             try await refreshHistory()
-            if let restore { revealID = restore }
-            let bytes = try await api.live(conversation.id)
-            try await refreshHistory()
-            for try await line in bytes.lines where line.hasPrefix("data:") {
-                try Task.checkCancellation()
-                let frame = try JSONDecoder().decode(ChatFrame.self, from: Data(line.dropFirst(5).utf8))
-                if frame.type == "sdk_busy" {
-                    streamBusy = frame.busy
-                    if frame.busy == false { compactPending = false }
-                }
-                if frame.type == "jsonl" { history.append(frame.events ?? []) }
-            }
-            if !Task.isCancelled { streamError = "Live updates disconnected." }
         } catch {
-            if !Task.isCancelled { streamError = error.localizedDescription }
+            if !Task.isCancelled {
+                if !history.loaded { initialHistoryError = error.localizedDescription }
+                else { reconnecting = true }
+            }
+        }
+        guard !Task.isCancelled, conversation.locked != true, let runner = conversation.runner,
+              resuming || !paused else { return }
+        var attempt = 0
+        var canStart = resuming
+        while !Task.isCancelled {
+            let explicit = canStart
+            canStart = false
+            do {
+                // The Web runner starts on stream open. A retry is not another
+                // Resume: read lifecycle state before opening any stream.
+                let state = try await api.sessionState(conversation.id, runner: runner)
+                try Task.checkCancellation()
+                guard !state.locked, state.running || explicit else {
+                    if explicit { throw ChatFailure.resume }
+                    liveConfirmed = false
+                    serverStopped = true
+                    reconnecting = false
+                    return
+                }
+                let lines = try await api.liveLines(conversation.id)
+                try Task.checkCancellation()
+                if explicit {
+                    let started = try await api.sessionState(conversation.id, runner: runner)
+                    try Task.checkCancellation()
+                    guard started.running, !started.locked else { throw ChatFailure.resume }
+                }
+                liveConfirmed = true
+                serverStopped = false
+                resuming = false
+                attempt = 0
+                reconnecting = false
+                streamBusy = nil
+                streamReplyPhase = nil
+                chatPermissionStreamOwner = permissionOwner
+                chatPermissions.removeAll()
+                if runner == "pi" {
+                    runnerQuestionStreamOwner = runnerOwner
+                    runnerQuestions.removeAll()
+                    unconfirmedRunnerQuestions.removeAll()
+                }
+                // Bridge messages that landed while the stream was down.
+                do { try await refreshHistory() } catch { /* live feed still up */ }
+                for try await line in lines where line.hasPrefix("data:") {
+                    try Task.checkCancellation()
+                    let bytes = Data(line.dropFirst(5).utf8)
+                    let frame = try JSONDecoder().decode(ChatFrame.self, from: bytes)
+                    switch frame.type {
+                    case "runner_ui_request":
+                        if runner == "pi", runnerQuestionStreamOwner == runnerOwner,
+                           let question = try? JSONDecoder().decode(RunnerQuestion.self, from: bytes),
+                           !question.id.isEmpty, !answeredRunnerQuestions.contains(question.id) {
+                            if let index = runnerQuestions.firstIndex(where: { $0.id == question.id }) {
+                                runnerQuestions[index] = question
+                            } else { runnerQuestions.append(question) }
+                        }
+                    case "sdk_permission_request":
+                        if chatPermissionStreamOwner == permissionOwner,
+                           let request = try? JSONDecoder().decode(ChatPermissionRequest.self, from: bytes),
+                           !request.id.isEmpty, !request.tool.isEmpty,
+                           !submittedChatPermissions.contains(request.id) {
+                            chatPermissions.removeAll { $0.id == request.id }
+                            chatPermissions.append(request)
+                        }
+                    case "sdk_busy":
+                        streamBusy = frame.busy
+                        if let busy = frame.busy { onReplyState(busy) }
+                        if frame.busy == false, chatPermissionStreamOwner == permissionOwner {
+                            chatPermissions.removeAll()
+                        }
+                        streamReplyPhase = frame.busy == true ? (frame.phase.flatMap { $0.isEmpty ? nil : $0 } ?? "working") : nil
+                        if frame.busy == false { compactPending = false; runnerRetry = nil }
+                    case "sdk_retry":
+                        if let retry = frame.retry {
+                            if retry.isActive {
+                                if runnerRetry?.status != retry { runnerRetry = ChatRetryPresentation(retry) }
+                            } else {
+                                runnerRetry = nil
+                                if retry.state == "exhausted" {
+                                    actionError = "The runner finished retrying without a response."
+                                }
+                            }
+                        }
+                    case "jsonl":
+                        let events = frame.events ?? []
+                        let added = history.append(events)
+                        if adoptPreviewIfMatched(among: added) {
+                            livePreview.clear()
+                        } else {
+                            livePreview.settle(with: added)
+                        }
+                        if let retry = RunnerRetryStatus.gateway(in: bytes),
+                           runnerRetry == nil || runnerRetry?.status.source == "gateway" {
+                            if runnerRetry?.status != retry { runnerRetry = ChatRetryPresentation(retry) }
+                        } else if runnerRetry?.status.source == "gateway", added.contains(where: {
+                            $0.role == "assistant" && $0.hasText
+                        }) { runnerRetry = nil }
+                    case "sdk_assistant_delta":
+                        if let delta = frame.text, !delta.isEmpty {
+                            if runnerRetry?.status.source == "gateway" { runnerRetry = nil }
+                            if streamBusy != true {
+                                streamBusy = true
+                                onReplyState(true)
+                                streamReplyPhase = "responding"
+                            }
+                            finishedPreview = nil
+                            if livePreview.isEmpty { livePreviewID = "chat-live-" + UUID().uuidString }
+                            livePreview.append(delta: delta, model: frame.model)
+                        }
+                    case "sdk_turn_done":
+                        if runnerQuestionStreamOwner == runnerOwner { runnerQuestions.removeAll() }
+                        runnerRetry = nil
+                        finishedPreview = livePreview.isEmpty ? nil : UUID()
+                    case "exit":
+                        runnerRetry = nil
+                        streamBusy = nil
+                        streamReplyPhase = nil
+                        liveConfirmed = false
+                        serverStopped = true
+                        resetPermissions()
+                        onReplyState(false)
+                        return
+                    default:
+                        break // heartbeat / unknown lifecycle frames
+                    }
+                }
+                resetPermissions()
+                resetRunnerQuestions()
+            } catch {
+                if Task.isCancelled { return }
+                if explicit && resuming {
+                    resuming = false
+                    liveConfirmed = false
+                    serverStopped = true
+                    actionError = "Could not resume the session. Try again."
+                    return
+                }
+                resetPermissions()
+                resetRunnerQuestions()
+            }
+            if Task.isCancelled { break }
+            attempt += 1
+            let delay = min(30, 1 << min(attempt, 5))
+            reconnecting = true
+            try? await Task.sleep(for: .seconds(Double(delay)))
+        }
+    }
+
+    /// Stream frames keep arriving while we look for a delayed canonical
+    /// turn. Never hide preview text just because a timer or status expired.
+    @MainActor private func reconcilePreview() async {
+        let snapshot = livePreview.text
+        guard !snapshot.isEmpty else { return }
+        for delay in [350, 850, 1_600] {
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            guard !Task.isCancelled, livePreview.text == snapshot else { return }
+            try? await refreshHistory()
         }
     }
 
     @MainActor private func older() async {
-        guard !fetchingOlder, let cursor = history.before else { return }
+        guard !fetchingOlder, bufferedOlder == nil, navigation.target == nil,
+              let cursor = history.before else { return }
         fetchingOlder = true
         defer { fetchingOlder = false }
         do {
-            let page = try await api.history(conversation.id, before: cursor)
+            let first = try await api.history(conversation.id, before: cursor)
+            let page = try await first.throughVisibleRow(before: cursor, excluding: Set(history.turns.map(\.id))) {
+                try await api.history(conversation.id, before: $0)
+            }
             try Task.checkCancellation()
-            history.prepend(page, requested: cursor)
+            guard olderRequest != nil, navigation.target == nil, history.before == cursor else { return }
+            bufferedOlder = (cursor, page)
+            applyBufferedHistoryIfAtTop()
             actionError = nil
-        } catch { actionError = error.localizedDescription }
+        } catch {
+            if !Task.isCancelled { actionError = error.localizedDescription }
+        }
+    }
+
+    @MainActor private func applyBufferedHistoryIfAtTop() {
+        guard let bufferedOlder else { return }
+        guard history.before == bufferedOlder.cursor else {
+            self.bufferedOlder = nil
+            return
+        }
+        // Never rebase the viewport under a moving finger or interrupt a fling.
+        // If the request came back after the reader left the top, keep its page
+        // ready and insert it the next time they stop at the old top.
+        guard scenePhase == .active, sceneViewport.suspended == nil,
+              historyIdle, (historyAtTop || history.turns.isEmpty), navigation.target == nil else { return }
+        self.bufferedOlder = nil
+        let anchor = history.turns.first?.id
+        var insertion = Transaction(animation: nil)
+        insertion.disablesAnimations = true
+        withTransaction(insertion) {
+            let oldCount = history.turns.count
+            history.prepend(bufferedOlder.page, requested: bufferedOlder.cursor)
+            if let anchor, history.turns.count > oldCount {
+                // The old thumb is invalid while content length and offset are
+                // being updated in separate layout steps. Show the real native
+                // indicator again after the single unanimated rebase.
+                navigation.readHistory()
+                suppressHistoryIndicator = true
+                readingAnchor = anchor
+                transcriptPosition.scrollTo(id: transcriptRowID(anchor), anchor: .top)
+            } else if anchor == nil, !history.turns.isEmpty {
+                transcriptPosition.scrollTo(id: Self.transcriptEnd, anchor: .bottom)
+            }
+        }
+    }
+
+    private var busyForkPoint: String? {
+        guard turnBusy, conversation.locked != true,
+              (messageForkCapability ?? ["sdk", "codex", "claude", "happy"].contains(conversation.runner ?? "")) else { return nil }
+        return history.turns.reversed().compactMap(\.uuid).first(where: { !$0.isEmpty })
+    }
+
+    @MainActor private func forkBusyComposerDraft() async {
+        guard !paused, !resuming, !sending, !queueMutating, busyForkPoint != nil else { return }
+        let submittedDraft = draft
+        let submittedFiles = draftFiles
+        let text = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = ((text.isEmpty ? [] : [text]) + submittedFiles.map(\.reference)).joined(separator: "\n")
+        guard !prompt.isEmpty else { return }
+        sending = true
+        actionError = nil
+        defer { sending = false }
+        var didSubmit = false
+        do {
+            // A streamed event may still be provisional. Pin the fork to a
+            // durable server message so the backend never copies a torn turn.
+            let recent = try await api.history(conversation.id)
+            guard let point = recent.messages.reversed().first(where: { $0.visible && !($0.uuid ?? "").isEmpty })?.uuid else {
+                actionError = "No saved fork point yet. You can add the draft to the queue."
+                return
+            }
+            didSubmit = true
+            let worker = try await api.spawnMessageFork(conversation.id, through: point, prompt: prompt, ask: false)
+            if draft == submittedDraft {
+                draft = ""
+                draftSelection = NSRange(location: 0, length: 0)
+                confirmedSend = ConfirmedChatSend(submitted: submittedDraft)
+            }
+            let submittedIDs = Set(submittedFiles.map(\.id))
+            draftFiles.removeAll { submittedIDs.contains($0.id) }
+            composerFocused = false
+            messageFork = MessageForkRoute(mode: .subagent, messageID: point, preview: "", existingWorker: worker)
+            await refreshComposerCapsules()
+        } catch {
+            if didSubmit && TaskManagerAPI.sendResultIsUncertain(error) {
+                actionError = "Subagent creation not confirmed. Check Workers before trying again. Your draft is still here."
+                await refreshComposerCapsules()
+            } else {
+                actionError = "Could not fork draft: " + error.localizedDescription
+            }
+        }
     }
 
     @MainActor private func send() async {
-        guard !sending, !(streamBusy ?? conversation.replying ?? false) else { return }
+        guard !paused, !resuming, !sending, !queueMutating else { return }
+        let queuedSend = turnBusy || (queue?.count ?? 0) > 0
+        guard !queuedSend || queue != nil else { return }
         if let first = draft.split(whereSeparator: { $0.isWhitespace }).first,
            SlashOption.requiresControl(String(first), runner: conversation.runner) {
             actionError = ["/model", "/compact"].contains(first.lowercased())
-                ? "Open Model and usage in Composer tools to confirm this change."
+                ? "Open Session settings to confirm this change."
                 : "This command requires a dedicated control on the desktop."
             return
         }
+        let submittedDraft = draft
+        let sentFiles = draftFiles
+        let written = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = (written.isEmpty ? [] : [submittedDraft]) + sentFiles.map(\.reference)
+        let wireText = payload.joined(separator: "\n")
+        guard !wireText.isEmpty else { return }
+        let message = canChooseMode ? composerMode.encode(wireText) : wireText
+        let sentIDs = Set(sentFiles.map(\.id))
+        func clearSubmitted() {
+            if draft == submittedDraft {
+                draft = ""
+                draftSelection = NSRange(location: 0, length: 0)
+                confirmedSend = ConfirmedChatSend(submitted: submittedDraft)
+            }
+            draftFiles.removeAll { sentIDs.contains($0.id) }
+        }
         sending = true
         defer { sending = false }
-        let message = draft
-        do {
-            try await api.send(message, to: conversation.id)
-            if draft == message {
-                draft = ""
-                confirmedSend = ConfirmedChatSend(submitted: message)
+        if queuedSend {
+            queueRevision += 1
+            let previousCount = queue?.queue.filter { $0 == message }.count ?? 0
+            do {
+                queue = try await api.enqueue(message, in: conversation.id)
+                clearSubmitted()
+                actionError = nil
+            } catch {
+                if TaskManagerAPI.sendResultIsUncertain(error) {
+                    if let observed = try? await api.composerQueue(conversation.id) {
+                        queue = observed
+                        if observed.queue.filter({ $0 == message }).count > previousCount {
+                            clearSubmitted()
+                            actionError = nil
+                            return
+                        }
+                    }
+                    actionError = "Queue update not confirmed. Check Queue before sending again."
+                } else {
+                    actionError = "Could not queue message: " + error.localizedDescription
+                }
             }
+            return // Not a transcript bubble until the runner actually sends it.
+        }
+        let clientID = UUID().uuidString
+        // Optimistic echo: the bubble is on screen before the round-trip.
+        history.appendPending(message, clientID: clientID)
+        clearSubmitted()
+        jumpToLatest()
+        // Make sure the live stream is up so the reply streams back in-session.
+        if reconnecting { generation += 1 }
+        await deliverExistingEcho(clientID: clientID, text: message)
+    }
+
+    @MainActor private func deliverExistingEcho(clientID: String, text: String) async {
+        do {
+            try await api.send(text, to: conversation.id)
+            uncertainOutgoing.remove(clientID)
             actionError = nil
-            followsLatest = true
-            if streamError != nil { generation += 1 }
-        } catch { actionError = error.localizedDescription }
+        } catch {
+            if TaskManagerAPI.sendResultIsUncertain(error) {
+                // A timed-out response can conceal a successful POST. First
+                // let the live feed and read-only history reconcile the echo.
+                for delay in [0, 400, 1000] {
+                    if delay > 0 {
+                        do { try await Task.sleep(for: .milliseconds(delay)) } catch { break }
+                    }
+                    if !history.containsLocal(clientID) { return }
+                    try? await refreshHistory()
+                    if !history.containsLocal(clientID) { return }
+                }
+                uncertainOutgoing.insert(clientID)
+                history.markFailed(clientID, reason: "Delivery not confirmed.")
+            } else {
+                uncertainOutgoing.remove(clientID)
+                history.markFailed(clientID, reason: error.localizedDescription)
+            }
+        }
+    }
+
+    @MainActor private func retrySend(clientID: String, text: String, confirmedRisk: Bool = false) async {
+        guard !paused, !resuming else {
+            actionError = "Resume the session before retrying."
+            return
+        }
+        guard !sending, history.containsLocal(clientID) else { return }
+        sending = true
+        defer { sending = false }
+        // If an echo arrived between tapping Retry and this request, do not
+        // submit the same message again. Identity-first reconciliation is
+        // shared with live feeds so historical replays cannot claim this row.
+        try? await refreshHistory()
+        guard history.containsLocal(clientID) else { return }
+        if uncertainOutgoing.contains(clientID), !confirmedRisk {
+            retryConfirmation = PendingRetry(id: clientID, text: text)
+            return
+        }
+        guard let runner = conversation.runner else { return }
+        do {
+            let state = try await api.sessionState(conversation.id, runner: runner)
+            guard state.running, !state.locked else {
+                actionError = state.locked ? "This conversation is locked." : "Resume the session before retrying."
+                return
+            }
+            guard !state.replying, !turnBusy, (queue?.count ?? 0) == 0 else {
+                actionError = "Wait for the current reply and queue to finish before retrying."
+                return
+            }
+        } catch {
+            actionError = error.localizedDescription
+            return
+        }
+        guard history.containsLocal(clientID) else { return }
+        history.markSending(clientID)
+        jumpToLatest()
+        if reconnecting { generation += 1 }
+        await deliverExistingEcho(clientID: clientID, text: text)
     }
 }
 
@@ -463,3 +3918,36 @@ struct ChatSendButton: View {
             .frame(minWidth: 44, minHeight: 44)
     }
 }
+
+#if DEBUG
+/// A test-only accessibility probe exposes the native extent that determines
+/// scrollbar thumb size. It does not affect content layout.
+private struct TranscriptExtentTestProbe: ViewModifier {
+    @State private var height: Int = 0
+    @State private var offset: Int = 0
+
+    func body(content: Content) -> some View {
+        if ProcessInfo.processInfo.environment["TM_UI_TRANSCRIPT_EXTENT"] == "1" {
+            content
+                .onScrollGeometryChange(for: Int.self) { Int($0.contentSize.height.rounded()) } action: { _, next in
+                    height = next
+                }
+                .onScrollGeometryChange(for: Int.self) {
+                    Int(($0.contentOffset.y + $0.contentInsets.top).rounded())
+                } action: { _, next in
+                    offset = next
+                }
+                .overlay(alignment: .topLeading) {
+                    HStack {
+                        Text(String(height)).accessibilityIdentifier("chat-scroll-extent")
+                        Text(String(offset)).accessibilityIdentifier("chat-scroll-offset")
+                    }
+                    .font(.caption2)
+                    .allowsHitTesting(false)
+                }
+        } else {
+            content
+        }
+    }
+}
+#endif

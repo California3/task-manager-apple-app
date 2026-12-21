@@ -1,11 +1,17 @@
 import SwiftUI
 
 struct WorkspaceView: View {
+    @Environment(\.workspacePanePalette) private var palette
     let api: TaskManagerAPI?
+    let fixedKind: WorkItem.Kind?
+    let embedded: Bool
     let openSettings: () -> Void
 
-    @State private var kind: WorkItem.Kind = .tasks
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
+    @State private var kind: WorkItem.Kind
+    @State private var embeddedDetail: WorkItem.ID?
     @State private var query = ""
+    @State private var showsArchivedTasks = false
     @State private var selection: WorkItem.ID?
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
     @State private var cache: [WorkItem.ID: WorkItem] = [:]
@@ -15,91 +21,94 @@ struct WorkspaceView: View {
     @State private var listError: String?
     @State private var todoDraft = TodoDraft()
     @State private var showingNewTodo = false
+    @State private var showingTodoSettings = false
     @State private var demo = DemoWorkspace()
+
+    init(api: TaskManagerAPI?, kind: WorkItem.Kind? = nil, embedded: Bool = false,
+         openSettings: @escaping () -> Void) {
+        self.api = api
+        fixedKind = kind
+        self.embedded = embedded
+        self.openSettings = openSettings
+        _kind = State(initialValue: kind ?? .tasks)
+    }
+
+    private enum RowGroup: CaseIterable {
+        case active, queued, done, closed
+
+        init(status: String) {
+            switch status {
+            case "running", "working", "waiting_user", "paused", "blocked": self = .active
+            case "done", "success", "completed": self = .done
+            case "failed", "error", "cancelled", "canceled", "skipped", "archived": self = .closed
+            default: self = .queued
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .active: "In progress"
+            case .queued: "To do"
+            case .done: "Completed"
+            case .closed: "Closed"
+            }
+        }
+    }
+
+    private var groups: [RowGroup: [WorkItem]] {
+        Dictionary(grouping: rows.filter { $0.id.kind == kind }) { RowGroup(status: $0.status) }
+    }
 
     private struct ListRequest: Equatable {
         let kind: WorkItem.Kind
         let query: String
+        let archivedOnly: Bool
     }
 
     private var listRequest: ListRequest {
-        ListRequest(kind: kind, query: query.trimmingCharacters(in: .whitespacesAndNewlines))
+        ListRequest(kind: kind, query: query.trimmingCharacters(in: .whitespacesAndNewlines),
+                    archivedOnly: kind == .tasks && showsArchivedTasks)
     }
 
     var body: some View {
-        NavigationSplitView(preferredCompactColumn: $preferredColumn) {
-            VStack(spacing: 0) {
-                Picker("View", selection: $kind) {
-                    ForEach(WorkItem.Kind.allCases) { kind in
-                        Label(kind.title, systemImage: kind.icon).tag(kind)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .padding()
-                .onChange(of: kind) { _, _ in
-                    selection = nil
-                    preferredColumn = .sidebar
-                    rows = []
-                    listError = nil
-                }
-
-                List(selection: $selection) {
-                    if api == nil {
-                        Label("Demo workspace", systemImage: "sparkles")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let listError {
-                        Section {
-                            Label(listError, systemImage: "exclamationmark.circle")
-                                .foregroundStyle(.red)
-                            Button("Try Again") { Task { await reload(listRequest) } }
+        Group {
+            if embedded {
+                ModuleSplitViewport { layout in
+                    if layout.split {
+                        layout.columns {
+                            itemList(splitEmbedded: true)
+                        } detail: {
+                            // The selected item's own title is the detail heading.
+                            // Avoid a second full-width title bar inside More.
+                            detail(embeddedDetail, embeddedInWidePane: true)
+                                .id(embeddedDetail)
+                                .accessibilityIdentifier(layout.book ? "todos-book-detail" : "todos-split-detail")
                         }
+                    } else {
+                        itemList(splitEmbedded: false)
+                            .navigationDestination(item: $embeddedDetail) { detail($0) }
                     }
-                    ForEach(rows.filter { $0.id.kind == kind }) { item in
-                        NavigationLink(value: item.id) {
-                            WorkRow(item: item)
+                }
+                .navigationTitle(kind.title)
+            } else if fixedKind == .tasks {
+                ModuleSplitViewport { layout in
+                    if layout.split {
+                        NavigationStack {
+                            layout.columns {
+                                itemList(splitEmbedded: false, splitTasks: true)
+                            } detail: {
+                                detail(selection, embeddedInWidePane: true)
+                                    .accessibilityIdentifier(layout.book ? "tasks-book-detail" : "tasks-split-detail")
+                            }
+                            .navigationTitle(kind.title)
+                            .navigationBarTitleDisplayMode(.inline)
                         }
+                    } else {
+                        nativeWorkspaceNavigation
                     }
                 }
-                .listStyle(.insetGrouped)
-                .overlay {
-                    if rows.isEmpty, listError == nil {
-                        if loading {
-                            ProgressView("Loading…")
-                        } else if api != nil || !query.isEmpty {
-                            ContentUnavailableView(
-                                query.isEmpty ? "No \(kind.title)" : "No Results",
-                                systemImage: query.isEmpty ? kind.icon : "magnifyingglass"
-                            )
-                        }
-                    }
-                }
-                .refreshable { await reload(listRequest) }
-            }
-            .navigationTitle(kind.title)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    if kind == .todos {
-                        Button("New Todo", systemImage: "plus") { showingNewTodo = true }
-                    }
-                }
-                ToolbarItem(placement: .secondaryAction) {
-                    Button("Server Settings", systemImage: "gearshape", action: openSettings)
-                }
-            }
-        } detail: {
-            if let selection, let item = cache[selection] {
-                WorkDetail(
-                    summary: item,
-                    api: api,
-                    initialLogs: api == nil ? demo.logs(for: item.id) : [],
-                    markDone: { try await markDone(item.id) }
-                )
-                .id(selection)
             } else {
-                ContentUnavailableView("Select an Item", systemImage: kind.icon)
+                nativeWorkspaceNavigation
             }
         }
         .task(id: listRequest) {
@@ -113,6 +122,226 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $showingNewTodo) {
             NewTodoView(isDemo: api == nil, draft: $todoDraft, save: create)
+                .modifier(WorkspaceSearchHost())
+        }
+        .sheet(isPresented: $showingTodoSettings) {
+            if let api { TodoConcurrencyView(api: api) }
+        }
+    }
+
+    private var nativeWorkspaceNavigation: some View {
+        NavigationSplitView(preferredCompactColumn: $preferredColumn) {
+            itemList(splitEmbedded: false)
+        } detail: {
+            detail(selection)
+        }
+    }
+
+    @ViewBuilder private func detail(_ id: WorkItem.ID?, embeddedInWidePane: Bool = false) -> some View {
+        if let id, let item = cache[id] {
+            WorkDetail(
+                summary: item,
+                api: api,
+                initialLogs: api == nil ? demo.logs(for: id) : [],
+                embeddedInWidePane: embeddedInWidePane,
+                markDone: { try await markDone(id) },
+                onTodoChanged: { updated in
+                    cache[updated.id] = updated
+                    if let index = rows.firstIndex(where: { $0.id == updated.id }) { rows[index] = updated }
+                    await reload(listRequest)
+                },
+                onTaskArchiveChanged: { updated in
+                    cache[updated.id] = updated
+                    if let index = rows.firstIndex(where: { $0.id == updated.id }) {
+                        if updated.archived == listRequest.archivedOnly { rows[index] = updated }
+                        else { rows.remove(at: index) }
+                    }
+                    await reload(listRequest)
+                }
+            )
+            .id(id)
+        } else {
+            ContentUnavailableView(kind == .tasks ? "Select a task" : "Select a todo",
+                                   systemImage: kind.icon,
+                                   description: Text(kind == .tasks
+                                        ? "Progress, updates, and recent logs appear here."
+                                        : "The brief, plan, and completion action appear here."))
+        }
+    }
+
+    private func itemList(splitEmbedded: Bool, splitTasks: Bool = false) -> some View {
+        let usesBottomSearch = splitTasks || splitEmbedded
+        let inlineSearch = usesBottomSearch || (!embedded && isWideWorkspace)
+        let searchPrompt = kind == .tasks ? "Find a task" : "Find a todo"
+        let searchID = kind == .tasks ? "task-sidebar-search" : "todo-sidebar-search"
+        let groups = groups
+        let ownsBackground = inlineSearch || fixedKind == nil
+        return VStack(spacing: 0) {
+            if inlineSearch && !usesBottomSearch {
+                WorkspaceDirectorySearch(query: $query, prompt: searchPrompt, identifier: searchID)
+            }
+            if fixedKind == nil {
+                Picker("View", selection: $kind) {
+                    ForEach(WorkItem.Kind.allCases) { kind in
+                        Label(kind.title, systemImage: kind.icon).tag(kind)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding()
+                .onChange(of: kind) { _, _ in
+                    selection = nil
+                    preferredColumn = .sidebar
+                    rows = []
+                    listError = nil
+                }
+            }
+
+            List(selection: embedded || splitTasks ? nil : $selection) {
+                if listRequest.archivedOnly {
+                    Label("Archived tasks", systemImage: "archivebox.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("tasks-archive-scope")
+                }
+                if api == nil {
+                    Label("Demo workspace", systemImage: "sparkles")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if let listError {
+                    Section {
+                        Label(listError, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.red)
+                        Button("Try Again") { Task { await reload(listRequest) } }
+                    }
+                }
+                ForEach(RowGroup.allCases.indices, id: \.self) { index in
+                    let group = RowGroup.allCases[index]
+                    if let groupItems = groups[group], !groupItems.isEmpty {
+                        Section {
+                            ForEach(groupItems) { item in
+                                workRow(item, splitEmbedded: splitEmbedded, splitTasks: splitTasks)
+                            }
+                        } header: {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                if splitTasks {
+                                    Circle().fill(groupTint(group)).frame(width: 6, height: 6)
+                                        .accessibilityHidden(true)
+                                }
+                                Text(group.title)
+                                Text(groupItems.count.formatted()).font(.caption.monospacedDigit())
+                                    .foregroundStyle(.tertiary).accessibilityHidden(true)
+                            }
+                            .accessibilityAddTraits(.isHeader)
+                        }
+                    }
+                }
+            }
+            .modifier(WorkDirectoryListStyle(split: usesBottomSearch, splitTasks: splitTasks))
+            .scrollContentBackground(ownsBackground ? .hidden : .automatic)
+            .accessibilityIdentifier(splitTasks ? "tasks-split-list" : splitEmbedded ? "todos-split-list" : "workspace-items-list")
+            .overlay {
+                if rows.isEmpty, listError == nil {
+                    if loading {
+                        ProgressView("Loading…")
+                    } else if api != nil || !query.isEmpty {
+                        ContentUnavailableView(
+                            query.isEmpty
+                                ? (listRequest.archivedOnly ? "No archived tasks" : "No \(kind.title)") : "No Results",
+                            systemImage: query.isEmpty ? (listRequest.archivedOnly ? "archivebox" : kind.icon) : "magnifyingglass"
+                        )
+                    }
+                }
+            }
+            .workspaceBottomSearch(query: $query, prompt: searchPrompt, id: searchID, enabled: usesBottomSearch)
+            .refreshable { await reload(listRequest) }
+        }
+        .background {
+            if ownsBackground { (inlineSearch ? palette.directory : palette.grouped).ignoresSafeArea(.container) }
+        }
+        .toolbarBackgroundVisibility(ownsBackground ? .hidden : .automatic, for: .navigationBar)
+        .navigationTitle(kind.title)
+        .modifier(WorkspaceNativeSearch(query: $query, enabled: !inlineSearch))
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                if kind == .todos {
+                    if api != nil {
+                        Button("Todo Settings", systemImage: "gearshape") { showingTodoSettings = true }
+                            .accessibilityIdentifier("todo-settings")
+                    }
+                    Button("New Todo", systemImage: "plus") { showingNewTodo = true }
+                }
+            }
+            ToolbarItem(placement: .secondaryAction) {
+                if kind == .tasks, api != nil {
+                    Button(showsArchivedTasks ? "Show main list" : "Show archived tasks",
+                           systemImage: showsArchivedTasks ? "tray" : "archivebox") {
+                        selection = nil
+                        embeddedDetail = nil
+                        preferredColumn = .sidebar
+                        rows = []
+                        listError = nil
+                        showsArchivedTasks.toggle()
+                    }
+                    .accessibilityIdentifier("tasks-toggle-archive")
+                }
+                if !embedded {
+                    Button("Connection Settings", systemImage: "link", action: openSettings)
+                }
+            }
+        }
+    }
+
+    private func groupTint(_ group: RowGroup) -> Color {
+        switch group {
+        case .active: .accentColor
+        case .queued: .secondary
+        case .done: .green
+        case .closed: .orange
+        }
+    }
+
+    @ViewBuilder private func workRow(_ item: WorkItem, splitEmbedded: Bool, splitTasks: Bool) -> some View {
+        if splitTasks {
+            let active = selection == item.id
+            // An explicit button leaves just our one capsule, instead of
+            // stacking the system's grey List selection beneath it.
+            Button {
+                selection = item.id
+                preferredColumn = .detail
+            } label: {
+                WorkRow(item: item)
+                    .padding(.horizontal, 8)
+                    .workspaceDirectorySelection(active)
+            }
+            .buttonStyle(.plain)
+            .workspaceSplitDirectoryRow()
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .accessibilityIdentifier("workspace-item-" + item.id.value)
+        } else if embedded {
+            let active = splitEmbedded && embeddedDetail == item.id
+            Button {
+                embeddedDetail = item.id
+            } label: {
+                HStack(spacing: 9) {
+                    WorkRow(item: item)
+                    if !splitEmbedded {
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    }
+                }
+                .padding(.horizontal, splitEmbedded ? 8 : 0)
+                .workspaceDirectorySelection(active)
+            }
+            .buttonStyle(.plain)
+            .workspaceSplitDirectoryRow(splitEmbedded)
+            .accessibilityAddTraits(active ? .isSelected : [])
+            .accessibilityIdentifier("workspace-item-" + item.id.value)
+        } else {
+            NavigationLink(value: item.id) {
+                WorkRow(item: item, selected: isWideWorkspace && selection == item.id)
+            }
+            .accessibilityIdentifier("workspace-item-" + item.id.value)
         }
     }
 
@@ -126,7 +355,7 @@ struct WorkspaceView: View {
         do {
             let results: [WorkItem]
             if let api {
-                results = try await api.items(request.kind, search: request.query)
+                results = try await api.items(request.kind, search: request.query, archivedOnly: request.archivedOnly)
             } else {
                 results = demo.items(request.kind, search: request.query)
             }
@@ -149,8 +378,8 @@ struct WorkspaceView: View {
         }
         cache[item.id] = item
         todoDraft = TodoDraft()
-        selection = item.id
-        preferredColumn = .detail
+        if embedded { embeddedDetail = item.id }
+        else { selection = item.id; preferredColumn = .detail }
         kind = .todos
         query = ""
         await reload(listRequest)
@@ -170,33 +399,217 @@ struct WorkspaceView: View {
     }
 }
 
-private struct WorkRow: View {
-    let item: WorkItem
+private struct WorkDirectoryListStyle: ViewModifier {
+    let split: Bool
+    let splitTasks: Bool
+
+    func body(content: Content) -> some View {
+        if splitTasks {
+            content
+                .workspaceSplitDirectoryStyle(true)
+                .contentMargins(.top, 0, for: .scrollContent)
+                .listSectionSpacing(8)
+        } else {
+            content.workspaceSplitDirectoryStyle(split)
+        }
+    }
+}
+
+/// A system search bar for panes without their own navigation-bar search slot.
+struct WorkspaceDirectorySearch: View {
+    @Binding var query: String
+    let prompt: String
+    let identifier: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(item.title)
-                .font(.headline)
-                .lineLimit(2)
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    StatusLabel(item: item)
-                    Spacer(minLength: 8)
-                    updated
+        WorkspaceSystemSearchBar(text: $query, prompt: prompt, identifier: identifier)
+            .frame(height: 46)
+            .padding(.horizontal, 8)
+            .padding(.top, 7)
+            .padding(.bottom, 5)
+    }
+}
+
+struct WorkspaceSystemSearchBar: UIViewRepresentable {
+    @Binding var text: String
+    let prompt: String
+    let identifier: String
+    var onSubmit: (() -> Void)? = nil
+    var canAutofocus: (() -> Bool)? = nil
+    var onEndEditing: (() -> Void)? = nil
+    var allowsEditing = true
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UISearchBar {
+        let bar = NativeSearchBar()
+        bar.canAutofocus = canAutofocus
+        bar.searchBarStyle = .minimal
+        bar.isUserInteractionEnabled = allowsEditing
+        bar.accessibilityElementsHidden = !allowsEditing
+        bar.delegate = context.coordinator
+        bar.searchTextField.accessibilityIdentifier = identifier
+        bar.searchTextField.autocorrectionType = .no
+        bar.searchTextField.autocapitalizationType = .none
+        bar.searchTextField.clearButtonMode = .whileEditing
+        bar.searchTextField.returnKeyType = .search
+        bar.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        bar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return bar
+    }
+
+    func updateUIView(_ bar: UISearchBar, context: Context) {
+        context.coordinator.parent = self
+        bar.placeholder = prompt
+        // UIKit owns the active editor. A filter-result render can still
+        // carry an older binding value while typing or composing with an IME.
+        if !bar.searchTextField.isFirstResponder, bar.text != text,
+           bar.searchTextField.markedTextRange == nil { bar.text = text }
+    }
+
+    static func dismantleUIView(_ bar: UISearchBar, coordinator: Coordinator) {
+        (bar as? NativeSearchBar)?.canAutofocus = nil
+        bar.delegate = nil
+    }
+
+    private final class NativeSearchBar: UISearchBar {
+        var canAutofocus: (() -> Bool)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil, let canAutofocus else { return }
+            self.canAutofocus = nil
+            // Wait until the new field is attached to the foreground window.
+            Task { @MainActor [weak self] in
+                guard let self, window != nil, canAutofocus() else { return }
+                searchTextField.becomeFirstResponder()
+            }
+        }
+    }
+
+    @MainActor final class Coordinator: NSObject, UISearchBarDelegate {
+        var parent: WorkspaceSystemSearchBar
+        init(_ parent: WorkspaceSystemSearchBar) { self.parent = parent }
+
+        func searchBarShouldBeginEditing(_ searchBar: UISearchBar) -> Bool {
+            parent.allowsEditing
+        }
+
+        func searchBarTextDidEndEditing(_ searchBar: UISearchBar) {
+            guard let endEditing = parent.onEndEditing else { return }
+            Task { @MainActor in endEditing() }
+        }
+
+        func searchBar(_ searchBar: UISearchBar, textDidChange searchText: String) {
+            parent.text = searchText
+        }
+
+        func searchBarSearchButtonClicked(_ searchBar: UISearchBar) {
+            parent.text = searchBar.text ?? parent.text
+            parent.onSubmit?()
+            searchBar.searchTextField.resignFirstResponder()
+        }
+    }
+}
+
+struct WorkspaceNativeSearch: ViewModifier {
+    @Binding var query: String
+    let enabled: Bool
+    var prompt: Text? = nil
+    var isPresented: Binding<Bool>? = nil
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled, let isPresented {
+            content.searchable(text: $query, isPresented: isPresented,
+                               placement: .navigationBarDrawer(displayMode: .always), prompt: prompt)
+        } else if enabled {
+            content.searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: prompt)
+        } else { content }
+    }
+}
+
+private struct WorkRow: View {
+    let item: WorkItem
+    var selected = false
+    private var style: WorkStateStyle { WorkStateStyle(status: item.status) }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            Image(systemName: style.symbol)
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 31, height: 31)
+                .foregroundStyle(style.tint)
+                .background(style.tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 9))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        rowStatus.fixedSize()
+                        Spacer(minLength: 0)
+                        updated.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        rowStatus
+                        updated
+                    }
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    StatusLabel(item: item)
-                    updated
+                if item.id.kind == .tasks, item.status == "running", let progress = item.progress, progress.isFinite {
+                    ProgressView(value: min(max(progress, 0), 100), total: 100)
+                        .tint(style.tint)
+                        .accessibilityLabel("Progress")
                 }
             }
         }
-        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 7)
+        .padding(.horizontal, 3)
+        .background {
+            if selected {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.accentColor.opacity(0.12))
+                    .padding(.horizontal, -7)
+                    .padding(.vertical, -2)
+            }
+        }
+    }
+
+    private var rowStatus: some View {
+        Text(item.statusLabel).font(.caption.weight(.medium)).foregroundStyle(style.tint)
     }
 
     private var updated: some View {
         Text(item.updated, style: .relative)
-            .font(.caption)
+            .font(.caption2).monospacedDigit()
             .foregroundStyle(.secondary)
+    }
+}
+
+private struct WorkStateStyle {
+    let status: String
+
+    var symbol: String {
+        switch status {
+        case "done", "success", "completed": "checkmark"
+        case "running", "working": "bolt"
+        case "failed", "error": "exclamationmark"
+        case "paused", "waiting_user", "blocked": "pause"
+        case "cancelled", "canceled", "archived": "xmark"
+        default: "clock"
+        }
+    }
+
+    var tint: Color {
+        switch status {
+        case "done", "success", "completed": .green
+        case "failed", "error": .red
+        case "paused", "waiting_user", "blocked": .orange
+        case "running", "working": .accentColor
+        default: .secondary
+        }
     }
 }
 
@@ -204,29 +617,26 @@ private struct StatusLabel: View {
     let item: WorkItem
 
     var body: some View {
-        Label(item.statusLabel, systemImage: icon)
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(color)
+        let style = WorkStateStyle(status: item.status)
+        Label(item.statusLabel, systemImage: style.symbol)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(style.tint)
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(style.tint.opacity(0.11), in: Capsule())
     }
+}
 
-    private var icon: String {
-        switch item.status {
-        case "done", "success": return "checkmark.circle"
-        case "running": return "bolt.circle"
-        case "failed": return "exclamationmark.circle"
-        case "paused", "waiting_user": return "pause.circle"
-        case "cancelled": return "xmark.circle"
-        default: return "clock"
-        }
-    }
+private struct TaskDetailSplitInset: ViewModifier {
+    let enabled: Bool
 
-    private var color: Color {
-        switch item.status {
-        case "done", "success": return .green
-        case "failed": return .red
-        case "paused", "waiting_user": return .orange
-        case "running": return .accentColor
-        default: return .secondary
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .listStyle(.insetGrouped)
+                .listSectionSpacing(20)
+                .padding(.horizontal, 14)
+        } else {
+            content
         }
     }
 }
@@ -236,41 +646,84 @@ struct WorkDetail: View {
     let api: TaskManagerAPI?
     let initialLogs: [TaskLog]
     var parentSession: String? = nil
+    var embeddedInWidePane = false
     var markDone: (@MainActor () async throws -> WorkItem)? = nil
+    var onTodoChanged: (@MainActor (WorkItem) async -> Void)? = nil
+    var onTaskArchiveChanged: (@MainActor (WorkItem) async -> Void)? = nil
 
+    @Environment(\.isWideWorkspace) private var wideWorkspace
+    @Environment(\.dynamicTypeSize) private var dynamicType
+    @State private var detailWidth: CGFloat = 0
     @State private var detail: WorkItem?
     @State private var logs: [TaskLog]?
     @State private var error: String?
     @State private var confirmDone = false
+    @State private var editingTodo = false
+    @State private var todoBeforeEdit = TodoDraft()
+    @State private var todoToEdit = TodoDraft()
+    @State private var discussionSummary: TaskManagerAPI.TodoDiscussionSummary?
+    @State private var requestedTodoAction: TaskManagerAPI.TodoLifecycleAction?
+    @State private var todoActionNotice: String?
+    @State private var todoActionNeedsRefresh = false
+    @State private var confirmTaskArchive = false
+    @State private var archiveTarget = false
+    @State private var archiveNotice: String?
+    @State private var archiveNeedsRefresh = false
+
+    private var lifecycleAction: TaskManagerAPI.TodoLifecycleAction? {
+        [TaskManagerAPI.TodoLifecycleAction.cancel, .resume].first { $0.permits(item.status) }
+    }
+
+    private var confirmsTodoAction: Binding<Bool> {
+        Binding(get: { requestedTodoAction != nil }, set: { visible in
+            if !visible { requestedTodoAction = nil }
+        })
+    }
+
     @State private var saving = false
     @State private var lastLoad = UUID()
 
     private var item: WorkItem { detail ?? summary }
 
+    private func newestFirst(_ entries: [TaskLog]) -> [TaskLog] {
+        entries.sorted {
+            if $0.ts != $1.ts { return $0.ts > $1.ts }
+            return $0.id > $1.id
+        }
+    }
+
     var body: some View {
         List {
             Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(item.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    StatusLabel(item: item)
-                    if let progress = item.progress {
-                        ProgressView(
-                            value: min(max(progress, 0), 100), total: 100,
-                            label: { Text("Progress") },
-                            currentValueLabel: { Text(progress / 100, format: .percent.precision(.fractionLength(0))) }
-                        )
+                if wideWorkspace && detailWidth >= 600 && !dynamicType.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .top, spacing: 24) {
+                            VStack(alignment: .leading, spacing: 9) {
+                                titleAndStatus
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 8) { itemMetadata }
+                                .font(.caption)
+                                .padding(12)
+                                .frame(width: 218, alignment: .leading)
+                                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 13))
+                        }
+                        if item.progress != nil {
+                            Divider()
+                            progressSection
+                        }
                     }
-                    if let category = item.category, !category.isEmpty {
-                        LabeledContent("Type", value: category)
+                    .padding(.vertical, 11)
+                } else {
+                    VStack(alignment: .leading, spacing: 12) {
+                        titleAndStatus
+                        progressSection
+                        VStack(alignment: .leading, spacing: 7) { itemMetadata }
+                            .font(.caption)
+                            .padding(.top, 2)
                     }
-                    if let priority = item.priority {
-                        LabeledContent("Priority", value: "P\(priority)")
-                    }
-                    LabeledContent("Updated") {
-                        Text(item.updated, format: .dateTime.month().day().hour().minute())
-                    }
+                    .padding(.vertical, 9)
                 }
-                .padding(.vertical, 8)
             }
             if let error {
                 Section {
@@ -278,40 +731,159 @@ struct WorkDetail: View {
                     Button("Try Again") { Task { await load() } }
                 }
             }
-            detailSection("Brief", content: item.brief)
-            detailSection("Latest update", content: item.message)
-            detailSection("Plan", content: item.plan)
+            detailSection("Brief", icon: "text.alignleft", content: item.brief)
+            detailSection("Latest update", icon: "sparkle", content: item.message)
+            detailSection("Plan", icon: "list.bullet.rectangle", content: item.plan)
+            if item.id.kind == .todos, let api {
+                Section {
+                    Button("Edit todo", systemImage: "square.and.pencil") {
+                        let draft = TodoDraft(title: item.title, body: item.brief ?? "", priority: item.priority ?? 0)
+                        todoBeforeEdit = draft
+                        todoToEdit = draft
+                        editingTodo = true
+                    }
+                    .disabled(detail == nil)
+                    .accessibilityIdentifier("todo-edit")
+                    .sheet(isPresented: $editingTodo) {
+                        NewTodoView(isDemo: false, editing: true, draft: $todoToEdit) { draft in
+                            let changes = TodoPatch(previous: todoBeforeEdit, draft: draft)
+                            guard changes.hasChanges else { return }
+                            let edited = try await api.editTodo(item.id, changes: changes)
+                            lastLoad = UUID()
+                            detail = edited
+                            await onTodoChanged?(edited)
+                        }
+                        .modifier(WorkspaceSearchHost())
+                    }
+                }
+                TodoDiscussionSection(api: api, id: item.id, summary: $discussionSummary)
+                if lifecycleAction != nil || todoActionNotice != nil {
+                    Section("Todo actions") {
+                        if let action = lifecycleAction {
+                            let stop = action == .cancel
+                            Button(role: stop ? .destructive : nil) { requestedTodoAction = action } label: {
+                                Label(stop ? "Cancel todo" : "Resume todo", systemImage: stop ? "stop.circle" : "play.circle")
+                            }
+                            .disabled(saving || detail == nil || todoActionNeedsRefresh)
+                            .accessibilityIdentifier(stop ? "todo-cancel" : "todo-resume")
+                        }
+                        if let todoActionNotice { Text(todoActionNotice).font(.footnote).foregroundStyle(.secondary) }
+                        if todoActionNeedsRefresh {
+                            Button("Check current status", systemImage: "arrow.clockwise") {
+                                Task { await checkTodoLifecycle() }
+                            }
+                            .disabled(saving)
+                        }
+                    }
+                }
+            }
+            if item.id.kind == .tasks, let api, parentSession == nil {
+                if detail?.archived != nil, onTaskArchiveChanged != nil {
+                    Section("Task organization") {
+                        Button(item.archived == true ? "Restore task" : "Archive task",
+                               systemImage: item.archived == true ? "arrow.uturn.backward" : "archivebox") {
+                            archiveTarget = item.archived == false
+                            confirmTaskArchive = true
+                        }
+                        .accessibilityIdentifier("task-toggle-archive")
+                        .disabled(saving || archiveNeedsRefresh)
+                        if let archiveNotice { Text(archiveNotice).font(.footnote).foregroundStyle(.secondary) }
+                        if archiveNeedsRefresh {
+                            Button("Check archive status", systemImage: "arrow.clockwise") {
+                                Task { await refreshArchiveStatus(using: api) }
+                            }
+                            .disabled(saving)
+                        }
+                    }
+                }
+                TaskFeedbackSection(api: api, item: item) { await load() }
+            }
             if item.id.kind == .tasks {
                 Section {
                     if let logs {
                         if logs.isEmpty { Text("No log entries").foregroundStyle(.secondary) }
                         ForEach(logs) { log in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("\(log.level.uppercased()) · \(log.ts.formatted(date: .omitted, time: .standard))")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(verbatim: log.content).font(.body.monospaced())
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 8) {
+                                    Text(verbatim: log.level.uppercased())
+                                        .font(.caption2.monospaced().weight(.semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 3)
+                                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                                    Text(log.ts, format: .dateTime.hour().minute().second())
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(verbatim: log.content).font(.callout.monospaced())
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            .padding(.vertical, 5)
                             .textSelection(.enabled)
                         }
                     } else if error == nil {
                         ProgressView("Loading logs…")
                     }
                 } header: {
-                    Text("Recent logs")
-                }
-            }
-            if item.id.kind == .todos, item.status != "done", markDone != nil {
-                Section {
-                    Button("Mark Done", systemImage: "checkmark.circle") { confirmDone = true }
-                        .disabled(saving)
+                    Label("Recent logs", systemImage: "terminal")
                 }
             }
         }
-        .navigationTitle(item.id.kind == .tasks ? "Task Details" : "Todo Details")
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
+        .modifier(TaskDetailSplitInset(enabled: embeddedInWidePane && item.id.kind == .tasks))
+        .widePageRail(.reading)
+        .modifier(WorkDetailNavigationTitle(item: item, hidden: embeddedInWidePane))
         .navigationBarTitleDisplayMode(.inline)
+        .pagePrimaryAction("Mark Done", enabled: !saving && !todoActionNeedsRefresh,
+                           visible: item.id.kind == .todos && !["done", "cancelled"].contains(item.status) && markDone != nil) {
+            confirmDone = true
+        }
         .task(id: summary.updated) { await load() }
         .refreshable { await load() }
+        .fullScreenCover(item: $discussionSummary) { document in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if document.truncated {
+                            Label("This preview is truncated by the server.", systemImage: "info.circle")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        ChatMarkdown(source: document.text).equatable().textSelection(.enabled)
+                            .accessibilityIdentifier("todo-discussion-summary-body")
+                    }
+                    .frame(maxWidth: 760, alignment: .leading)
+                    .padding(20)
+                    .frame(maxWidth: .infinity)
+                }
+                .navigationTitle("Discussion summary")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") { discussionSummary = nil }
+                    }
+                }
+            }
+        }
+        .confirmationDialog(requestedTodoAction == .cancel ? "Cancel this todo?" : "Resume this todo?",
+                            isPresented: confirmsTodoAction, titleVisibility: .visible, presenting: requestedTodoAction) { action in
+            let stop = action == .cancel
+            Button(stop ? "Confirm cancellation" : "Confirm resume", role: stop ? .destructive : nil) {
+                Task { await changeTodoLifecycle(action) }
+            }
+        } message: { action in
+            Text(action == .cancel
+                 ? "The server marks the todo as cancelled. Its workspace and files are kept."
+                 : "The todo returns to the queue and its iteration count resets. Its workspace and files are kept.")
+        }
+        .alert(archiveTarget ? "Archive this task?" : "Restore this task?", isPresented: $confirmTaskArchive) {
+            Button("Cancel", role: .cancel) {}
+            Button(archiveTarget ? "Archive" : "Restore") {
+                let target = archiveTarget
+                Task { await changeTaskArchive(to: target) }
+            }
+        } message: {
+            Text(archiveTarget
+                 ? "The task will move to Archived tasks. Its status and logs are not changed."
+                 : "The task will return to the main list. Its status and logs are not changed.")
+        }
         .confirmationDialog("Mark this todo done?", isPresented: $confirmDone, titleVisibility: .visible) {
             Button("Mark Done") { Task { await complete() } }
         } message: {
@@ -319,11 +891,48 @@ struct WorkDetail: View {
         }
     }
 
-    @ViewBuilder private func detailSection(_ title: String, content: String?) -> some View {
+    @ViewBuilder private var titleAndStatus: some View {
+        Text(item.id.kind == .tasks ? "Task" : "Todo")
+            .font(.caption.weight(.semibold)).textCase(.uppercase)
+            .tracking(0.8).foregroundStyle(.secondary).accessibilityHidden(true)
+        Text(item.title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+        StatusLabel(item: item)
+        if item.archived == true {
+            Label("Archived", systemImage: "archivebox.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("task-archived-label")
+        }
+    }
+
+    @ViewBuilder private var progressSection: some View {
+        if let progress = item.progress {
+            ProgressView(
+                value: min(max(progress, 0), 100), total: 100,
+                label: { Text("Progress") },
+                currentValueLabel: { Text(progress / 100, format: .percent.precision(.fractionLength(0))) }
+            )
+        }
+    }
+
+    @ViewBuilder private var itemMetadata: some View {
+        if let category = item.category, !category.isEmpty {
+            LabeledContent("Type", value: category)
+        }
+        if let priority = item.priority {
+            LabeledContent("Priority", value: "P\(priority)")
+        }
+        LabeledContent("Updated") {
+            Text(item.updated, format: .dateTime.month().day().hour().minute())
+        }
+    }
+
+    @ViewBuilder private func detailSection(_ title: String, icon: String, content: String?) -> some View {
         if let content, !content.isEmpty {
             Section {
-                Text(verbatim: content).textSelection(.enabled)
-            } header: { Text(title) }
+                ChatMarkdown(source: content).equatable()
+                    .padding(.vertical, 3)
+            } header: { Label(title, systemImage: icon) }
         }
     }
 
@@ -332,7 +941,7 @@ struct WorkDetail: View {
         lastLoad = loadID
         guard let api else {
             detail = summary
-            logs = initialLogs
+            logs = newestFirst(initialLogs)
             error = nil
             return
         }
@@ -345,13 +954,128 @@ struct WorkDetail: View {
             if summary.id.kind == .tasks {
                 let entries = try await api.logs(summary.id)
                 guard !Task.isCancelled, lastLoad == loadID else { return }
-                logs = entries
+                logs = newestFirst(entries)
             }
             error = nil
         } catch {
             guard !Task.isCancelled, lastLoad == loadID else { return }
             if parentSession != nil { detail = nil; logs = nil }
             self.error = error.localizedDescription
+        }
+    }
+
+    @MainActor private func changeTaskArchive(to target: Bool) async {
+        guard let api, item.id.kind == .tasks, parentSession == nil,
+              !saving, !archiveNeedsRefresh, item.archived == !target else { return }
+        let id = item.id
+        saving = true
+        archiveNotice = nil
+        defer { saving = false }
+        do {
+            let latest = try await api.detail(id)
+            guard latest.id == id, let archived = latest.archived else { throw TaskManagerAPI.Failure.invalidResponse }
+            guard archived != target else {
+                await applyArchiveStatus(latest)
+                archiveNotice = "The archive status changed on the server. No action was sent."
+                return
+            }
+        } catch {
+            archiveNotice = "Couldn’t check the archive status. No action was sent."
+            return
+        }
+        do {
+            try await api.setTaskArchived(id, archived: target)
+            let confirmed = try await api.detail(id)
+            guard confirmed.id == id, confirmed.archived == target else { throw TaskManagerAPI.Failure.invalidResponse }
+            await applyArchiveStatus(confirmed)
+            archiveNotice = target ? "Task archived." : "Task restored."
+        } catch {
+            archiveNeedsRefresh = true
+            archiveNotice = "Couldn’t confirm the archive status. Check it before trying again."
+        }
+    }
+
+    @MainActor private func refreshArchiveStatus(using api: TaskManagerAPI) async {
+        guard !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let latest = try await api.detail(item.id)
+            guard latest.id == item.id, let archived = latest.archived else { throw TaskManagerAPI.Failure.invalidResponse }
+            await applyArchiveStatus(latest)
+            archiveNeedsRefresh = false
+            archiveNotice = archived ? "Server status: archived." : "Server status: not archived."
+        } catch {
+            archiveNotice = "Couldn’t check the archive status."
+        }
+    }
+
+    @MainActor private func applyArchiveStatus(_ latest: WorkItem) async {
+        lastLoad = UUID()
+        detail = latest
+        await onTaskArchiveChanged?(latest)
+    }
+
+    @MainActor private func readCurrentTodo(using api: TaskManagerAPI, id: WorkItem.ID) async throws -> WorkItem {
+        let updated = try await api.detail(id)
+        guard updated.id == id else { throw TaskManagerAPI.Failure.invalidResponse }
+        return updated
+    }
+
+    @MainActor private func applyCurrentTodo(_ updated: WorkItem) async {
+        lastLoad = UUID()
+        detail = updated
+        error = nil
+        await onTodoChanged?(updated)
+    }
+
+    @MainActor private func changeTodoLifecycle(_ action: TaskManagerAPI.TodoLifecycleAction) async {
+        guard let api, item.id.kind == .todos, !saving, !todoActionNeedsRefresh else { return }
+        let id = item.id
+        saving = true
+        todoActionNotice = nil
+        defer { saving = false }
+        do {
+            let latest = try await readCurrentTodo(using: api, id: id)
+            guard action.permits(latest.status) else {
+                await applyCurrentTodo(latest)
+                todoActionNotice = "The todo’s status changed. No action was sent."
+                return
+            }
+        } catch {
+            todoActionNotice = "Couldn’t check the todo’s status. No action was sent."
+            return
+        }
+
+        do {
+            try await api.changeTodoLifecycle(action, id: id)
+        } catch {
+            todoActionNeedsRefresh = true
+            todoActionNotice = "The server didn’t confirm the action. Check the current status before trying again."
+            return
+        }
+
+        do {
+            let latest = try await readCurrentTodo(using: api, id: id)
+            await applyCurrentTodo(latest)
+            todoActionNotice = "Server status: " + latest.statusLabel
+        } catch {
+            todoActionNeedsRefresh = true
+            todoActionNotice = "The server accepted the action, but the current status couldn’t be loaded."
+        }
+    }
+
+    @MainActor private func checkTodoLifecycle() async {
+        guard let api, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let latest = try await readCurrentTodo(using: api, id: item.id)
+            await applyCurrentTodo(latest)
+            todoActionNeedsRefresh = false
+            todoActionNotice = "Server status: " + latest.statusLabel
+        } catch {
+            todoActionNotice = "Couldn’t load the current status. Try again."
         }
     }
 
@@ -369,8 +1093,488 @@ struct WorkDetail: View {
     }
 }
 
+private struct TaskFeedbackSection: View {
+    let api: TaskManagerAPI
+    let item: WorkItem
+    let onAcknowledgment: @MainActor () async -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var records: [TaskFeedbackRecord] = []
+    @State private var loaded = false
+    @State private var loading = false
+    @State private var readFailed = false
+    @State private var sending: TaskFeedbackAction?
+    @State private var submissionUnconfirmed = false
+    @State private var confirmingCancel = false
+    @State private var composingNote = false
+    @State private var note = ""
+    @State private var showingAll = false
+
+    private var hasPendingRequest: Bool {
+        records.contains { $0.ackedAt == nil && $0.action != "note" }
+    }
+    private var hasPending: Bool { records.contains { $0.ackedAt == nil } }
+    private var actions: [TaskFeedbackAction] {
+        TaskFeedbackAction.allCases.filter { $0 != .note && $0.isAvailable(for: item.status) }
+    }
+    private var trimmedNote: String { note.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Section {
+            if !actions.isEmpty {
+                Menu {
+                    ForEach(actions, id: \.self) { action in
+                        Button(role: action == .cancel ? .destructive : nil) {
+                            if action == .cancel {
+                                // Let the native menu close before presenting the confirmation.
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    confirmingCancel = true
+                                }
+                            }
+                            else { Task { await send(action) } }
+                        } label: { Label(action.title, systemImage: action.symbol) }
+                    }
+                } label: {
+                    Label("Task actions", systemImage: "slider.horizontal.3")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .disabled(!loaded || sending != nil || hasPendingRequest || submissionUnconfirmed)
+                .accessibilityIdentifier("task-feedback-actions")
+                .alert("Request task cancellation?", isPresented: $confirmingCancel) {
+                    Button("Keep running", role: .cancel) {}
+                    Button("Request cancellation", role: .destructive) { Task { await send(.cancel) } }
+                } message: {
+                    Text("The worker will receive a request to stop “\(item.title)”.")
+                }
+            }
+            Button("Add note", systemImage: "square.and.pencil") { composingNote = true }
+                .disabled(!loaded || sending != nil || submissionUnconfirmed)
+                .accessibilityIdentifier("task-feedback-note")
+                .sheet(isPresented: $composingNote) {
+                    NavigationStack {
+                        Form {
+                            Section {
+                                TextEditor(text: $note)
+                                    .frame(minHeight: 110)
+                                    .accessibilityLabel("Note to the task worker")
+                                    .accessibilityIdentifier("task-feedback-note-editor")
+                            }
+                        }
+                        .navigationTitle("Add task note")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Cancel") { composingNote = false }
+                            }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Send") {
+                                    composingNote = false
+                                    Task { await send(.note) }
+                                }
+                                .disabled(trimmedNote.isEmpty || sending != nil)
+                            }
+                        }
+                    }
+                    .presentationDetents([.medium, .large])
+                }
+            if sending != nil {
+                ProgressView("Sending request…")
+            }
+            if submissionUnconfirmed {
+                Label("Delivery not confirmed. Refresh before sending again.", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+                Button("Check delivery", systemImage: "arrow.clockwise") {
+                    Task { if await refresh() { submissionUnconfirmed = false } }
+                }
+            } else if readFailed {
+                Label("Couldn’t load feedback", systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                Button("Try again") { Task { _ = await refresh() } }
+            } else if !loaded {
+                ProgressView("Loading feedback…")
+            } else if records.isEmpty {
+                Text("No feedback yet").foregroundStyle(.secondary)
+            }
+            ForEach(records.prefix(3)) { record in feedbackRow(record) }
+            if records.count > 3 {
+                DisclosureGroup("Earlier feedback", isExpanded: $showingAll) {
+                    ForEach(records.dropFirst(3)) { record in feedbackRow(record) }
+                }
+            }
+        } header: {
+            Label("Feedback", systemImage: "text.bubble")
+        } footer: {
+            Text("Actions are requests to the task’s worker. Acknowledgment does not guarantee completion.")
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            _ = await refresh()
+            // Keep receipt updates limited to the visible detail, while requests await acknowledgment.
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                if hasPending && sending == nil { _ = await refresh() }
+            }
+        }
+
+    }
+
+    private func feedbackRow(_ record: TaskFeedbackRecord) -> some View {
+        let action = TaskFeedbackAction(rawValue: record.action)
+        let symbol = action?.symbol ?? "text.bubble"
+        let label = action == .note ? "Note" : action?.title ?? record.action
+        return VStack(alignment: .leading, spacing: 5) {
+            Label(label, systemImage: symbol).font(.subheadline.weight(.semibold))
+            if let note = record.note, !note.isEmpty { Text(note).font(.callout).textSelection(.enabled) }
+            HStack(spacing: 6) {
+                Text(record.ackedAt == nil ? "Awaiting acknowledgment" : "Acknowledged")
+                Text(record.ackedAt ?? record.createdAt, format: .dateTime.month().day().hour().minute())
+            }
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 3)
+        .accessibilityIdentifier("task-feedback-record-\(record.id)")
+    }
+
+    @MainActor private func refresh() async -> Bool {
+        guard !loading else { return false }
+        loading = true
+        defer { loading = false }
+        do {
+            async let history = api.taskFeedback(item.id)
+            async let pending = api.taskFeedback(item.id, unacknowledgedOnly: true)
+            let (all, waiting) = try await (history, pending)
+            try Task.checkCancellation()
+            var merged = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            for record in waiting + all { merged[record.id] = record }
+            let newlyAcknowledged = records.contains { $0.ackedAt == nil && merged[$0.id]?.ackedAt != nil }
+            records = merged.values.sorted { $0.id > $1.id }
+            loaded = true
+            readFailed = false
+            if newlyAcknowledged { await onAcknowledgment() }
+            return true
+        } catch {
+            if !Task.isCancelled { readFailed = true }
+            return false
+        }
+    }
+
+    @MainActor private func send(_ action: TaskFeedbackAction) async {
+        guard loaded, sending == nil, !submissionUnconfirmed,
+              action.isAvailable(for: item.status), action == .note || !hasPendingRequest else { return }
+        let text = action == .note ? trimmedNote : ""
+        guard action != .note || !text.isEmpty else { return }
+        sending = action
+        defer { sending = nil }
+        do {
+            let record = try await api.submitTaskFeedback(action, note: text, to: item.id)
+            records.removeAll { $0.id == record.id }
+            records.insert(record, at: 0)
+            if action == .note { note = "" }
+            _ = await refresh()
+        } catch {
+            // Posting feedback is not idempotent. Do not retry blindly on a dropped response.
+            submissionUnconfirmed = true
+        }
+    }
+}
+
+private struct WorkDetailNavigationTitle: ViewModifier {
+    let item: WorkItem
+    let hidden: Bool
+
+    func body(content: Content) -> some View {
+        if hidden { content }
+        else { content.navigationTitle(item.id.kind == .tasks ? "Task Details" : "Todo Details") }
+    }
+}
+
+private struct TodoDiscussionSection: View {
+    let api: TaskManagerAPI
+    let id: WorkItem.ID
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var questions: [TodoQuestion]?
+    @State private var showingQuestionForm = false
+    @State private var question = ""
+    @State private var sending = false
+    @State private var refreshing = false
+    @State private var readFailed = false
+    @State private var deliveryUnconfirmed = false
+    @State private var showPrevious = false
+    @State private var confirmsTidy = false
+    @State private var tidying = false
+    @State private var loadingSummary = false
+    @Binding var summary: TaskManagerAPI.TodoDiscussionSummary?
+    @State private var tidyNotice: String?
+    private var hasAnswers: Bool { questions?.contains { $0.status == "answered" } == true }
+
+    private var questionText: String { question.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        Section {
+            Button("Ask a question", systemImage: "question.bubble") { showingQuestionForm = true }
+                .disabled(sending || deliveryUnconfirmed || questions == nil)
+                .accessibilityIdentifier("todo-ask-question")
+                .sheet(isPresented: $showingQuestionForm) { questionForm }
+            if sending { ProgressView("Sending question…") }
+            if deliveryUnconfirmed {
+                Label("Delivery not confirmed. Check the discussion before sending again.",
+                      systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+                Button("Check discussion") {
+                    Task { if await refresh() { deliveryUnconfirmed = false } }
+                }
+            } else if readFailed {
+                Label("Couldn’t load the discussion", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+                Button("Try again") { Task { _ = await refresh() } }
+            } else if let questions {
+                if questions.isEmpty { Text("No questions yet").foregroundStyle(.secondary) }
+                if questions.count > 3 {
+                    DisclosureGroup("Earlier questions", isExpanded: $showPrevious) {
+                        ForEach(questions.dropLast(3)) { questionRow($0) }
+                    }
+                }
+                ForEach(questions.suffix(3)) { questionRow($0) }
+            } else {
+                ProgressView("Loading discussion…")
+            }
+            if hasAnswers {
+                Button("Tidy discussion", systemImage: "text.badge.checkmark") { confirmsTidy = true }
+                    .disabled(tidying || loadingSummary || sending)
+                    .accessibilityIdentifier("todo-discussion-tidy")
+                Button("Open saved summary", systemImage: "doc.text") { Task { await openSummary() } }
+                    .disabled(tidying || loadingSummary)
+                    .accessibilityIdentifier("todo-discussion-summary-open")
+            }
+            if tidying { ProgressView("Tidying discussion…") }
+            if loadingSummary { ProgressView("Opening summary…") }
+            if let tidyNotice { Text(tidyNotice).font(.footnote).foregroundStyle(.secondary) }
+        } header: {
+            Label("Discussion", systemImage: "bubble.left.and.bubble.right")
+        }
+        .confirmationDialog("Tidy answered questions?", isPresented: $confirmsTidy, titleVisibility: .visible) {
+            Button("Generate summary") { Task { await tidyDiscussion() } }
+        } message: {
+            Text("The server uses its configured model and may incur costs. It replaces the saved discussion summary without changing your questions.")
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            _ = await refresh()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                if sending == false && questions?.contains(where: \.pending) == true {
+                    _ = await refresh()
+                }
+            }
+        }
+    }
+
+    @MainActor private func tidyDiscussion() async {
+        guard hasAnswers, !tidying, !loadingSummary, !sending else { return }
+        tidying = true
+        tidyNotice = nil
+        defer { tidying = false }
+        do {
+            try await api.tidyTodoDiscussion(id)
+            await openSummary(generated: true)
+        } catch {
+            tidyNotice = "The server didn’t confirm the new summary. Check the saved summary before trying again."
+        }
+    }
+
+    @MainActor private func openSummary(generated: Bool = false) async {
+        guard !loadingSummary, !tidying || generated else { return }
+        loadingSummary = true
+        tidyNotice = nil
+        defer { loadingSummary = false }
+        do {
+            summary = try await api.todoDiscussionSummary(id)
+        } catch TaskManagerAPI.Failure.http(404) {
+            tidyNotice = generated ? "Summary generated, but the file could not be opened." : "No saved summary yet."
+        } catch {
+            tidyNotice = generated ? "Summary generated, but the file could not be opened." : "Couldn’t open the saved summary."
+        }
+    }
+
+    private func questionRow(_ row: TodoQuestion) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(row.question).font(.subheadline.weight(.semibold))
+            Text(row.displayStatus).font(.caption).foregroundStyle(.secondary)
+            if let answer = row.answer, !answer.isEmpty {
+                ChatMarkdown(source: answer).equatable()
+            }
+        }
+        .padding(.vertical, 4)
+        .accessibilityIdentifier("todo-question-\(row.id)")
+    }
+
+    private var questionForm: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Your question", text: $question, axis: .vertical)
+                        .lineLimit(4...10)
+                        .accessibilityIdentifier("todo-question-input")
+                } footer: {
+                    Text("The todo’s agent answers when it next processes this question.")
+                }
+            }
+            .navigationTitle("Ask a question")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { showingQuestionForm = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Ask") {
+                        showingQuestionForm = false
+                        Task { await submit() }
+                    }
+                    .disabled(!(1...5000).contains(questionText.unicodeScalars.count))
+                    .accessibilityIdentifier("todo-question-send")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    @MainActor private func refresh() async -> Bool {
+        guard !refreshing else { return false }
+        refreshing = true
+        defer { refreshing = false }
+        do {
+            let rows = try await api.todoQuestions(id)
+            try Task.checkCancellation()
+            guard !sending else { return false }
+            questions = rows
+            readFailed = false
+            return true
+        } catch {
+            if !Task.isCancelled { readFailed = true }
+            return false
+        }
+    }
+
+    @MainActor private func submit() async {
+        let text = questionText
+        guard !sending, !deliveryUnconfirmed, (1...5000).contains(text.unicodeScalars.count) else { return }
+        sending = true
+        defer { sending = false }
+        do {
+            let row = try await api.askTodoQuestion(text, in: id)
+            questions = (questions ?? []).filter { $0.id != row.id } + [row]
+            question = ""
+        } catch {
+            deliveryUnconfirmed = true
+        }
+    }
+}
+
+private struct TodoConcurrencyView: View {
+    let api: TaskManagerAPI
+    @Environment(\.dismiss) private var dismiss
+    @State private var current: Int?
+    @State private var draft = 1
+    @State private var loading = false
+    @State private var saving = false
+    @State private var error: String?
+    @State private var showConfirmation = false
+    private let limits = TaskManagerAPI.todoConcurrencyRange
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if let applied = current {
+                        LabeledContent("Current limit", value: applied.formatted())
+                            .accessibilityIdentifier("todo-concurrency-current")
+                        if !limits.contains(applied) && draft == applied {
+                            Button("Set to \(limits.upperBound)") { draft = limits.upperBound }
+                                .accessibilityIdentifier("todo-concurrency-replace")
+                        } else {
+                            Stepper(value: $draft, in: limits) {
+                                LabeledContent("New limit", value: draft.formatted())
+                            }
+                            .accessibilityIdentifier("todo-concurrency-stepper")
+                        }
+                    } else if error == nil {
+                        ProgressView("Loading Todo settings…")
+                    }
+                    if let message = error {
+                        Text(message).foregroundStyle(.secondary)
+                        Button("Reload settings") { Task { await load() } }
+                    }
+                } header: {
+                    Text("Worker concurrency")
+                } footer: {
+                    Text("This limit applies to the whole server, including other devices. It controls how many todos the worker can process at once.")
+                }
+            }
+            .disabled(loading || saving)
+            .navigationTitle("Todo Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }.disabled(saving)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { showConfirmation = true }
+                        .disabled(saving || loading || current == nil || draft == current || !limits.contains(draft))
+                        .accessibilityIdentifier("todo-concurrency-save")
+                }
+            }
+            .alert("Change server concurrency?", isPresented: $showConfirmation) {
+                Button("Cancel", role: .cancel) {}
+                Button("Apply") { Task { await save() } }
+            } message: {
+                Text("Allow the server to process up to \(draft) todos at once.")
+            }
+            .interactiveDismissDisabled(saving)
+            .task { await load() }
+        }
+    }
+
+    @MainActor private func load() async {
+        guard !loading, !saving else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let value = try await api.todoConcurrency()
+            current = value
+            draft = value
+            error = nil
+        } catch {
+            if !Task.isCancelled { self.error = "Couldn’t load the server’s Todo settings." }
+        }
+    }
+
+    @MainActor private func save() async {
+        guard !loading, !saving, let original = current, draft != original else { return }
+        saving = true
+        defer { saving = false }
+        let requested = draft
+        do {
+            let latest = try await api.todoConcurrency()
+            guard latest == original else {
+                current = latest
+                draft = latest
+                error = "The limit changed on the server. Review the current value and try again."
+                return
+            }
+            let actual = try await api.saveTodoConcurrency(requested)
+            current = actual
+            draft = actual
+            error = actual == requested ? nil : "The server returned a different limit."
+        } catch {
+            self.error = "The change wasn’t confirmed. Reload settings before trying again."
+            current = nil
+        }
+    }
+}
+
 private struct NewTodoView: View {
     let isDemo: Bool
+    var editing = false
     @Binding var draft: TodoDraft
     let save: @MainActor (TodoDraft) async throws -> Void
 
@@ -395,7 +1599,9 @@ private struct NewTodoView: View {
                 } header: {
                     Text("Brief")
                 } footer: {
-                    if !isDemo {
+                    if editing {
+                        Text("Saving updates the brief for the next worker step. It doesn’t resume a paused todo.")
+                    } else if !isDemo {
                         Text("Creating a todo queues it for the server’s workers and may use its configured model budget.")
                     }
                 }
@@ -404,7 +1610,7 @@ private struct NewTodoView: View {
                 }
             }
             .disabled(saving)
-            .navigationTitle("New Todo")
+            .navigationTitle(editing ? "Edit Todo" : "New Todo")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
@@ -412,10 +1618,9 @@ private struct NewTodoView: View {
                         dismiss()
                     }.disabled(saving)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Create") { Task { await submit() } }
-                        .disabled(saving || title.isEmpty || title.unicodeScalars.count > 300)
-                }
+            }
+            .pagePrimaryAction(editing ? "Save" : "Create", enabled: !saving && !title.isEmpty && title.unicodeScalars.count <= 300) {
+                Task { await submit() }
             }
             .interactiveDismissDisabled(saving)
         }

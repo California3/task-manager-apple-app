@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import ImageIO
 
 final class WorkspaceFlowTests: XCTestCase {
     @MainActor
@@ -18,13 +19,22 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false) throws -> XCUIApplication {
+    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("The HTTPS peer runs on the simulator host.")
         #else
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
-        if !login { app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString }
+        if !login { app.launchEnvironment["TM_UI_FIXTURE"] = fixture }
+        if let port = fixturePort ?? ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init) {
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
+        }
+        if !login, ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        }
+        if attachmentFixture { app.launchEnvironment["TM_UI_ATTACHMENT_FIXTURE"] = "1" }
+        if sid == "scroll-stress" { app.launchEnvironment["TM_UI_TRANSCRIPT_EXTENT"] = "1" }
+        if duoBook { app.launchEnvironment["TM_UI_DUO_BOOK"] = "1" }
         XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
         app.launch()
         addTeardownBlock { @MainActor in
@@ -36,34 +46,58 @@ final class WorkspaceFlowTests: XCTestCase {
             self.capture("Screen at failure")
         }
         if landscape {
-            waitUntil("The iPad window must be landscape.") { app.frame.width > app.frame.height }
+            waitUntil("The test window must be landscape.") {
+                let window = app.windows.firstMatch.frame
+                return window.width > window.height
+            }
         }
         if !login {
-            enterChat(sid, in: app)
+            enterChat(sid, in: app, needsLive: needsLive)
             return app
         }
         let address = app.textFields["Server URL"]
         XCTAssertTrue(address.waitForExistence(timeout: 8))
         address.tap()
-        address.typeText("https://127.0.0.1:18443/test-" + UUID().uuidString.prefix(8).lowercased())
-        let token = app.secureTextFields["Optional access token"]
-        token.tap()
-        token.typeText("simulator-only")
+        let fixturePath = includeSyntheticToken ? "test-relaunch-" : "test-relaunch-no-token-"
+        address.typeText("https://127.0.0.1:18443/" + fixturePath + UUID().uuidString.prefix(8).lowercased())
+        if includeSyntheticToken {
+            let token = app.secureTextFields["Optional access token"]
+            token.tap()
+            token.typeText("simulator-only")
+        }
         let connect = app.buttons["Connect"]
         if !connect.isHittable { app.swipeUp() }
         connect.tap()
-        enterChat(sid, in: app)
+        enterChat(sid, in: app, needsLive: needsLive)
         return app
         #endif
     }
 
     @MainActor
-    private func enterChat(_ sid: String, in app: XCUIApplication) {
+    private func backFromSessionDetails(in app: XCUIApplication) {
+        let page = app.navigationBars.matching(
+            NSPredicate(format: "identifier IN %@", ["Details", "Memory", "Timelines", "Report"])
+        ).firstMatch
+        XCTAssertTrue(page.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["Done"].exists, "Session details are a navigation page, not a sheet.")
+        // On Duo the system puts Back in a separate right-hand glass
+        // toolbar, outside the navigation bar's accessibility hierarchy.
+        let railBack = app.buttons["BackButton"]
+        let back = railBack.exists ? railBack : page.buttons.firstMatch
+        XCTAssertTrue(back.exists, app.debugDescription)
+        back.tap()
+        XCTAssertTrue(app.buttons["fixed-chat-title"].waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    private func enterChat(_ sid: String, in app: XCUIApplication, needsLive: Bool = true) {
         let row = app.buttons["chat-session-" + sid]
+        let all = app.buttons["chat-scope-all"]
         let declineSave = app.sheets["Save Password?"].buttons["Not Now"]
         let connectionError = app.staticTexts["server-connection-error"]
-        let actions = app.buttons["Conversation actions"]
-        let deadline = Date.now.addingTimeInterval(90)
+        let actions = app.textViews["chat-composer"]
+        let deadline = Date.now.addingTimeInterval(65)
+        let list = app.descendants(matching: .any).matching(identifier: "chat-session-list").firstMatch
         // On a cold simulator the list can appear before the system's password sheet.
         repeat {
             if declineSave.exists, declineSave.isHittable {
@@ -73,12 +107,21 @@ final class WorkspaceFlowTests: XCTestCase {
                 return
             } else if row.waitForExistence(timeout: 2), row.isHittable {
                 row.tap()
+                if sid.hasPrefix("paused"), app.buttons["chat-resume"].waitForExistence(timeout: 3) { return }
+                if sid == "pi-question", app.buttons["fixed-chat-title"].waitForExistence(timeout: 3) { return }
                 if actions.waitForExistence(timeout: 3) {
+                    guard needsLive else { return }
                     let live = app.descendants(matching: .any)
                         .matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
                     XCTAssertTrue(live.waitForExistence(timeout: 15), "The chat opened without a live reply channel.")
                     return
                 }
+            } else if list.exists && list.isHittable && list.frame.width > 40 {
+                list.swipeUp(velocity: .slow)
+            } else if all.exists && all.isHittable && !app.navigationBars["All Chats"].exists {
+                all.tap()
+            } else if app.navigationBars["All Chats"].exists {
+                app.swipeUp(velocity: .slow)
             }
         } while Date.now < deadline
         XCTFail("Could not enter chat \(sid). Row exists: \(row.exists), hittable: \(row.exists && row.isHittable).")
@@ -86,9 +129,10 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     private func openControls(_ app: XCUIApplication) {
-        app.buttons["Conversation actions"].tap()
-        app.buttons["Session information"].tap()
-        XCTAssertTrue(app.navigationBars["Session information"].waitForExistence(timeout: 8))
+        let settings = app.buttons["composer-settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 8))
+        settings.tap()
+        XCTAssertTrue(app.buttons["Details"].waitForExistence(timeout: 8))
     }
 
     @MainActor
@@ -131,6 +175,154 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testSendAfterRelaunchWithKeyboardInPortrait() throws {
+        try checkSendingAcrossRelaunch(landscape: false)
+    }
+
+    @MainActor
+    func testWideIPadSideTabsStayOutsideChat() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires a simulator loopback fixture")
+        #else
+        try XCTSkipIf(UIDevice.current.userInterfaceIdiom != .pad, "Requires a wide iPad window.")
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18475"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        XCUIDevice.shared.orientation = .landscapeLeft
+        app.launch()
+        let rail = app.descendants(matching: .any)["workspace-side-tab-rail"].firstMatch
+        XCTAssertTrue(rail.waitForExistence(timeout: 12))
+        enterChat("sample", in: app, needsLive: false)
+        let title = app.buttons["fixed-chat-title"].firstMatch
+        let composer = app.textViews["chat-composer"].firstMatch
+        XCTAssertTrue(title.isHittable)
+        XCTAssertTrue(composer.isHittable)
+        XCTAssertLessThanOrEqual(title.frame.maxX, rail.frame.minX + 1)
+        XCTAssertLessThanOrEqual(composer.frame.maxX, rail.frame.minX + 1)
+        XCTAssertFalse(app.buttons.allElementsBoundByIndex.contains { $0.label == "More" && $0.identifier != "workspace-side-tab-more" && $0.isHittable })
+        capture("Right side tab rail outside the Chats content")
+        let more = app.buttons["workspace-side-tab-more"].firstMatch
+        XCTAssertTrue(more.isHittable)
+        more.tap()
+        XCTAssertTrue(app.buttons["more-module-settings"].firstMatch.waitForExistence(timeout: 10))
+        let modules = app.descendants(matching: .any)["more-modules-grid"].firstMatch
+        let todos = app.buttons["more-module-todos"].firstMatch
+        let search = app.buttons["more-search"].firstMatch
+        XCTAssertTrue(search.isHittable)
+        XCTAssertLessThan(todos.frame.minX - modules.frame.minX, 40, "Use the leading edge, like Duo.")
+        XCTAssertEqual(todos.frame.minX, search.frame.minX, accuracy: 4)
+        XCTAssertGreaterThan(search.frame.midY, modules.frame.midY)
+        XCTAssertLessThanOrEqual(search.frame.maxX, rail.frame.minX + 1)
+        capture("Wide More with a leading grid and bottom search")
+        let window = app.windows.firstMatch
+        let morePixels = try paneSurfaceSamples(in: window, x: [0.89, 0.98])
+        let mail = app.buttons["more-module-mails"].firstMatch
+        XCTAssertTrue(mail.isHittable)
+        mail.tap()
+        let message = app.buttons["mail-message-fixture:41:6"].firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 12))
+        message.tap()
+        XCTAssertTrue(app.staticTexts["mail-message-subject"].firstMatch.waitForExistence(timeout: 12))
+        let mailPixels = try paneSurfaceSamples(in: window, x: [0.89, 0.98])
+        XCTAssertEqual(mailPixels[0], mailPixels[1], accuracy: 3, "Mail must continue its reading color underneath the rail.")
+        XCTAssertEqual(morePixels[0], morePixels[1], accuracy: 3, "More must share its own grouped background with the rail.")
+        XCTAssertGreaterThan(mailPixels[1] - morePixels[1], 5, "The rail must follow the active module, not the More tab's default.")
+        capture("Mail reader with background extended under the right rail")
+        app.buttons["workspace-side-tab-tasks"].firstMatch.tap()
+        let empty = app.staticTexts["Select a task"].firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 12))
+        let task = app.buttons["workspace-item-job-working"].firstMatch
+        XCTAssertTrue(task.waitForExistence(timeout: 10))
+        let taskPixels = try paneSurfaceSamples(in: window, x: [0.005, 0.89, 0.98])
+        for pixel in taskPixels {
+            XCTAssertEqual(pixel, morePixels[0], accuracy: 3)
+            XCTAssertGreaterThan(pixel, 238, "Use the Duo light grouped palette, not the darker Mac gray.")
+        }
+        capture("Wide Tasks with a matched directory, detail, and side rail")
+        task.tap()
+        XCTAssertTrue(app.staticTexts["Fixture newest log"].firstMatch.waitForExistence(timeout: 12))
+        capture("Wide Tasks selected detail with matching canvas")
+        app.buttons["workspace-side-tab-chats"].firstMatch.tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        #endif
+    }
+
+    @MainActor
+    private func paneSurfaceSamples(in window: XCUIElement, x positions: [CGFloat]) throws -> [Double] {
+        let image = window.screenshot().image
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        return try positions.map { x in
+            let point = CGPoint(x: image.size.width * x, y: image.size.height * 0.72)
+            let pixel = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format)
+                .image { _ in image.draw(at: CGPoint(x: -point.x, y: -point.y)) }.cgImage)
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1,
+                bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let rgb = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+            return (Double(rgb[0]) + Double(rgb[1]) + Double(rgb[2])) / 3
+        }
+    }
+
+    @MainActor
+    func testSendAfterRelaunchWithKeyboardOnIPadLandscape() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad landscape coverage") }
+        try checkSendingAcrossRelaunch(landscape: true)
+    }
+
+    @MainActor
+    func testSendAfterRestoringSavedServerOnIPad() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad saved-server coverage") }
+        try checkSendingAcrossRelaunch(landscape: false, savedServer: true)
+    }
+
+    @MainActor
+    private func checkSendingAcrossRelaunch(landscape: Bool, savedServer: Bool = false) throws {
+        let fixture = landscape ? "00000000-0000-4000-8000-000000000098" : "00000000-0000-4000-8000-000000000097"
+        // The same local HTTPS fixture works without a token; entering an
+        // optional password triggers a separate system save-password workflow.
+        let app = try openChat(login: savedServer, landscape: landscape, fixture: fixture,
+                               needsLive: false, includeSyntheticToken: !savedServer)
+        let composer = app.textViews["chat-composer"]
+
+        func sendAndVerify(_ text: String, stage: String) {
+            focusAfterLogin(composer, in: app)
+            composer.typeText(text)
+            let send = app.buttons["chat-send"]
+            waitUntil("The ordinary Send button must be enabled and hittable: " + stage) {
+                composer.value as? String == text && send.exists && send.isHittable && send.isEnabled
+            }
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists {
+                XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY,
+                                         "Send must sit above the keyboard: " + stage)
+            }
+            capture("Before send: " + stage)
+            send.tap()
+            // One tap only. A local echo distinguishes an ignored tap from
+            // an accepted tap whose network request or reply is still pending.
+            let user = chatRows(app, containing: text).matching(NSPredicate(format: "label CONTAINS %@", "You"))
+            XCTAssertTrue(user.firstMatch.waitForExistence(timeout: 5), "No local echo: " + stage)
+            waitForValue("", in: composer)
+            let reply = chatRows(app, containing: "Received " + text)
+            XCTAssertTrue(reply.firstMatch.waitForExistence(timeout: 15), "No server echo: " + stage)
+            XCTAssertEqual(reply.count, 1, "Duplicate reply: " + stage)
+        }
+        let first = "Check " + UUID().uuidString.prefix(8)
+        sendAndVerify(first, stage: "fresh connection")
+        app.terminate()
+        if savedServer { app.launchArguments = [] }
+        app.launch()
+        enterChat("sample", in: app, needsLive: false)
+        XCTAssertTrue(chatRows(app, containing: "Received " + first).firstMatch.waitForExistence(timeout: 8))
+        sendAndVerify("Restored " + UUID().uuidString.prefix(8), stage: "after relaunch")
+    }
+
+    @MainActor
     private func focusAfterLogin(_ composer: XCUIElement, in app: XCUIApplication) {
         let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         let keyboard = app.keyboards.firstMatch
@@ -148,6 +340,18 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    private func chooseExtendedContext(in app: XCUIApplication) {
+        let context = app.buttons["model-browser-context"].firstMatch
+        XCTAssertTrue(context.waitForExistence(timeout: 8))
+        XCTAssertTrue(context.isEnabled)
+        context.tap()
+        let extended = app.buttons["1M tokens"].firstMatch
+        XCTAssertTrue(extended.waitForExistence(timeout: 8), app.debugDescription)
+        extended.tap()
+        waitForValue("1M", in: context)
+    }
+
+    @MainActor
     func testModelUsageAndCompactPreserveDraft() throws {
         let app = try openChat()
         let composer = app.descendants(matching: .any).matching(identifier: "chat-composer").firstMatch
@@ -158,13 +362,9 @@ final class WorkspaceFlowTests: XCTestCase {
         let picker = app.buttons["session-model-picker"]
         XCTAssertTrue(picker.waitForExistence(timeout: 12))
         picker.tap()
-        app.buttons["Harbor"].tap()
-        let contextRow = app.switches["session-model-1m"]
-        let innerSwitch = contextRow.switches.firstMatch
-        let contextSwitch = innerSwitch.exists ? innerSwitch : contextRow
-        XCTAssertTrue(contextSwitch.isEnabled)
-        contextSwitch.tap()
-        waitForValue("1", in: contextSwitch)
+        app.buttons["model-browser-choice-harbor"].tap()
+        chooseExtendedContext(in: app)
+        app.buttons["model-browser-use"].tap()
         app.buttons["session-model-apply"].tap()
         app.buttons["Confirm model change"].tap()
         let current = app.descendants(matching: .any).matching(identifier: "session-model-current").firstMatch
@@ -176,10 +376,89 @@ final class WorkspaceFlowTests: XCTestCase {
         for _ in 0..<3 where !compact.isHittable { app.swipeDown() }
         compact.tap()
         app.buttons["Request compact"].tap()
-        for _ in 0..<3 where !percent.isHittable { app.swipeUp() }
+        // Usage can temporarily leave the accessibility tree as the list reloads.
+        // The percent is text, so read its value instead of asking for a hit point.
+        app.swipeUp()
+        XCTAssertTrue(percent.waitForExistence(timeout: 12))
         waitForValue(0.05.formatted(.percent), in: percent)
-        app.buttons["Done"].tap()
+        backFromSessionDetails(in: app)
         XCTAssertEqual(composer.value as? String, "Keep this draft")
+    }
+
+    @MainActor
+    func testSharedModelBrowserSearchFavoritesAndCancel() throws {
+        let app = try openChat()
+        openControls(app)
+        let entry = app.buttons["session-model-picker"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+
+        let search = app.searchFields["model-browser-search"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 8), app.debugDescription)
+        let provenance = app.buttons["model-browser-default"].firstMatch
+        XCTAssertTrue(provenance.label.contains("Fixture runner settings")
+                      || app.staticTexts["Source: Fixture runner settings"].exists)
+        let star = app.buttons["model-browser-star-harbor"].firstMatch
+        XCTAssertTrue(star.waitForExistence(timeout: 6))
+        let alreadyFavorite = star.label == "Remove favorite"
+        if !alreadyFavorite { star.tap() }
+        let favorites = app.buttons["Favorites"].firstMatch
+        XCTAssertTrue(favorites.waitForExistence(timeout: 5))
+        favorites.tap()
+        XCTAssertTrue(app.buttons["model-browser-favorite-harbor"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["model-browser-default"].exists)
+        capture("Session Model favorites")
+        app.buttons["All Models"].firstMatch.tap()
+        capture("Session Model catalog")
+
+        search.tap()
+        search.typeText("Harb")
+        XCTAssertFalse(app.buttons["model-browser-choice-orbit"].exists)
+        XCTAssertTrue(app.buttons["model-browser-choice-harbor"].exists)
+        app.buttons["model-browser-choice-harbor"].firstMatch.tap()
+        app.buttons["model-browser-close"].firstMatch.tap()
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["session-model-apply"].isEnabled, "Closing the browser must not stage an edit")
+
+        entry.tap()
+        let starred = app.buttons["model-browser-star-harbor"].firstMatch
+        XCTAssertTrue(starred.waitForExistence(timeout: 6))
+        XCTAssertEqual(starred.label, "Remove favorite")
+        if !alreadyFavorite { starred.tap() }
+        app.buttons["model-browser-close"].firstMatch.tap()
+    }
+
+    @MainActor
+    func testModelBrowserWideInspectorTracksSelection() throws {
+        let app = try openChat(landscape: true)
+        let window = app.windows.firstMatch
+        guard window.frame.width >= 900 else { throw XCTSkip("Use a wide landscape simulator.") }
+        openControls(app)
+        let entry = app.buttons["session-model-picker"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        let search = app.searchFields["model-browser-search"].firstMatch
+        let details = app.staticTexts["model-browser-inspector-title"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 8))
+        XCTAssertTrue(details.waitForExistence(timeout: 8))
+        let harbor = app.buttons["model-browser-choice-harbor"].firstMatch
+        XCTAssertTrue(harbor.waitForExistence(timeout: 8))
+        harbor.tap()
+        waitUntil("The inspector updates without leaving the catalog.") { details.label == "Harbor" }
+        XCTAssertGreaterThan(details.frame.minX, search.frame.maxX)
+        let apply = app.buttons["model-browser-use"].firstMatch
+        XCTAssertTrue(apply.isHittable)
+        XCTAssertGreaterThan(apply.frame.midX, harbor.frame.midX)
+        let contexts = app.segmentedControls["model-browser-context-segments"].firstMatch
+        let standard = contexts.buttons["Standard"].firstMatch
+        let extended = contexts.buttons["1M"].firstMatch
+        XCTAssertTrue(extended.waitForExistence(timeout: 8))
+        XCTAssertTrue(standard.isSelected)
+        extended.tap()
+        waitUntil("The extended context is selected in the inspector.") { extended.isSelected }
+        capture("Session Model landscape context")
+        app.buttons["model-browser-close"].firstMatch.tap()
+        XCTAssertFalse(app.buttons["session-model-apply"].firstMatch.isEnabled)
     }
 
     @MainActor
@@ -189,8 +468,14 @@ final class WorkspaceFlowTests: XCTestCase {
         let compact = app.buttons["session-compact"]
         XCTAssertTrue(compact.waitForExistence(timeout: 12))
         XCTAssertFalse(compact.isEnabled)
-        XCTAssertFalse(app.switches["session-model-1m"].isEnabled)
         XCTAssertFalse(app.buttons["session-model-picker"].isEnabled)
+    }
+
+    @MainActor
+    private func openPinnedMessages(in app: XCUIApplication) {
+        let shortcut = app.buttons["composer-pins"]
+        XCTAssertTrue(shortcut.waitForExistence(timeout: 8))
+        shortcut.tap()
     }
 
     @MainActor
@@ -200,11 +485,10 @@ final class WorkspaceFlowTests: XCTestCase {
             NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chat-turn-", "Ready for a message")
         ).firstMatch
         turn.press(forDuration: 1)
-        app.buttons["Pin message"].tap()
+        app.buttons["Pin"].tap()
         let marked = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Pinned"), object: turn)
         XCTAssertEqual(XCTWaiter.wait(for: [marked], timeout: 10), .completed)
-        app.buttons["Conversation actions"].tap()
-        app.buttons["Pinned messages"].tap()
+        openPinnedMessages(in: app)
         XCTAssertTrue(app.staticTexts["Ready for a message"].waitForExistence(timeout: 10))
         let older = app.staticTexts["Archived checkpoint"]
         XCTAssertTrue(older.waitForExistence(timeout: 8))
@@ -215,33 +499,180 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(original.waitForExistence(timeout: 12))
         XCTAssertTrue(original.isHittable)
         original.press(forDuration: 1)
-        app.buttons["Unpin message"].tap()
-        app.buttons["Conversation actions"].tap()
-        app.buttons["Pinned messages"].tap()
+        app.buttons["Unpin"].tap()
+        openPinnedMessages(in: app)
         XCTAssertTrue(app.staticTexts["Ready for a message"].waitForExistence(timeout: 10))
-        XCTAssertFalse(older.exists)
+        XCTAssertTrue(app.buttons["reveal-pin-archived-checkpoint"].waitForNonExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testConversationActionsDoNotDuplicateSessionTools() throws {
+        let app = try openChat()
+        let workers = app.buttons["composer-workers"]
+        let pinned = app.buttons["composer-pins"]
+        XCTAssertTrue(workers.waitForExistence(timeout: 10))
+        XCTAssertTrue(pinned.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["composer-tools"].exists)
+        let settings = app.buttons["composer-settings"]
+        let fork = app.buttons["composer-fork"]
+        XCTAssertTrue(settings.exists && fork.exists)
+        XCTAssertEqual(settings.frame.midY, fork.frame.midY, accuracy: 2)
+        XCTAssertLessThan(settings.frame.midX, fork.frame.midX)
+        let menu = app.buttons["Conversation actions"]
+        XCTAssertEqual(app.buttons.matching(identifier: "Conversation actions").count, 1)
+        menu.tap()
+        let copy = app.buttons["Copy session title"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        for title in ["Memory", "Timeline", "Report", "Session settings", "Fork conversation", "Session activity", "Pinned messages"] {
+            XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label == %@ AND NOT (identifier BEGINSWITH 'composer-')", title)).firstMatch.exists)
+        }
+        copy.tap()
+        app.buttons["fixed-chat-title"].tap()
+        XCTAssertTrue(app.buttons["Memory"].waitForExistence(timeout: 5))
+        backFromSessionDetails(in: app)
+        XCTAssertTrue(app.buttons["Memory"].waitForNonExistence(timeout: 5))
+        capture("Duo — glass input with settings and fork")
+        fork.tap()
+        let createFork = app.buttons["Create fork"]
+        XCTAssertTrue(createFork.waitForExistence(timeout: 8), "The button opens a confirmation without creating a fork.")
+    }
+
+    @MainActor
+    func testPinnedMessageLookupUsesOneCompactStatusRow() throws {
+        let app = try openChat(fixture: "00000000-0000-4000-8000-000000000002")
+        openPinnedMessages(in: app)
+        let pin = app.buttons["reveal-pin-archived-checkpoint"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 8))
+        pin.tap()
+        let status = app.staticTexts["chat-reveal-status"]
+        let cancel = app.buttons["chat-reveal-cancel"]
+        XCTAssertTrue(status.waitForExistence(timeout: 8))
+        XCTAssertTrue(cancel.exists)
+        XCTAssertEqual(status.frame.midY, cancel.frame.midY, accuracy: 3)
+        XCTAssertLessThan(status.frame.maxX, cancel.frame.minX)
+        let editor = app.textViews["chat-composer"]
+        XCTAssertLessThan(cancel.frame.midY, editor.frame.minY)
+        capture("Duo — finding a pinned message")
+        cancel.tap()
+        XCTAssertTrue(status.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(editor.isHittable)
+    }
+
+    @MainActor
+    func testSendingCancelsOutstandingArchiveLookup() throws {
+        let app = try openChat(fixture: "00000000-0000-4000-8000-000000000002")
+        openPinnedMessages(in: app)
+        let pin = app.buttons["reveal-pin-archived-checkpoint"]
+        XCTAssertTrue(pin.waitForExistence(timeout: 5))
+        pin.tap()
+        let status = app.staticTexts["chat-reveal-status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        let editor = app.textViews["chat-composer"]
+        let message = "interrupt lookup " + UUID().uuidString.prefix(6)
+        editor.tap()
+        editor.typeText(message)
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(status.waitForNonExistence(timeout: 2))
+        let reply = chatRows(app, containing: "Received " + message).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.isHittable)
+        XCTAssertFalse(chatRows(app, containing: "Archived checkpoint").firstMatch.exists)
+    }
+
+    @MainActor
+    func testWorkerAndWatcherBadgesMatchWeb() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000095", needsLive: false)
+        let workers = app.buttons["composer-workers"]
+        let watchers = app.buttons["composer-watchers"]
+        waitUntil("The Workers badge combines three categories.") { workers.exists && badgeCount(of: workers) == 3 }
+        waitUntil("The Watchers badge counts the timer and two current trackers.") { watchers.exists && badgeCount(of: watchers) == 3 }
+        capture("Workers and Watchers counts")
+        watchers.tap()
+        XCTAssertTrue(app.staticTexts["Check sample notes"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Track external notes"].exists)
+        XCTAssertTrue(app.staticTexts["Await completion notification"].exists)
+        XCTAssertFalse(app.staticTexts["Stale tracker"].exists)
+        XCTAssertFalse(app.staticTexts["Inactive tracker"].exists)
+        app.buttons["Done"].tap()
+        XCTAssertTrue(workers.waitForExistence(timeout: 8))
+        workers.tap()
+        func activityRow(_ title: String) -> XCUIElement {
+            app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+        }
+        let activeWorker = activityRow("Running sample worker")
+        let priorWorker = activityRow("Review draft")
+        XCTAssertTrue(activeWorker.waitForExistence(timeout: 8))
+        XCTAssertTrue(priorWorker.exists)
+        XCTAssertLessThan(activeWorker.frame.minY, priorWorker.frame.minY)
+        let activeNative = activityRow("Check note links")
+        let priorNative = activityRow("Finished link check")
+        if !priorNative.isHittable { app.swipeUp() }
+        XCTAssertTrue(activeNative.waitForExistence(timeout: 8))
+        XCTAssertTrue(priorNative.exists)
+        XCTAssertLessThan(activeNative.frame.minY, priorNative.frame.minY)
     }
 
     @MainActor
     func testInspectSessionActivity() throws {
-        let app = try openChat()
-        app.buttons["Conversation actions"].tap()
-        app.buttons["Session activity"].tap()
+        let app = try openChat(fixture: "00000000-0000-4000-8000-000000000096", needsLive: false)
+        let workers = app.buttons["composer-workers"]
+        waitUntil("Older servers can derive Native and Background counts from the activity endpoints.") {
+            workers.exists && badgeCount(of: workers) == 2
+        }
+        workers.tap()
         func openRow(_ title: String) {
             let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
             XCTAssertTrue(row.waitForExistence(timeout: 10))
             if !row.isHittable { app.swipeUp() }
             row.tap()
         }
+        func backToActivity() {
+            let workerBack = app.buttons["worker-back-to-activity"]
+            if workerBack.exists && workerBack.isHittable {
+                workerBack.tap()
+                return
+            }
+            let navBack = app.navigationBars.buttons["Session activity"].firstMatch
+            let railBacks = app.buttons.matching(identifier: "BackButton")
+            let back = navBack.exists && navBack.isHittable ? navBack
+                : (railBacks.allElementsBoundByIndex.last(where: { $0.isHittable }) ?? railBacks.firstMatch)
+            XCTAssertTrue(back.waitForExistence(timeout: 8))
+            back.tap()
+        }
         openRow("Review draft")
+        let tabs = app.segmentedControls["worker-workspace-tabs"]
+        XCTAssertTrue(tabs.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.navigationBars["Subagent"].exists)
         XCTAssertTrue(app.staticTexts["Two notes reviewed"].waitForExistence(timeout: 8))
-        app.navigationBars.buttons["Session activity"].tap()
+        let prompt = app.descendants(matching: .any)["message-fork-prompt"].firstMatch
+        let send = app.buttons["message-fork-send"]
+        XCTAssertTrue(prompt.exists)
+        XCTAssertTrue(send.exists)
+        XCTAssertFalse(send.isEnabled)
+        XCTAssertEqual(app.buttons.matching(identifier: "message-fork-send").count, 1)
+        XCTAssertGreaterThanOrEqual(app.windows.firstMatch.frame.maxY - send.frame.maxY, 12)
+        XCTAssertEqual(send.frame.width, 44, accuracy: 1)
+        capture("Subagent composer with matching surface")
+        tabs.buttons["Model"].tap()
+        XCTAssertTrue(app.staticTexts["Current model"].waitForExistence(timeout: 8))
+        XCTAssertFalse(send.exists)
+        tabs.buttons["Info"].tap()
+        XCTAssertTrue(app.staticTexts["Worker"].waitForExistence(timeout: 8))
+        tabs.buttons["Chat"].tap()
+        XCTAssertTrue(app.staticTexts["Two notes reviewed"].waitForExistence(timeout: 8))
+        backToActivity()
         openRow("Index sample notes")
         let log = app.staticTexts["Indexed two notes"]
         if !log.isHittable { app.swipeUp() }
         XCTAssertTrue(log.waitForExistence(timeout: 8))
-        app.navigationBars.buttons["Session activity"].tap()
+        backToActivity()
         openRow("Check note links")
+        let title = app.staticTexts["native-task-detail-title"].firstMatch
+        let status = app.descendants(matching: .any)["native-task-detail-status"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertTrue(status.exists)
+        XCTAssertGreaterThanOrEqual(status.frame.minY - title.frame.maxY, 12)
         XCTAssertTrue(app.staticTexts["Both links resolved."].waitForExistence(timeout: 8))
         XCTAssertTrue(app.staticTexts["Showing partial output"].exists)
     }
@@ -257,6 +688,54 @@ final class WorkspaceFlowTests: XCTestCase {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("iPad keyboard acceptance") }
         let app = try openChat(landscape: true)
         try completeSkill(in: app, withTab: true)
+    }
+
+    @MainActor
+    func testLandscapeHardwareReturnSendsAndControlReturnInsertsNewline() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad &&
+                          ProcessInfo.processInfo.environment["TM_UI_REQUIRE_HOST_KEYBOARD"] == "1",
+                          "Requires an iPad Simulator with host hardware keyboard capture enabled.")
+        let app = try openChat(landscape: true)
+        let editor = app.textViews["chat-composer"]
+        let input = XCUIKeyboardKey.return.rawValue
+        editor.tap()
+        editor.typeText("Keyboard first")
+        editor.typeKey(input, modifierFlags: [.control])
+        editor.typeText("second")
+        waitForValue("Keyboard first\nsecond", in: editor)
+        let receipt = chatRows(app, containing: "Received Keyboard first").firstMatch
+        XCTAssertFalse(receipt.exists, "Ctrl+Return must not send.")
+        editor.typeKey(input, modifierFlags: [])
+        XCTAssertTrue(receipt.waitForExistence(timeout: 15), "Return must use the normal send path.")
+    }
+
+    @MainActor
+    func testLandscapeHardwareReturnSendsPlainDraft() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad &&
+                          ProcessInfo.processInfo.environment["TM_UI_REQUIRE_HOST_KEYBOARD"] == "1",
+                          "Requires an iPad Simulator with host hardware keyboard capture enabled.")
+        let app = try openChat(landscape: true)
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("Keyboard receipt")
+        waitForValue("Keyboard receipt", in: editor)
+        editor.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        XCTAssertTrue(chatRows(app, containing: "Received Keyboard receipt").firstMatch.waitForExistence(timeout: 15))
+    }
+
+    @MainActor
+    func testLandscapeHardwareReturnCompletesSkillBeforeSending() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad &&
+                          ProcessInfo.processInfo.environment["TM_UI_REQUIRE_HOST_KEYBOARD"] == "1",
+                          "Requires an iPad Simulator with host hardware keyboard capture enabled.")
+        let app = try openChat(landscape: true)
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("/rev")
+        XCTAssertTrue(app.buttons["completion-/review-notes"].waitForExistence(timeout: 10))
+        editor.typeKey(XCUIKeyboardKey.return.rawValue, modifierFlags: [])
+        waitForValue("/review-notes ", in: editor)
+        XCTAssertFalse(chatRows(app, containing: "Received /review-notes").firstMatch.exists)
     }
 
     @MainActor private func completeSkill(in app: XCUIApplication, withTab: Bool) throws {
@@ -298,11 +777,18 @@ final class WorkspaceFlowTests: XCTestCase {
         waitForValue("Continue field notes", in: editor)
         let lower = history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.76))
         let upper = history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.36))
+        func markerVisible() -> Bool {
+            guard marker.exists else { return false }
+            let frame = marker.frame
+            // Text rows can be present in the accessibility tree during lazy
+            // layout without a tap target. Read their visible geometry instead.
+            return !frame.isEmpty && history.frame.insetBy(dx: 0, dy: 20).contains(frame)
+        }
         for _ in 0..<25 {
-            if marker.exists, marker.isHittable, history.frame.insetBy(dx: 0, dy: 20).contains(marker.frame) { break }
+            if markerVisible() { break }
             upper.press(forDuration: 0.1, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.2)
         }
-        XCTAssertTrue(marker.exists && marker.isHittable, "Middle-of-history reference turn must be visible before switching.")
+        XCTAssertTrue(markerVisible(), "Middle-of-history reference turn must be visible before switching.")
         let offset = marker.frame.midY - history.frame.minY
         capture("iPad field notes before switching")
         listB.tap()
@@ -315,13 +801,26 @@ final class WorkspaceFlowTests: XCTestCase {
         editor.typeText("Water seedlings")
         waitForValue("Water seedlings", in: editor)
         capture("iPad garden conversation with separate draft")
+        // XCTest can call rows behind the iPad keyboard hittable.
+        // Use the visible sidebar search to bring the row above it.
+        let search = app.searchFields["chat-session-bottom-search"].firstMatch
+        XCTAssertTrue(search.isHittable)
+        search.tap()
+        search.typeText("Reading")
+        XCTAssertTrue(listA.waitForExistence(timeout: 8) && listA.isHittable)
         listA.tap()
+        waitUntil("Must switch to Reading before checking its draft.") {
+            app.buttons["fixed-chat-title"].label == "Reading"
+        }
         waitForValue("Continue field notes", in: editor)
         waitUntil("Return to within one bubble of the earlier reading position.") {
-            marker.exists && marker.isHittable && abs(marker.frame.midY - history.frame.minY - offset) <= max(70, marker.frame.height)
+            markerVisible() && abs(marker.frame.midY - history.frame.minY - offset) <= max(70, marker.frame.height)
         }
         XCTAssertFalse(garden.exists)
         capture("iPad restored field notes")
+        search.tap()
+        search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Reading".count) + "Garden")
+        XCTAssertTrue(listB.waitForExistence(timeout: 8) && listB.isHittable)
         listB.tap()
         XCTAssertTrue(garden.waitForExistence(timeout: 12))
         waitForValue("Water seedlings", in: editor)
@@ -335,6 +834,12 @@ final class WorkspaceFlowTests: XCTestCase {
             RunLoop.current.run(until: Date.now.addingTimeInterval(0.15))
         } while Date.now < deadline
         XCTFail(message, file: file, line: line)
+    }
+
+    private func badgeCount(of button: XCUIElement) -> Int? {
+        // The system toolbars speak "1 item" while the custom inline chip
+        // exposes "1". Assert counts without assuming that localized suffix.
+        (button.value as? String)?.split(whereSeparator: { !$0.isNumber }).first.flatMap { Int($0) }
     }
 
     @MainActor private func capture(_ name: String) {
@@ -375,6 +880,16 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testCreateAndCompleteTodo() {
+        createAndCompleteTodo(rotates: true)
+    }
+
+    @MainActor
+    func testTodoPrimaryToolbarCreatesAndConfirmsCompletion() {
+        createAndCompleteTodo(rotates: false)
+    }
+
+    @MainActor
+    private func createAndCompleteTodo(rotates: Bool) {
         let app = openDemo()
         defer { XCUIDevice.shared.orientation = .portrait }
         app.buttons["Todos"].firstMatch.tap()
@@ -382,7 +897,7 @@ final class WorkspaceFlowTests: XCTestCase {
         let title = app.textFields["Title"]
         title.tap()
         title.typeText("Review demo task")
-        XCUIDevice.shared.orientation = .landscapeLeft
+        if rotates { XCUIDevice.shared.orientation = .landscapeLeft }
         XCTAssertEqual(title.value as? String, "Review demo task")
         app.buttons["Create"].tap()
         XCTAssertTrue(app.navigationBars["Todo Details"].waitForExistence(timeout: 8))
@@ -390,7 +905,3168 @@ final class WorkspaceFlowTests: XCTestCase {
         let done = app.buttons["Mark Done"].firstMatch
         if !done.isHittable { app.swipeUp() }
         done.tap()
-        app.buttons.matching(identifier: "Mark Done").allElementsBoundByIndex.last?.tap()
+        let confirmation = app.sheets.buttons["Mark Done"].firstMatch
+        if confirmation.exists {
+            confirmation.tap()
+        } else {
+            app.buttons.matching(identifier: "Mark Done").allElementsBoundByIndex.last?.tap()
+        }
         XCTAssertTrue(app.staticTexts["Done"].firstMatch.waitForExistence(timeout: 5))
     }
+
+    // MARK: - 1.0.2 latency acceptance (synthetic fixtures in chat_host.py)
+
+    @MainActor
+    private func chatRows(_ app: XCUIApplication, containing text: String) -> XCUIElementQuery {
+        app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "chat-turn-", text))
+    }
+
+    /// 发出立即显示自己的气泡；正式消息到来只保留一条 (latency-echo).
+    @MainActor
+    func testSendShowsImmediateEchoAndKeepsExactlyOneRow() throws {
+        let app = try openChat("latency-echo")
+        let composer = app.textViews["chat-composer"]
+        composer.tap()
+        let message = "latency " + UUID().uuidString.prefix(8)
+        composer.typeText(message)
+        app.buttons["chat-send"].tap()
+
+        let userRows = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@ AND label CONTAINS %@",
+                        "chat-turn-", "You", message))
+
+        // The optimistic bubble is already on screen before the server echo (~1s).
+        XCTAssertTrue(userRows.firstMatch.waitForExistence(timeout: 2),
+                      "The user's own bubble must appear immediately.")
+        XCTAssertEqual(userRows.count, 1, "Exactly one local row right after send.")
+        capture("Optimistic echo before the canonical turn")
+
+        // The delayed canonical echo replaces the local row in place, not on top of it.
+        waitUntil("The canonical echo must replace the local row without stacking.") {
+            userRows.count == 1 && !userRows.firstMatch.label.contains("Sending")
+        }
+
+        // The reply streams and lands in the same conversation — no re-enter.
+        let reply = chatRows(app, containing: "Received " + message).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15), "The reply must arrive in-session.")
+        XCTAssertEqual(userRows.count, 1, "Exactly one user row after the formal message lands.")
+        XCTAssertEqual(chatRows(app, containing: "Received " + message).count, 1,
+                       "Exactly one assistant row after the formal message lands.")
+        capture("Single row per turn after the formal message")
+    }
+
+    /// 原会话内看见部分回复 (latency-echo deltas → preview → retire).
+    @MainActor
+    func testStreamPreviewAppearsAndRetiresOnFormalReply() throws {
+        let app = try openChat("latency-echo")
+        let composer = app.textViews["chat-composer"]
+        composer.tap()
+        let message = "preview " + UUID().uuidString.prefix(8)
+        composer.typeText(message)
+        app.buttons["chat-send"].tap()
+
+        let preview = app.descendants(matching: .any).matching(identifier: "chat-stream-preview").firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 10), "A partial reply must stream into the session.")
+        let replyText = "Received " + message
+        waitUntil("Measure the fully streamed reply before its canonical event lands.") {
+            preview.exists && (preview.label.contains(replyText) ||
+                preview.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", replyText)).firstMatch.exists)
+        }
+        let outgoing = chatRows(app, containing: String(message))
+            .matching(NSPredicate(format: "label BEGINSWITH %@", "You,")).firstMatch
+        XCTAssertTrue(outgoing.exists)
+        // The fixture delivers one short line with no timestamp. Do not let
+        // finalization remove a metadata line and rebase the two chat rows.
+        let previewBottom = composer.frame.minY - preview.frame.maxY
+        let outgoingBottom = composer.frame.minY - outgoing.frame.maxY
+        capture("Partial reply preview")
+
+        let reply = chatRows(app, containing: "Received " + message).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15), "The formal reply must land.")
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 8),
+                      "The preview must retire so the transcript keeps one row.")
+        XCTAssertEqual(composer.frame.minY - reply.frame.maxY, previewBottom, accuracy: 3)
+        XCTAssertEqual(composer.frame.minY - outgoing.frame.maxY, outgoingBottom, accuracy: 3,
+                       "A neighboring message must not move as the streamed reply becomes formal.")
+        XCTAssertEqual(chatRows(app, containing: "Received " + message).count, 1)
+        capture("Formal reply settled in place")
+    }
+
+    /// 失败重试 (latency-fail-once: 500 then success).
+    @MainActor
+    func testFailedSendOffersRetryUntilItLands() throws {
+        let app = try openChat("latency-fail-once")
+        let composer = app.textViews["chat-composer"]
+        composer.tap()
+        let message = "retry " + UUID().uuidString.prefix(8)
+        composer.typeText(message)
+        app.buttons["chat-send"].tap()
+
+        let notSent = app.staticTexts["Not sent"].firstMatch
+        XCTAssertTrue(notSent.waitForExistence(timeout: 15), "A failed send must surface as Not sent.")
+        let retry = app.buttons["chat-retry"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        capture("Failed send with Retry")
+
+        retry.tap()
+        // A 500 can be returned after delivery, so the real UI asks before
+        // issuing a second POST rather than risking a duplicate silently.
+        let confirmRetry = app.alerts["Delivery not confirmed"].buttons["Send again"]
+        XCTAssertTrue(confirmRetry.waitForExistence(timeout: 8),
+                      "Retrying an unconfirmed send must require confirmation.")
+        confirmRetry.tap()
+        let reply = chatRows(app, containing: "Received " + message).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 15), "Confirmed retry must deliver the message.")
+        let userRows = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@ AND label CONTAINS %@",
+                        "chat-turn-", "You", message))
+        waitUntil("Retry must collapse the failed bubble into a single row.") {
+            userRows.count == 1 && !userRows.firstMatch.label.contains("Not sent")
+        }
+        XCTAssertFalse(app.buttons["chat-retry"].exists, "Retry retires once the send lands.")
+        capture("Retry landed as one row")
+    }
+
+    /// 失败重试 (latency-fail-always: Edit recovers the text).
+    @MainActor
+    func testFailedSendOffersEditToRecoverText() throws {
+        let app = try openChat("latency-fail-always")
+        let composer = app.textViews["chat-composer"]
+        composer.tap()
+        let message = "edit " + UUID().uuidString.prefix(8)
+        composer.typeText(message)
+        app.buttons["chat-send"].tap()
+
+        let edit = app.buttons["chat-edit-failed"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 15), "A permanently failed send must offer Edit.")
+        XCTAssertTrue(app.buttons["chat-retry"].exists)
+        capture("Failed send with Retry and Edit")
+
+        composer.tap()
+        composer.typeText("new draft")
+        edit.tap()
+        waitForValue(message + "\n\nnew draft", in: composer)
+        XCTAssertFalse(edit.exists, "Edit abandons the failed row without discarding newer text.")
+    }
+
+    /// 支持断线恢复 (latency-drop: partial delta, feed cut, catch-up).
+    /// The fixture keeps the cut alive for 5 s so the reconnecting notice spans
+    /// at least the 2 s and 4 s backoff steps — the wait is state-based, not a
+    /// timing race.
+    @MainActor
+    func testDroppedStreamReconnectsAndCatchesUp() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000055"
+        let app = try openChat("latency-drop", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture)
+        let composer = app.textViews["chat-composer"]
+        composer.tap()
+        let message = "drop " + UUID().uuidString.prefix(8)
+        composer.typeText(message)
+        app.buttons["chat-send"].tap()
+
+        let preview = app.descendants(matching: .any).matching(identifier: "chat-stream-preview").firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 10), "The partial delta must render as a preview.")
+
+        let streamError = app.staticTexts["chat-stream-error"]
+        XCTAssertTrue(streamError.waitForExistence(timeout: 15), "A dropped feed must announce the retry.")
+        waitUntil("The reconnect notice must say Reconnecting.") {
+            streamError.exists && (streamError.label as NSString).contains("Reconnecting")
+        }
+        XCTAssertEqual(streamError.label, "Connection lost. Reconnecting…")
+        let history = app.scrollViews["chat-history"]
+        let reconnect = app.buttons["chat-stream-reconnect"]
+        XCTAssertTrue(reconnect.exists)
+        XCTAssertLessThanOrEqual(history.frame.maxY, min(streamError.frame.minY, reconnect.frame.minY) + 1,
+                                 "The transcript viewport must end before the notice and its action.")
+        XCTAssertLessThanOrEqual(max(streamError.frame.maxY, reconnect.frame.maxY), composer.frame.minY,
+                                 "The notice must not cover the composer.")
+        capture("Dropped feed with reconnect notice")
+
+        // The full turn is already in history; the reconnecting client catches up.
+        let reply = chatRows(app, containing: "Received " + message).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 30), "Catch-up must bring the reply without re-entering.")
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 8), "The stale preview must retire.")
+        XCTAssertTrue(streamError.waitForNonExistence(timeout: 15), "The reconnect notice must clear.")
+        XCTAssertEqual(chatRows(app, containing: "Received " + message).count, 1,
+                       "Exactly one assistant row after catch-up.")
+        capture("Recovered after reconnect")
+    }
+    @MainActor
+    func testDuoOuterUsesSystemRightToolbar() throws {
+        let app = try openChat("sample")
+        let editor = app.textViews["chat-composer"]
+        let mode = app.buttons["composer-mode"]
+        let watcher = app.buttons["composer-watchers"]
+        let artifact = app.buttons["composer-artifacts"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        XCTAssertTrue(watcher.waitForExistence(timeout: 10))
+        XCTAssertTrue(artifact.waitForExistence(timeout: 10))
+        XCTAssertGreaterThan(watcher.frame.midX, editor.frame.maxX + 8, "Watchers must be in the system side toolbar.")
+        XCTAssertGreaterThan(artifact.frame.midX, editor.frame.maxX + 8, "Artifacts must be in the system side toolbar.")
+        XCTAssertEqual(watcher.frame.midX, artifact.frame.midX, accuracy: 3)
+        XCTAssertLessThan(abs(watcher.frame.midY - artifact.frame.midY), 80)
+        XCTAssertEqual(badgeCount(of: watcher), 1)
+        XCTAssertEqual(badgeCount(of: artifact), 2)
+        XCTAssertLessThan(mode.frame.midX, editor.frame.maxX, "Agent mode stays next to the editor.")
+        XCTAssertEqual(app.buttons.matching(identifier: "composer-artifacts").count, 1)
+        capture("Duo outer system toolbar with native badges")
+        artifact.tap()
+        let row = app.buttons["artifact-row-sample-art"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.webViews.firstMatch.exists)
+    }
+
+    @MainActor
+    func testComposerContextRingUsesLiveUsageWithoutShiftingCapsules() throws {
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let mode = app.buttons["composer-mode"].firstMatch
+        let workers = app.buttons["composer-workers"].firstMatch
+        XCTAssertTrue(mode.waitForExistence(timeout: 12))
+        XCTAssertTrue(workers.waitForExistence(timeout: 12))
+        waitUntil("The mode button announces the context reading.") {
+            (mode.value as? String)?.contains("25% context used") == true
+        }
+        // A native GlassEffectContainer may report the entire rail as a
+        // button's AX frame (observed for Workers on iPad). The pill's own
+        // text reports its local hit frame. Icon-only compact pills use the
+        // actual button frame when there is no visible title.
+        func pillFrame(_ button: XCUIElement, title: String) -> CGRect {
+            let label = button.staticTexts[title].firstMatch
+            if label.exists, !label.frame.isEmpty { return label.frame }
+            return button.frame
+        }
+        let modeFrame = pillFrame(mode, title: "Agent")
+        let workersFrame = pillFrame(workers, title: "Workers")
+        XCTAssertFalse(modeFrame.isEmpty)
+        XCTAssertFalse(workersFrame.isEmpty)
+        XCTAssertFalse(modeFrame.intersects(workersFrame),
+                       "The Agent and Workers pills must have distinct bounds: \(modeFrame), \(workersFrame)")
+        capture("Context progress on the native Agent pill")
+        mode.tap()
+        XCTAssertTrue(app.buttons["Plan"].firstMatch.waitForExistence(timeout: 8), "The mode picker remains usable.")
+    }
+
+    @MainActor
+    func testNativeComposerCapsulesAndMode() throws {
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let mode = app.buttons["composer-mode"]
+        let watchers = app.buttons["composer-watchers"]
+        let artifacts = app.buttons["composer-artifacts"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 12))
+        XCTAssertTrue(watchers.waitForExistence(timeout: 12))
+        XCTAssertTrue(artifacts.waitForExistence(timeout: 12))
+        XCTAssertEqual(badgeCount(of: watchers), 1)
+        XCTAssertEqual(badgeCount(of: artifacts), 2)
+        capture("Native composer and status capsules")
+        watchers.tap()
+        XCTAssertTrue(app.staticTexts["Check sample notes"].waitForExistence(timeout: 8))
+        app.buttons["Done"].tap()
+        artifacts.tap()
+        let notes = app.buttons["artifact-row-sample-art"]
+        XCTAssertTrue(notes.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["artifact-row-report-art"].exists)
+        XCTAssertFalse(app.webViews.firstMatch.exists, "The Artifacts list must remain native.")
+        capture("Native Artifacts list")
+        notes.tap()
+        let web = app.webViews.firstMatch
+        XCTAssertTrue(web.staticTexts["Preview: Sample notes"].waitForExistence(timeout: 12))
+        web.buttons["Open preview"].tap()
+        XCTAssertTrue(web.staticTexts["Artifact preview loaded"].waitForExistence(timeout: 8))
+        app.buttons["artifact-preview-done"].tap()
+        XCTAssertTrue(notes.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.webViews.firstMatch.exists)
+        app.buttons["artifact-list-done"].tap()
+        mode.tap()
+        app.buttons["Plan"].tap()
+        XCTAssertTrue((mode.value as? String)?.hasPrefix("Plan") == true)
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("review sample")
+        app.buttons["chat-send"].tap()
+        let sent = chatRows(app, containing: "review sample").matching(NSPredicate(format: "label CONTAINS %@", "You")).firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 10))
+        XCTAssertTrue(sent.label.contains("Plan"))
+        XCTAssertFalse(sent.label.contains("[mode:plan]"))
+    }
+
+    @MainActor
+    func testNativeComposerShowsLivePhaseAndQueueAction() throws {
+        let app = try openChat("working")
+        XCTAssertTrue(app.staticTexts["Running tool… type to queue"].waitForExistence(timeout: 12))
+        let stop = app.buttons["chat-stop"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 6))
+        XCTAssertTrue(stop.isEnabled)
+        let phase = app.staticTexts["composer-active-phase"]
+        XCTAssertFalse(phase.exists, "The empty editor already announces its working state.")
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "composer-working").firstMatch.exists)
+        capture("Working with no duplicate pill")
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("follow up")
+        let submit = app.buttons["chat-queue-send"]
+        waitUntil("A draft while tooling should enable Add to queue.") { submit.exists && submit.isEnabled }
+        XCTAssertTrue(phase.waitForExistence(timeout: 5))
+        XCTAssertEqual(phase.label, "Running tool")
+        XCTAssertFalse(app.staticTexts["Running tool… type to queue"].exists)
+        XCTAssertLessThan(phase.frame.midX, submit.frame.midX)
+        XCTAssertEqual(phase.frame.midY, submit.frame.midY, accuracy: 3)
+        capture("Working state sits beside the queue action with a draft")
+        submit.tap()
+        let queued = app.buttons["composer-queue"]
+        XCTAssertTrue(queued.waitForExistence(timeout: 10))
+        XCTAssertEqual(badgeCount(of: queued), 1)
+    }
+
+    @MainActor
+    func testSessionSettingsUsesCenteredLoading() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("The HTTPS peer runs on the simulator host.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000003"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let all = app.buttons["chat-scope-all"]
+        XCTAssertTrue(all.waitForExistence(timeout: 20))
+        all.tap()
+        let sample = app.buttons["chat-session-sample"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 10))
+        sample.tap()
+        openControls(app)
+        let progress = app.descendants(matching: .any)["session-settings-progress"].firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(progress.frame.midY, app.frame.height * 0.4)
+        XCTAssertLessThan(progress.frame.midY, app.frame.height * 0.65)
+        XCTAssertFalse(app.staticTexts["Loading usage"].exists)
+        capture("Duo — Session settings centered loading")
+        XCTAssertTrue(progress.waitForNonExistence(timeout: 16))
+        XCTAssertTrue(app.buttons["session-model-picker"].waitForExistence(timeout: 6))
+        let total = app.descendants(matching: .any)["session-usage-total"].firstMatch
+        app.swipeUp()
+        XCTAssertTrue(total.waitForExistence(timeout: 14))
+        XCTAssertFalse(app.staticTexts["Loading usage"].exists)
+        #endif
+    }
+
+    @MainActor
+    func testAdaptiveComposerGrowsUpAndAttachmentPreviewCollapses() throws {
+        let app = try openChat(attachmentFixture: true)
+        let editor = app.textViews["chat-composer"]
+        let attach = app.buttons["composer-attach"]
+        let send = app.buttons["chat-send"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 10))
+        XCTAssertLessThanOrEqual(editor.frame.height, 49)
+        XCTAssertGreaterThan(attach.frame.midY, editor.frame.maxY)
+        XCTAssertEqual(attach.frame.maxY, send.frame.maxY, accuracy: 3)
+        XCTAssertFalse(app.buttons["composer-tools"].exists)
+        capture("Duo — one glass composer with tools inside")
+        editor.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        editor.typeText("First line\nSecond line\nThird line")
+        waitUntil("Three lines expand upward and leave the keyboard visible.") {
+            let gap = keyboard.frame.minY - send.frame.maxY
+            return editor.frame.height > 62 && keyboard.exists && gap >= -2 && gap < 55
+        }
+        editor.typeText("\nFour\nFive\nSix")
+        waitUntil("Longer drafts scroll in a four-line editor with aligned controls.") {
+            let gap = keyboard.frame.minY - send.frame.maxY
+            return editor.frame.height > 80 && editor.frame.height <= 106 && keyboard.exists
+                && gap >= -2 && gap < 55 && abs(attach.frame.maxY - send.frame.maxY) < 4
+        }
+        capture("Duo — expanded multiline composer")
+        let sent = chatRows(app, containing: "First line").firstMatch
+        waitUntil("The send button is ready above the keyboard.") {
+            send.exists && send.isHittable && send.isEnabled && send.frame.maxY <= keyboard.frame.minY
+        }
+        send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        if !sent.waitForExistence(timeout: 3), (editor.value as? String)?.contains("Six") == true,
+           send.exists, send.isHittable, send.isEnabled {
+            send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(sent.waitForExistence(timeout: 8))
+        waitUntil("Sending returns the composer to one line.") { editor.frame.height <= 49 }
+        attach.tap()
+        app.buttons["Files on this device"].tap()
+        let remove = app.buttons["composer-remove-attachment"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["notes.txt"].exists)
+        XCTAssertTrue(send.isEnabled, "An attachment can be sent without message text.")
+        XCTAssertLessThan(remove.frame.maxY, editor.frame.minY + 1)
+        capture("Duo — attached file preview")
+        remove.tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(send.isEnabled)
+        attach.tap()
+        app.buttons["Files on this device"].tap()
+        XCTAssertTrue(remove.waitForExistence(timeout: 10))
+        send.tap()
+        XCTAssertTrue(chatRows(app, containing: "./uploads/test-notes.txt").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testAttachmentMenuOffersThreeSourcesAndWorkspaceDoesNotUpload() throws {
+        let app = try openChat()
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("Review the reference")
+        app.buttons["composer-attach"].tap()
+        XCTAssertTrue(app.buttons["Files on this device"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["Photo Library"].exists)
+        app.buttons["Choose from Workspace"].tap()
+        XCTAssertTrue(app.navigationBars["Workspace"].waitForExistence(timeout: 8))
+        let row = app.descendants(matching: .any)["workspace-attachment-./docs/review notes.md"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
+        capture("Native Workspace file picker")
+        row.tap()
+        XCTAssertTrue(app.buttons["composer-remove-attachment"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["review notes.md"].exists)
+        XCTAssertEqual(editor.value as? String, "Review the reference")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 8))
+        let send = app.buttons["chat-send"]
+        send.tap()
+        let result = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "./docs/review notes.md", "./docs/review notes.md")
+        ).firstMatch
+        if !result.waitForExistence(timeout: 3), send.exists, send.isHittable, send.isEnabled {
+            send.tap()
+        }
+        XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["composer-remove-attachment"].exists)
+    }
+
+    @MainActor
+    func testSessionReasoningEffortAndThinkingRoundTrip() throws {
+        let app = try openChat()
+        openControls(app)
+        let effort = app.buttons["session-reasoning-effort"]
+        for _ in 0..<4 where !effort.exists || !effort.isHittable || effort.frame.midY > app.frame.maxY - 90 {
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(effort.isHittable)
+        effort.tap()
+        let high = app.buttons["High"]
+        if !high.waitForExistence(timeout: 3), effort.isHittable { effort.tap() }
+        XCTAssertTrue(high.waitForExistence(timeout: 5), app.debugDescription)
+        high.tap()
+        app.buttons["session-reasoning-apply"].tap()
+        XCTAssertTrue(app.staticTexts["session-reasoning-notice"].waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["session-reasoning-notice"].label, "Reasoning effort saved.")
+        let mode = app.buttons["session-thinking-mode"]
+        for _ in 0..<3 where !mode.exists || !mode.isHittable { app.swipeUp(velocity: .slow) }
+        mode.tap()
+        app.buttons["Off"].tap()
+        app.buttons["session-thinking-apply"].tap()
+        XCTAssertTrue(app.staticTexts["session-reasoning-notice"].waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["session-reasoning-notice"].label, "Extended thinking saved.")
+        mode.tap()
+        app.buttons["Adaptive"].tap()
+        app.buttons["session-thinking-apply"].tap()
+        XCTAssertTrue(app.staticTexts["session-reasoning-notice"].waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["session-reasoning-notice"].label, "Extended thinking saved.")
+        XCTAssertTrue(mode.label.contains("Adaptive") || (mode.value as? String) == "Adaptive")
+        backFromSessionDetails(in: app)
+        openControls(app)
+        for _ in 0..<4 where !effort.exists || !effort.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(effort.label.contains("High") || (effort.value as? String) == "High")
+    }
+
+    @MainActor
+    func testWorkerHistoryPagesReadOnlyAndJumpsToLatest() async throws {
+        let fixture = "00000000-0000-4000-8000-000000000041"
+        let app = try openChat(fixture: fixture, needsLive: false)
+        let workers = app.buttons["composer-workers"]
+        XCTAssertTrue(workers.waitForExistence(timeout: 10))
+        workers.tap()
+        let worker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Paginated worker")).firstMatch
+        XCTAssertTrue(worker.waitForExistence(timeout: 10))
+        worker.tap()
+        let tail = app.staticTexts["Worker note 12"]
+        XCTAssertTrue(tail.waitForExistence(timeout: 12))
+        let older = app.buttons["worker-load-older"]
+        for _ in 0..<7 where !older.exists || !older.isHittable { app.swipeDown(velocity: .slow) }
+        XCTAssertTrue(older.isHittable)
+        older.tap()
+        let archived = app.staticTexts["Archived worker note"]
+        for _ in 0..<3 where !archived.exists || !archived.isHittable { app.swipeDown(velocity: .slow) }
+        XCTAssertTrue(archived.isHittable)
+        let question = app.staticTexts["Which checks ran?"]
+        let answer = app.staticTexts["Recorded: Unit tests, Smoke tests"]
+        let plan = app.staticTexts["Review the release notes."]
+        for _ in 0..<4 where !question.isHittable { app.swipeDown(velocity: .slow) }
+        XCTAssertTrue(question.isHittable)
+        XCTAssertTrue(answer.exists)
+        XCTAssertTrue(plan.exists)
+        XCTAssertFalse(app.buttons["agent-question-submit"].exists)
+        XCTAssertFalse(app.buttons["Approve with review"].exists)
+        let jump = app.buttons["worker-jump-latest"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 8))
+        jump.tap()
+        waitUntil("Jump returns to the latest worker message.") { tail.isHittable }
+        let fixtureScheme = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
+        let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] ?? "18443"
+        let url = try XCTUnwrap(URL(string: "\(fixtureScheme)://127.0.0.1:\(port)/\(fixture)/api/claudes/fixture-local-worker/stream-requests"))
+        var request = URLRequest(url: url)
+        request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (data, _) = try await URLSession.shared.data(for: request)
+        let state = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual(state?["count"] as? Int, 0, "Opening or scrolling the child must not start its stream.")
+    }
+
+    @MainActor
+    func testBusyDraftForkOpensInteractiveSubagentWithoutQueueing() throws {
+        let app = try openChat("working")
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        editor.typeText("Branch this draft")
+        let branch = app.buttons["chat-busy-fork"]
+        let queue = app.buttons["chat-queue-send"]
+        waitUntil("Busy drafts offer queue or a subagent branch.") { branch.isEnabled && queue.isEnabled }
+        branch.tap()
+        XCTAssertTrue(app.staticTexts["Branch finished independently"].waitForExistence(timeout: 10))
+        let followUp = app.textViews["message-fork-prompt"].exists
+            ? app.textViews["message-fork-prompt"] : app.textFields["message-fork-prompt"]
+        XCTAssertTrue(followUp.waitForExistence(timeout: 8))
+        followUp.tap()
+        followUp.typeText("Continue the branch")
+        let send = app.buttons["message-fork-send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 8))
+        send.tap()
+        XCTAssertTrue(app.staticTexts["Branch followed up successfully"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    func testNativeComposerServerQueue() throws {
+        let app = try openChat("working")
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(app.buttons["composer-artifacts"].waitForExistence(timeout: 12))
+        editor.tap()
+        editor.typeText("follow up")
+        let submit = app.buttons["chat-queue-send"]
+        waitUntil("A draft while the runner is busy should enable Add to queue.") { submit.exists && submit.isEnabled }
+        submit.tap()
+        let queued = app.buttons["composer-queue"]
+        XCTAssertTrue(queued.waitForExistence(timeout: 10))
+        XCTAssertEqual(badgeCount(of: queued), 1)
+        queued.tap()
+        let panel = app.navigationBars["Queued messages"]
+        let done = panel.buttons["Done"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["follow up"].waitForExistence(timeout: 8))
+        capture("Server-backed queue opens from a working conversation")
+        done.tap()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 8))
+
+        editor.tap()
+        editor.typeText("keep this draft")
+        XCTAssertTrue(queued.isHittable, "Queue must stay reachable while typing.")
+        queued.tap()
+        XCTAssertTrue(panel.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["follow up"].isHittable)
+        done.tap()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 8))
+        waitForValue("keep this draft", in: editor)
+    }
+
+    @MainActor
+    func testQueueEditAndConfirmedClear() async throws {
+        let fixture = UUID().uuidString
+        let url = try XCTUnwrap(URL(string: "https://127.0.0.1:18443/test-\(fixture)/api/claudes/working/queue"))
+        // Seed an existing server queue, as if the same chat was used on Web.
+        // Sending and auto-draining are exercised separately through the composer.
+        for message in ["first queued", "last queued"] {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(["message": message])
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
+        let app = try openChat("working", fixture: fixture)
+        let editor = app.textViews["chat-composer"]
+        let queue = app.buttons["composer-queue"]
+        waitUntil("The queue badge counts two messages.") { queue.exists && badgeCount(of: queue) == 2 }
+        queue.tap()
+        XCTAssertTrue(app.navigationBars["Queued messages"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["first queued"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["last queued"].exists)
+        app.buttons["chat-queue-edit-last"].tap()
+        waitForValue("last queued", in: editor)
+        waitUntil("Editing removes only the last message.") { queue.exists && badgeCount(of: queue) == 1 }
+        queue.tap()
+        XCTAssertTrue(app.navigationBars["Queued messages"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["first queued"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["last queued"].exists)
+        app.buttons["chat-queue-clear"].tap()
+        app.buttons["Clear all queued messages"].tap()
+        XCTAssertTrue(app.staticTexts["No queued messages"].waitForExistence(timeout: 8))
+        app.buttons["Done"].tap()
+        XCTAssertFalse(queue.exists)
+        waitForValue("last queued", in: editor)
+    }
+
+    @MainActor
+    func testQueueDrainsIntoConversationWhenReady() async throws {
+        let fixture = UUID().uuidString
+        let app = try openChat("working", fixture: fixture)
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("queued for later")
+        let submit = app.buttons["chat-queue-send"]
+        waitUntil("Busy composer should enqueue.") { submit.exists && submit.isEnabled }
+        submit.tap()
+        let queue = app.buttons["composer-queue"]
+        XCTAssertTrue(queue.waitForExistence(timeout: 8))
+        XCTAssertFalse(chatRows(app, containing: "queued for later").firstMatch.exists)
+        let url = try XCTUnwrap(URL(string: "https://127.0.0.1:18443/test-\(fixture)/api/claudes/working/test-drain-queue"))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let reply = chatRows(app, containing: "Received queued for later").firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+        XCTAssertTrue(queue.waitForNonExistence(timeout: 8))
+        XCTAssertEqual(chatRows(app, containing: "Received queued for later").count, 1)
+        XCTAssertEqual(chatRows(app, containing: "queued for later").matching(NSPredicate(format: "label CONTAINS 'You'")).count, 1)
+        XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["chat-queue-send"].exists)
+    }
+
+    @MainActor
+    func testAdditionalSystemCardsRenderInsteadOfRawTags() throws {
+        let app = try openChat("system-cards")
+        let history = app.scrollViews["chat-history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Subagent · Proofread"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["After the card"].exists)
+        for title in ["Background review · coverage", "Progress · bg-runner", "Health intervention · bg-runner", "Task done · Build & Test"] {
+            let text = app.staticTexts[title]
+            for _ in 0..<4 {
+                if text.exists && text.isHittable { break }
+                history.swipeDown(velocity: .slow)
+            }
+            XCTAssertTrue(text.exists, "Missing native card: \(title)")
+        }
+        let intervention = app.staticTexts["Health intervention · bg-runner"]
+        if !intervention.isHittable { history.swipeUp(velocity: .slow) }
+        XCTAssertTrue(app.staticTexts["assessment: Read the report"].exists)
+        XCTAssertFalse(app.staticTexts["Verified"].exists, "Successful completions start collapsed.")
+        if !app.staticTexts["Task done · Build & Test"].isHittable { history.swipeDown(velocity: .slow) }
+        app.staticTexts["Task done · Build & Test"].tap()
+        XCTAssertTrue(app.staticTexts["Verified"].waitForExistence(timeout: 8))
+        capture("Native completion, progress and intervention cards")
+    }
+
+    @MainActor
+    func testToolRecordsAreCollapsedAndPairByCallID() throws {
+        let app = try openChat("tool-records")
+        let bash = app.staticTexts["Bash"]
+        let monitor = app.staticTexts["Monitor"]
+        XCTAssertTrue(bash.waitForExistence(timeout: 10))
+        XCTAssertTrue(monitor.exists)
+        XCTAssertLessThan(monitor.frame.midY - bash.frame.midY, 40,
+                          "Consecutive collapsed tools should not crowd out the message bubbles.")
+        XCTAssertTrue(app.staticTexts["Done · 16 chars"].exists)
+        XCTAssertTrue(app.staticTexts["Failed · 17 chars"].exists)
+        XCTAssertFalse(app.staticTexts["synthetic-output"].exists)
+        XCTAssertFalse(app.staticTexts["Synthetic timeout"].exists)
+        let before = app.staticTexts["Before tools"].firstMatch
+        let after = app.staticTexts["After tools"].firstMatch
+        XCTAssertTrue(before.exists && after.exists)
+        XCTAssertLessThan(before.frame.midY, bash.frame.midY)
+        XCTAssertLessThan(monitor.frame.midY, after.frame.midY)
+        capture("Collapsed native tool records in chat")
+        bash.tap()
+        XCTAssertTrue(app.staticTexts["synthetic-output"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "printf synthetic-output")).firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["Synthetic timeout"].exists)
+        monitor.tap()
+        XCTAssertTrue(app.staticTexts["Synthetic timeout"].waitForExistence(timeout: 8))
+        capture("Expanded tool record input and output")
+    }
+
+    @MainActor
+    func testRefinedComposerVisualReview() throws {
+        let app = try openChat("composer-review", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["composer-watchers"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["composer-artifacts"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["composer-settings"].exists)
+        XCTAssertFalse(app.buttons["composer-tools"].exists)
+        XCTAssertTrue(app.buttons["composer-fork"].exists)
+        capture("Refined native composer")
+        editor.tap()
+        editor.typeText("Check the partial rows too.")
+        let send = app.buttons["chat-send"]
+        waitUntil("A typed message enables the compact send button.") { send.exists && send.isHittable && send.isEnabled }
+        capture("Refined native composer with keyboard")
+        send.tap()
+        let sent = chatRows(app, containing: "Check the partial rows too.").firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
+    func testDuoComposerPositionAndRichChatCards() throws {
+        let app = try openChat("composer-review", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let send = app.buttons["chat-send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 10))
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let bottomGap = app.frame.maxY - send.frame.maxY
+            XCTAssertGreaterThanOrEqual(bottomGap, 8, "Composer must stay clear of screen gestures.")
+            XCTAssertLessThan(bottomGap, 32, "Composer must sit measurably closer to the bottom than the old version.")
+        }
+        let watcher = app.buttons["composer-watchers"]
+        XCTAssertTrue(watcher.waitForExistence(timeout: 10))
+        XCTAssertEqual(badgeCount(of: watcher), 1)
+        let artifact = app.buttons["composer-artifacts"]
+        XCTAssertTrue(artifact.waitForExistence(timeout: 10))
+        XCTAssertEqual(badgeCount(of: artifact), 1)
+        let card = app.descendants(matching: .any).matching(identifier: "chat-system-card").firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Build finished"].exists)
+        XCTAssertTrue(app.staticTexts["Tests passed"].exists)
+        capture("Native task notification and inline capsule badges")
+        let segment = app.textViews.matching(NSPredicate(format: "value == %@", "Segment")).firstMatch
+        let count = app.textViews.matching(NSPredicate(format: "value == %@", "Count")).firstMatch
+        let valid = app.textViews.matching(NSPredicate(format: "value == %@", "Valid")).firstMatch
+        if !segment.exists { app.scrollViews["chat-history"].swipeDown(velocity: .slow) }
+        XCTAssertTrue(segment.waitForExistence(timeout: 8))
+        XCTAssertTrue(count.exists && valid.exists)
+        XCTAssertLessThan(segment.frame.midX, count.frame.midX, "Headers are distinct cells side by side.")
+        XCTAssertEqual(segment.frame.midY, count.frame.midY, accuracy: 3)
+        XCTAssertLessThan(segment.frame.midY, valid.frame.midY, "The data row is below the headers.")
+        capture("Native table layout")
+    }
+
+    @MainActor
+    func testEmbeddedArtifactsOverLocalHTTP() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("The HTTP peer runs on the simulator host.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launch()
+        let address = app.textFields["Server URL"]
+        XCTAssertTrue(address.waitForExistence(timeout: 10))
+        address.tap()
+        address.typeText("http://127.0.0.1:18442/test-" + UUID().uuidString.prefix(8).lowercased())
+        let connect = app.buttons["Connect"]
+        if !connect.isHittable { app.swipeUp() }
+        connect.tap()
+        enterChat("sample", in: app)
+        let artifacts = app.buttons["composer-artifacts"]
+        XCTAssertTrue(artifacts.waitForExistence(timeout: 10))
+        artifacts.tap()
+        let report = app.buttons["artifact-row-report-art"]
+        XCTAssertTrue(report.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.webViews.firstMatch.exists)
+        report.tap()
+        let web = app.webViews.firstMatch
+        XCTAssertTrue(web.staticTexts["Preview: Change report"].waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(web.staticTexts["Preview: Sample notes"].exists)
+        web.buttons["Open preview"].tap()
+        XCTAssertTrue(web.staticTexts["Artifact preview loaded"].waitForExistence(timeout: 8))
+        capture("Selected Artifact preview over local HTTP")
+        app.buttons["artifact-preview-done"].tap()
+        XCTAssertTrue(report.waitForExistence(timeout: 8))
+        #endif
+    }
+
+    @MainActor
+    func testArtifactContextRendersAReferenceAndPreservesOriginalMessage() throws {
+        let app = try openChat("artifact-reference")
+        let title = app.buttons["fixed-chat-title"]
+        let reference = app.buttons["chat-artifact-reference-report-art"]
+        let original = app.staticTexts["Read the report and keep this original message."]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertTrue(reference.waitForExistence(timeout: 8))
+        XCTAssertTrue(original.exists)
+        XCTAssertFalse(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "private-wire-only")).firstMatch.exists)
+        let editor = app.textViews["chat-composer"]
+        XCTAssertEqual(title.frame.midX, editor.frame.midX, accuracy: 22, "Centered in the chat area, not under the vertical controls.")
+        capture("Centered title and native artifact reference")
+        editor.tap()
+        editor.typeText("Keep while opening")
+        XCTAssertTrue(reference.isHittable)
+        reference.tap()
+        XCTAssertTrue(app.webViews.firstMatch.staticTexts["Preview: Change report"].waitForExistence(timeout: 12))
+        app.buttons["artifact-reference-done"].tap()
+        waitForValue("Keep while opening", in: editor)
+        XCTAssertTrue(original.waitForExistence(timeout: 8))
+        app.scrollViews["chat-history"].swipeDown(velocity: .fast)
+        XCTAssertTrue(title.isHittable)
+        capture("Fixed centered title while scrolling")
+    }
+
+    @MainActor
+    func testSessionActivityRendersMarkdown() throws {
+        let app = try openChat("composer-review")
+        let workers = app.buttons["composer-workers"]
+        XCTAssertTrue(workers.waitForExistence(timeout: 8))
+        workers.tap()
+        let worker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Review draft")).firstMatch
+        XCTAssertTrue(worker.waitForExistence(timeout: 10))
+        worker.tap()
+        XCTAssertTrue(app.staticTexts["Review result"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Links verified"].exists)
+        XCTAssertFalse(app.staticTexts["## Review result"].exists)
+        capture("Native Markdown in Session Activity")
+    }
+
+    @MainActor
+    func testNativePlanPermissionRequiresConfirmation() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000053"
+        let app = try openChat("permission-plan", landscape: wide, fixture: fixture)
+        if wide {
+            let awaiting = app.descendants(matching: .any).matching(identifier: "chat-status-section-awaiting").firstMatch
+            let attending = app.descendants(matching: .any).matching(identifier: "chat-status-section-attending").firstMatch
+            XCTAssertTrue(awaiting.waitForExistence(timeout: 8))
+            if attending.exists { XCTAssertLessThan(awaiting.frame.minY, attending.frame.minY) }
+        }
+        XCTAssertTrue(app.staticTexts["Historical plan without an active request."].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.buttons.matching(identifier: "Approve with review").count, 1,
+                       "Only the server's live request can be approved.")
+        let approve = app.buttons["Approve with review"].firstMatch
+        XCTAssertTrue(approve.waitForExistence(timeout: 8))
+        approve.tap()
+        let cancel = app.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        cancel.tap()
+        XCTAssertTrue(approve.isHittable, "Cancel leaves the same server request pending.")
+        approve.tap()
+        let confirm = app.buttons["Confirm: Approve with review"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        let result = app.staticTexts["Response received by fixture."].firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 8))
+        XCTAssertFalse(approve.isHittable, "Resolved permission must not be actionable.")
+        XCTAssertFalse(app.buttons["chat-recover-viewport"].exists, "Answering must not leave the transcript empty.")
+        if wide {
+            let awaiting = app.descendants(matching: .any).matching(identifier: "chat-status-section-awaiting").firstMatch
+            XCTAssertTrue(awaiting.waitForNonExistence(timeout: 8), "A resolved request must leave Awaiting.")
+        }
+    }
+
+    @MainActor
+    func testNativeToolPermissionDenialRequiresConfirmation() throws {
+        let app = try openChat("permission-tool")
+        let deny = app.buttons["Deny"].firstMatch
+        XCTAssertTrue(deny.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "fixture-notes.txt")).firstMatch.exists)
+        deny.tap()
+        let confirm = app.buttons["Confirm: Deny"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["Response received by fixture."].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(deny.isHittable)
+    }
+
+    @MainActor
+    func testNativePiQuestionSelectThenConfirm() throws {
+        let port = ProcessInfo.processInfo.environment["TM_PI_TEST_PORT"].flatMap(UInt16.init)
+        let app = try openChat("pi-question", fixturePort: port)
+        let csv = app.buttons["CSV"].firstMatch
+        XCTAssertTrue(csv.waitForExistence(timeout: 8), app.debugDescription)
+        let submit = app.buttons["Submit answer"].firstMatch
+        XCTAssertFalse(submit.isEnabled)
+        csv.tap()
+        XCTAssertTrue(submit.isEnabled)
+        submit.tap()
+        let no = app.buttons["No"].firstMatch
+        XCTAssertTrue(no.waitForExistence(timeout: 8), app.debugDescription)
+        no.tap()
+        XCTAssertTrue(app.staticTexts["Pi fixture accepted CSV and No."].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(no.isHittable)
+    }
+
+    @MainActor
+    func testNativeAskUserQuestionSendsSelectedAnswer() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000054"
+        let app = try openChat("permission-question", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture)
+        let details = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Details")).firstMatch
+        XCTAssertTrue(details.waitForExistence(timeout: 8))
+        details.tap()
+        let send = app.buttons["Submit answer"].firstMatch
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        XCTAssertTrue(app.staticTexts["Response received by fixture."].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(send.isHittable)
+        XCTAssertFalse(app.buttons["chat-recover-viewport"].exists, "Submitting a question must retain the chat viewport.")
+    }
+
+    @MainActor
+    func testTopLevelNavigationAndMoreModuleGrid() throws {
+        let app = try openChat("sample", needsLive: false)
+        let titles = ["Chats", "Wiki", "Tasks", "More"]
+        let icons = ["bubble.left.and.bubble.right", "book", "checklist", "circle.grid.2x2"]
+        func tab(_ index: Int) -> XCUIElement {
+            let side = app.buttons["workspace-side-tab-" + titles[index].lowercased()].firstMatch
+            if side.exists { return side }
+            // The native floating strip has no TabBar accessibility container.
+            return app.buttons.matching(NSPredicate(format: "label == %@ AND identifier == %@",
+                                                     titles[index], icons[index])).firstMatch
+        }
+        func moreTab() -> XCUIElement {
+            let native = tab(3)
+            if native.exists { return native }
+            return app.tabBars.buttons["More"].firstMatch
+        }
+        let more = moreTab()
+        if !more.isHittable {
+            // A compact conversation intentionally hides the app tab bar.
+            let back = app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+                ?? app.navigationBars.firstMatch.buttons.firstMatch
+            XCTAssertTrue(back.isHittable, app.debugDescription)
+            back.tap()
+        }
+        let tabs = titles.indices.map { index in
+            let native = tab(index)
+            return native.exists ? native : app.tabBars.buttons[titles[index]].firstMatch
+        }
+        for (title, button) in zip(titles, tabs) {
+            XCTAssertTrue(button.waitForExistence(timeout: 8), "Missing top-level tab: " + title)
+        }
+        let frames = tabs.map(\.frame)
+        let horizontal = abs(frames[3].midX - frames[0].midX) > abs(frames[3].midY - frames[0].midY)
+        for pair in zip(frames, frames.dropFirst()) {
+            XCTAssertLessThan(horizontal ? pair.0.midX : pair.0.midY, horizontal ? pair.1.midX : pair.1.midY)
+        }
+        moreTab().tap()
+        XCTAssertTrue(app.navigationBars["More"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.descendants(matching: .any)["more-module-plugins"].firstMatch.exists)
+        capture("Task Manager More grid and Liquid Glass module search")
+        XCTAssertFalse(app.descendants(matching: .any)["more-module-wiki"].firstMatch.exists,
+                       "Wiki should not be duplicated in More.")
+        let search = app.searchFields["more-search"]
+        let launcher = app.buttons["more-search"]
+        let entry = launcher.exists ? launcher : search
+        XCTAssertTrue(entry.isHittable)
+        entry.tap()
+        search.typeText("Plugins")
+        XCTAssertTrue(app.descendants(matching: .any)["more-module-plugins"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["more-module-todos"].exists)
+        app.buttons["Clear text"].firstMatch.tap()
+        let todo = app.buttons["more-module-todos"]
+        XCTAssertTrue(todo.waitForExistence(timeout: 8))
+        todo.tap()
+        XCTAssertTrue(app.navigationBars["Todos"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["New Todo"].exists)
+    }
+
+    @MainActor
+    func testTaskRecentLogsNewestFirst() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18447"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let tasks = app.buttons.matching(NSPredicate(format: "label == %@", "Tasks")).firstMatch
+        XCTAssertTrue(tasks.waitForExistence(timeout: 15), app.debugDescription)
+        tasks.tap()
+        let row = app.staticTexts["Other work"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        XCTAssertTrue(app.navigationBars["Task Details"].waitForExistence(timeout: 8))
+        let newest = app.staticTexts["Fixture newest log"].firstMatch
+        let middle = app.staticTexts["Fixture middle log"].firstMatch
+        let oldest = app.staticTexts["Fixture oldest log"].firstMatch
+        XCTAssertTrue(newest.waitForExistence(timeout: 8))
+        XCTAssertTrue(middle.exists && oldest.exists)
+        XCTAssertLessThan(newest.frame.minY, middle.frame.minY)
+        XCTAssertLessThan(middle.frame.minY, oldest.frame.minY)
+    }
+
+    @MainActor
+    func testTodosFromMoreOpensEachSelectedDetail() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let more = app.buttons.matching(NSPredicate(format: "label == %@", "More")).firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 15), app.debugDescription)
+        more.tap()
+        let todos = app.buttons["more-module-todos"]
+        XCTAssertTrue(todos.waitForExistence(timeout: 8))
+        todos.tap()
+
+        func open(_ id: String, expecting expected: String) {
+            let row = app.buttons["workspace-item-" + id]
+            XCTAssertTrue(row.waitForExistence(timeout: 8))
+            row.tap()
+            XCTAssertTrue(app.navigationBars["Todo Details"].waitForExistence(timeout: 8), app.debugDescription)
+            XCTAssertTrue(app.staticTexts[expected].waitForExistence(timeout: 8),
+                          "Each row should fetch and render its own Todo, not just highlight the list.")
+        }
+
+        open("todo-cancelled", expecting: "Archived Todo detail fetched")
+        let bar = app.navigationBars["Todo Details"]
+        let back = app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+            ?? bar.buttons.firstMatch
+        XCTAssertTrue(back.isHittable, app.debugDescription)
+        back.tap()
+        XCTAssertTrue(app.navigationBars["Todos"].waitForExistence(timeout: 8))
+        open("todo-waiting", expecting: "Waiting Todo detail fetched")
+        XCTAssertFalse(app.staticTexts["Archived Todo detail fetched"].isHittable)
+        capture("More opens the selected Todo detail")
+    }
+
+    @MainActor
+    func testChatMarkdownAnalysisTableRetainsTextAndScrolls() throws {
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000083",
+                               needsLive: false, fixturePort: 18451)
+        let table = app.descendants(matching: .any)["chat-markdown-table"].firstMatch
+        XCTAssertTrue(table.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(table.isHittable)
+        let labels = app.debugDescription
+        XCTAssertTrue(labels.contains("German"))
+        XCTAssertTrue(labels.contains("2,432"))
+        XCTAssertTrue(labels.contains("98.1%"))
+        capture("Markdown table: proportions, subdued rules and right-aligned numbers")
+        let start = table.coordinate(withNormalizedOffset: CGVector(dx: 0.88, dy: 0.48))
+        let end = table.coordinate(withNormalizedOffset: CGVector(dx: 0.22, dy: 0.48))
+        start.press(forDuration: 0.1, thenDragTo: end)
+        XCTAssertTrue(table.isHittable)
+        XCTAssertTrue(app.debugDescription.contains("Release notes"))
+    }
+
+    @MainActor
+    func testLongMemoryNoteRetainsFormattedMarkdown() throws {
+        let app = try openChat("insights", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000084",
+                               needsLive: false, fixturePort: 18448)
+        app.buttons["fixed-chat-title"].tap()
+        let memory = app.buttons["Memory"].firstMatch
+        XCTAssertTrue(memory.waitForExistence(timeout: 8))
+        memory.tap()
+        let large = app.buttons["session-memory-file-large-format.md"]
+        XCTAssertTrue(large.waitForExistence(timeout: 8))
+        large.tap()
+        XCTAssertTrue(app.navigationBars["Large Markdown note"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Formatted long note"].waitForExistence(timeout: 8),
+                      "The long document's heading must be rendered without its Markdown syntax.")
+        let table = app.staticTexts["Markdown table cell"].firstMatch
+        XCTAssertTrue(table.waitForExistence(timeout: 8), "A large note should still render table cells.")
+        XCTAssertFalse(app.buttons["wiki-next-section"].exists)
+        XCTAssertFalse(app.buttons["Previous section"].exists)
+        let reader = app.scrollViews["session-memory-preview"].firstMatch
+        let laterHeading = app.staticTexts["Field note 12"].firstMatch
+        for _ in 0..<14 {
+            if laterHeading.exists, laterHeading.isHittable { break }
+            let scroll = reader.exists ? reader : app.scrollViews.firstMatch
+            scroll.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(laterHeading.exists && laterHeading.isHittable,
+                      "Later headings should be formatted and reachable by scrolling the same note.")
+        XCTAssertTrue(app.navigationBars["Large Markdown note"].isHittable)
+    }
+
+    @MainActor
+    func testMemoryOpensStandaloneNoteAndReturnsToList() throws {
+        let app = try openChat("insights", landscape: UIDevice.current.userInterfaceIdiom == .pad, needsLive: false)
+        app.buttons["fixed-chat-title"].tap()
+        let memory = app.buttons["Memory"].firstMatch
+        XCTAssertTrue(memory.waitForExistence(timeout: 8))
+        memory.tap()
+        verifyStandaloneMemoryNote(in: app)
+    }
+
+    @MainActor
+    private func verifyStandaloneMemoryNote(in app: XCUIApplication) {
+        XCTAssertTrue(app.staticTexts["These notes are shared by sessions in this project."].waitForExistence(timeout: 8))
+        let note = app.buttons["session-memory-file-review.md"]
+        XCTAssertTrue(note.waitForExistence(timeout: 8))
+        note.tap()
+        let memoryText = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "fixture evidence", "fixture evidence")
+        ).firstMatch
+        XCTAssertTrue(memoryText.waitForExistence(timeout: 8))
+        let noteBar = app.navigationBars["Review conventions"]
+        XCTAssertTrue(noteBar.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.segmentedControls["session-detail-pages"].isHittable)
+        XCTAssertFalse(app.buttons["session-detail-tab-memory"].isHittable)
+        capture("Session Memory opens a standalone Markdown reading page")
+        let noteBack = app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+            ?? noteBar.buttons.firstMatch
+        XCTAssertTrue(noteBack.isHittable, app.debugDescription)
+        noteBack.tap()
+        XCTAssertTrue(app.navigationBars["Memory"].waitForExistence(timeout: 8))
+        XCTAssertTrue(note.isHittable, "Back from preview returns directly to the Memory list.")
+
+    }
+
+    @MainActor
+    func testSessionMemoryTimelineJumpAndReport() throws {
+        let app = try openChat("insights", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        XCTAssertFalse(app.segmentedControls["session-page-picker"].exists,
+                       "The chat has no permanent page selector on either narrow or wide displays.")
+        let preview = app.descendants(matching: .any)["composer-timeline-preview"].firstMatch
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCTAssertTrue(preview.waitForExistence(timeout: 10))
+            XCTAssertTrue(preview.label.contains("Initial decision") || (preview.value as? String)?.contains("Initial decision") == true)
+        } else {
+            XCTAssertFalse(preview.exists, "The narrow composer should not display a Timeline preview.")
+        }
+        func choose(_ page: String) {
+            let title = app.buttons["fixed-chat-title"]
+            XCTAssertTrue(title.waitForExistence(timeout: 8))
+            title.tap()
+            let button = app.buttons[page].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 8))
+            button.tap()
+        }
+
+        choose("Memory")
+        verifyStandaloneMemoryNote(in: app)
+        backFromSessionDetails(in: app)
+
+        choose("Report")
+        chooseReportDay("15", in: app)
+        let reportText = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "Two records checked.", "Two records checked.")
+        ).firstMatch
+        XCTAssertTrue(reportText.waitForExistence(timeout: 8))
+        capture("Session Report date and Markdown")
+        backFromSessionDetails(in: app)
+
+        choose("Timelines")
+        XCTAssertTrue(app.staticTexts["Initial decision"].waitForExistence(timeout: 8))
+        capture("Timeline with Jump to chat")
+        app.buttons["timeline-jump-0"].tap()
+        let target = chatRows(app, containing: "Timeline source prompt in older history").firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 12))
+        XCTAssertTrue(target.isHittable)
+        capture("Timeline jumps to the older matching user prompt")
+        let anchorY = target.frame.minY
+        choose("Report")
+        backFromSessionDetails(in: app)
+        XCTAssertTrue(target.isHittable)
+        XCTAssertEqual(target.frame.minY, anchorY, accuracy: 10,
+                       "Backing out of details must leave the transcript at the same message and offset.")
+    }
+
+    @MainActor
+    func testSessionDetailsSwipesSettleOnWholePages() throws {
+        let app = try openChat("insights", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000094")
+        app.buttons["fixed-chat-title"].tap()
+        let tabs = app.segmentedControls["session-detail-pages"]
+        let sideInfo = app.buttons["session-detail-tab-chat"]
+        XCTAssertTrue(app.buttons["Details"].waitForExistence(timeout: 8))
+        let hasSideTabs = sideInfo.exists
+        XCTAssertEqual(tabs.exists, !hasSideTabs, "Do not duplicate switches in the side rail and header.")
+        let detailBar = app.navigationBars["Details"]
+        let pager = app.scrollViews["session-detail-pager"]
+        var area = pager.exists ? pager.frame : detailBar.frame
+        if hasSideTabs {
+            // Exclude the system rail from the simulated touch area.
+            area.size.width = min(area.maxX, sideInfo.frame.minX - 14) - area.minX
+        }
+        let y = pager.exists ? area.minY + area.height * 0.43 : min(app.frame.maxY - 90, area.maxY + app.frame.height * 0.49)
+        func drag(from: CGFloat, to: CGFloat, velocity: XCUIGestureVelocity) {
+            func point(_ x: CGFloat) -> XCUICoordinate {
+                app.coordinate(withNormalizedOffset: .zero).withOffset(
+                    CGVector(dx: area.minX + area.width * x - app.frame.minX, dy: y - app.frame.minY))
+            }
+            point(from).press(forDuration: 0.05, thenDragTo: point(to), withVelocity: velocity, thenHoldForDuration: 0.08)
+        }
+        func waitForPage(_ title: String) {
+            waitUntil("Swipe should settle on \(title), with that label selected.") {
+                guard app.navigationBars[title].exists else { return false }
+                if hasSideTabs {
+                    switch title {
+                    case "Details": return app.staticTexts["Session information"].isHittable
+                    case "Memory":
+                        return app.staticTexts["These notes are shared by sessions in this project."].isHittable ||
+                               app.staticTexts["Loading Memory…"].isHittable
+                    case "Timelines":
+                        return app.staticTexts["Initial decision"].isHittable ||
+                               app.staticTexts["Loading Timeline…"].isHittable
+                    default:
+                        return app.buttons["session-report-date"].isHittable ||
+                               app.staticTexts["Loading Report…"].isHittable
+                    }
+                }
+                return app.buttons[title].isSelected
+            }
+        }
+        drag(from: 0.61, to: 0.48, velocity: .slow)
+        waitForPage("Details")
+
+        drag(from: 0.86, to: 0.11, velocity: .slow)
+        waitForPage("Memory")
+        drag(from: 0.84, to: 0.13, velocity: .fast)
+        drag(from: 0.13, to: 0.84, velocity: .fast)
+        waitForPage("Memory")
+        let memoryRow = app.buttons["session-memory-file-review.md"]
+        XCTAssertTrue(memoryRow.waitForExistence(timeout: 10))
+        let memoryX = memoryRow.frame.minX
+
+        drag(from: 0.86, to: 0.11, velocity: .slow)
+        waitForPage("Timelines")
+        XCTAssertTrue(app.staticTexts["Initial decision"].waitForExistence(timeout: 10))
+        drag(from: 0.86, to: 0.11, velocity: .slow)
+        waitForPage("Report")
+        XCTAssertTrue(app.descendants(matching: .any)["session-report-calendar"].firstMatch.waitForExistence(timeout: 10))
+        app.buttons["Memory"].tap()
+        waitForPage("Memory")
+        let initialGeometry = NSPredicate { _, _ in
+            memoryRow.exists && abs(memoryRow.frame.minX - memoryX) <= 2
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: initialGeometry, object: nil)], timeout: 6),
+                       .completed, "Returning to Memory should align the whole page to the same edge.")
+        capture("Session details after rapid horizontal paging")
+        backFromSessionDetails(in: app)
+    }
+
+    @MainActor
+    func testSessionFilesPreviewsCSVTSVJSONAndImage() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        app.buttons["fixed-chat-title"].tap()
+        let files = app.buttons["Files"]
+        XCTAssertTrue(files.waitForExistence(timeout: 8), app.debugDescription)
+        files.tap()
+        XCTAssertTrue(app.navigationBars["Files"].waitForExistence(timeout: 8))
+        let browser = app.descendants(matching: .any)["chat-session-workspace-files"].firstMatch
+        XCTAssertTrue(browser.waitForExistence(timeout: 8))
+
+        func open(_ path: String) {
+            let row = app.buttons["workspace-file-" + path]
+            XCTAssertTrue(row.waitForExistence(timeout: 8), app.debugDescription)
+            row.tap()
+        }
+        func returnToFiles(_ name: String) {
+            let bar = app.navigationBars[name]
+            XCTAssertTrue(bar.waitForExistence(timeout: 8))
+            let back = app.buttons["BackButton"]
+            if back.exists { back.tap() } else { bar.buttons.firstMatch.tap() }
+            XCTAssertTrue(browser.waitForExistence(timeout: 8))
+        }
+
+        open("./data/summary.csv")
+        XCTAssertTrue(app.staticTexts["Category"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["North, West"].exists)
+        XCTAssertTrue(app.staticTexts["12"].exists)
+        capture("CSV columns and a quoted cell")
+        returnToFiles("summary.csv")
+
+        open("./data/checkpoints.tsv")
+        XCTAssertTrue(app.staticTexts["Step"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Preparation"].exists)
+        XCTAssertTrue(app.staticTexts["Ready"].exists)
+        capture("TSV columns")
+        returnToFiles("checkpoints.tsv")
+
+        open("./data/settings.json")
+        let json = app.staticTexts["workspace-text-preview"]
+        XCTAssertTrue(json.waitForExistence(timeout: 8))
+        XCTAssertTrue(json.label.contains("Fixture JSON"))
+        returnToFiles("settings.json")
+
+        open("./images/tm-workspace-confirmed-pixel.png")
+        XCTAssertTrue(app.images["workspace-image-preview"].waitForExistence(timeout: 8))
+        let save = app.buttons["workspace-file-save"]
+        XCTAssertTrue(save.exists && save.isEnabled)
+        save.tap()
+        let systemSave = app.buttons["DOCPicker.actionButton"]
+        // Wait for the out-of-process document picker to publish its AX tree.
+        XCTAssertTrue(systemSave.waitForExistence(timeout: 22), app.debugDescription)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let filename = app.textFields["DOCPicker.filenameTextField"]
+            XCTAssertEqual(filename.value as? String, "tm-workspace-confirmed-pixel")
+        }
+        capture("Native Save to Files picker")
+        systemSave.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["workspace-file-exported"].firstMatch.waitForExistence(timeout: 18),
+                      app.debugDescription)
+    }
+
+    @MainActor
+    func testReportUsesCalendarAndOpensChosenDate() throws {
+        let app = try openChat("insights", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        app.buttons["fixed-chat-title"].tap()
+        app.buttons["Report"].tap()
+        let date = app.buttons["session-report-date"]
+        let calendar = app.descendants(matching: .any)["session-report-calendar"].firstMatch
+        XCTAssertTrue(calendar.waitForExistence(timeout: 8), "Report opens on the date calendar.")
+        XCTAssertTrue(app.navigationBars["Report"].exists)
+        XCTAssertFalse(app.staticTexts["Daily review"].exists, "Do not open today's report automatically.")
+        XCTAssertTrue(app.staticTexts["Dates with a report"].exists)
+        capture("Report dates in the native calendar")
+        chooseReportDay("14", in: app)
+        XCTAssertTrue(calendar.waitForNonExistence(timeout: 8))
+        XCTAssertEqual(date.value as? String, "2026-12-14")
+        XCTAssertTrue(app.staticTexts["No report generated for this date"].waitForExistence(timeout: 8))
+        date.tap()
+        XCTAssertTrue(calendar.waitForExistence(timeout: 8))
+        chooseReportDay("15", in: app)
+        XCTAssertTrue(app.staticTexts["Daily review"].waitForExistence(timeout: 8))
+        XCTAssertEqual(date.value as? String, "2026-12-15")
+        backFromSessionDetails(in: app)
+    }
+
+    @MainActor
+    private func chooseReportDay(_ number: String, in app: XCUIApplication) {
+        let calendar = app.descendants(matching: .any)["session-report-calendar"].firstMatch
+        XCTAssertTrue(calendar.waitForExistence(timeout: 10))
+        let pattern = "^" + number + "$|.*December " + number + ".*|.*" + number + " December.*"
+        let day = calendar.descendants(matching: .any).matching(NSPredicate(format: "label MATCHES[c] %@", pattern)).firstMatch
+        XCTAssertTrue(day.waitForExistence(timeout: 8), app.debugDescription)
+        day.tap()
+    }
+
+    @MainActor
+    func testMessageMenuLetsMeQuoteWithoutSendingAndOpenAskComposer() throws {
+        let app = try openChat()
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        for title in ["Pin", "Fork as new session", "Fork to Ask", "Fork as subagent",
+                      "Prepend to Notes", "Create a Note", "Copy", "Quote to input", "Copy link"] {
+            XCTAssertTrue(app.buttons[title].exists, title)
+        }
+        capture("Native message actions")
+        app.buttons["Quote to input"].tap()
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue((editor.value as? String)?.hasPrefix("> Ready for a message") == true)
+        XCTAssertFalse(chatRows(app, containing: "> Ready for a message").matching(NSPredicate(format: "label BEGINSWITH 'You'")).firstMatch.exists)
+        row.press(forDuration: 1)
+        app.buttons["Fork to Ask"].tap()
+        XCTAssertTrue(app.navigationBars["Fork to Ask"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["message-fork-send"].exists)
+        XCTAssertFalse(app.buttons["message-fork-send"].isEnabled, "Opening the branch composer must not dispatch anything.")
+    }
+
+    @MainActor
+    func testStartSubagentIsOutsideFormAndEnabledOnlyWithTask() throws {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let app = try openChat(landscape: pad)
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        app.buttons["Fork as subagent"].tap()
+        let start = app.buttons["message-fork-send"]
+        let task = app.descendants(matching: .any)["message-fork-prompt"].firstMatch
+        XCTAssertTrue(start.waitForExistence(timeout: 8))
+        XCTAssertTrue(task.waitForExistence(timeout: 8))
+        XCTAssertEqual(start.label, "Start subagent")
+        XCTAssertFalse(start.isEnabled)
+        if pad {
+            XCTAssertLessThan(start.frame.maxY, task.frame.minY)
+        } else {
+            XCTAssertGreaterThanOrEqual(start.frame.minX, task.frame.maxX)
+        }
+        task.tap()
+        task.typeText("Fixture task, do not send")
+        XCTAssertTrue(start.isEnabled)
+        XCTAssertTrue(start.isHittable)
+        capture("Start subagent in the native toolbar")
+    }
+
+    @MainActor
+    func testChatShowsRecordedModelAndTimeInsteadOfAssistantLabel() throws {
+        let app = try openChat()
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        let label = row.label
+        XCTAssertTrue(label.contains("previous-model"), label)
+        XCTAssertFalse(label.contains("Assistant"), label)
+        XCTAssertFalse(label.contains("orbit"), label)
+        XCTAssertTrue(label.contains("14"), label)
+        capture("Recorded model and message time in the bubble footer")
+    }
+
+    @MainActor
+    func testMessageMenuSelectsPartOfBubbleInNativeTextView() throws {
+        let app = try openChat()
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        let select = app.buttons["Select text"]
+        XCTAssertTrue(select.waitForExistence(timeout: 8))
+        select.tap()
+        let text = app.textViews["chat-message-selection"]
+        XCTAssertTrue(text.waitForExistence(timeout: 8))
+        XCTAssertEqual(text.value as? String, "Ready for a message")
+        let firstWord = text.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: 34, dy: 18))
+        firstWord.press(forDuration: 0.8)
+        let copy = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Copy")).firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["chat-message-copy"].exists)
+        capture("Native partial text selection from a message")
+        copy.tap()
+    }
+
+    @MainActor
+    func testSessionListMenuOffersSafePreviewAndConfirmedMaintenance() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let row = app.buttons["chat-session-sample"]
+        if !row.exists || !row.isHittable {
+            let back = app.buttons["BackButton"]
+            if back.exists { back.tap() }
+        }
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        let preview = app.buttons["chat-session-action-preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.buttons["chat-session-action-fork"].exists)
+        XCTAssertTrue(app.buttons["chat-session-action-files"].exists)
+        XCTAssertTrue(app.buttons["chat-session-action-delete"].exists)
+        XCTAssertFalse(app.buttons["Open in Gather View"].exists)
+        preview.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["chat-session-history-preview"].firstMatch.waitForExistence(timeout: 8))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.descendants(matching: .any)["chat-session-list"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testDuoBookPlacesSessionListAndChatOnOppositeHalvesWithoutGroups() throws {
+        let app = try openChat(landscape: true, duoBook: true)
+        let list = app.descendants(matching: .any)["chat-session-list"].firstMatch
+        let history = app.scrollViews["chat-history"]
+        waitUntil("The list should end at the hinge, with chat on its right.") {
+            let midX = app.windows.firstMatch.frame.midX
+            return list.exists && history.exists && app.textViews["chat-composer"].isHittable
+                && abs(list.frame.maxX - midX) <= 3
+                && abs(history.frame.minX - midX) <= 3
+        }
+        XCTAssertFalse(app.buttons["chat-scope-all"].isHittable)
+        capture("Duo book layout: list and conversation meet at the center")
+        app.buttons["chat-book-groups-toggle"].tap()
+        XCTAssertTrue(app.buttons["chat-scope-all"].waitForExistence(timeout: 8))
+        app.buttons["chat-scope-all"].tap()
+        XCTAssertTrue(app.buttons["chat-session-sample"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.textViews["chat-composer"].isHittable)
+        XCTAssertEqual(list.frame.maxX, app.windows.firstMatch.frame.midX, accuracy: 3)
+    }
+
+    @MainActor
+    func testSessionDetailsUsesTheSameBottomEdgeAsSidebar() throws {
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let sidebar = app.descendants(matching: .any)["chat-session-list"].firstMatch
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 8), "This check needs a split view.")
+        app.buttons["fixed-chat-title"].tap()
+        let details = app.collectionViews.containing(.staticText, identifier: "Session information").firstMatch
+        XCTAssertTrue(details.waitForExistence(timeout: 10), app.debugDescription)
+        capture("Expanded Duo: session details and sidebar share the bottom edge")
+        XCTAssertEqual(details.frame.maxY, sidebar.frame.maxY, accuracy: 3,
+                       "The right panel must not stop short of the left list.")
+    }
+
+    @MainActor
+    func testWideSessionDetailsUsesOneCanvasUnderSegments() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad)
+        // The screenshot stores a portrait pixel buffer with a landscape
+        // orientation tag. Normalize it before sampling window coordinates.
+        func orientedImage(_ shot: XCUIScreenshot) throws -> CGImage {
+            let source = try XCTUnwrap(CGImageSourceCreateWithData(shot.pngRepresentation as CFData, nil))
+            let size = try XCTUnwrap(shot.image.cgImage)
+            return try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height)
+            ] as CFDictionary))
+        }
+
+        let app = try openChat("sample", landscape: true)
+        let sideTab = app.buttons["workspace-side-tab-chats"]
+        XCTAssertTrue(sideTab.waitForExistence(timeout: 8))
+        let transcriptImage = try orientedImage(XCUIScreen.main.screenshot())
+        app.buttons["fixed-chat-title"].tap()
+        let segments = app.segmentedControls["session-detail-pages"]
+        XCTAssertTrue(segments.waitForExistence(timeout: 8))
+        let details = app.collectionViews.containing(.staticText, identifier: "Session information").firstMatch
+        XCTAssertTrue(details.waitForExistence(timeout: 8))
+        let shot = XCUIScreen.main.screenshot()
+        let image = try orientedImage(shot)
+        let window = app.windows.firstMatch.frame
+        let x = min(segments.frame.minX - 12, details.frame.minX + 9)
+        XCTAssertGreaterThan(x, window.midX * 0.45)
+        let header = CGPoint(x: x, y: segments.frame.midY)
+        let body = CGPoint(x: x, y: details.frame.minY + 6)
+
+        func sample(_ point: CGPoint, in image: CGImage) throws -> [UInt8] {
+            let scaleX = CGFloat(image.width) / window.width
+            let scaleY = CGFloat(image.height) / window.height
+            let crop = CGRect(x: ((point.x - window.minX) * scaleX).rounded(),
+                              y: ((point.y - window.minY) * scaleY).rounded(),
+                              width: 1, height: 1)
+            let pixel = try XCTUnwrap(image.cropping(to: crop))
+            var rgba = [UInt8](repeating: 0, count: 4)
+            let drawn = rgba.withUnsafeMutableBytes { bytes -> Bool in
+                guard let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+                      let context = CGContext(data: bytes.baseAddress, width: 1, height: 1,
+                                              bitsPerComponent: 8, bytesPerRow: 4, space: rgb,
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+                context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+                return true
+            }
+            XCTAssertTrue(drawn)
+            return rgba
+        }
+        func colorDifference(_ a: [UInt8], _ b: [UInt8]) -> Int {
+            zip(a.prefix(3), b.prefix(3)).map { pair in abs(Int(pair.0) - Int(pair.1)) }.max() ?? 0
+        }
+        let top = try sample(header, in: image)
+        let bottom = try sample(body, in: image)
+        // Sample fixed window gutters, well clear of the rail's icon frame
+        // and toolbar. An AX button frame can move during the navigation push.
+        let railPoint = CGPoint(x: window.maxX - 28, y: window.minY + window.height * 0.42)
+        let paneEdge = CGPoint(x: window.maxX - 88, y: railPoint.y)
+        let rail = try sample(railPoint, in: image)
+        let pane = try sample(paneEdge, in: image)
+        let originalRail = try sample(railPoint, in: transcriptImage)
+        let attachment = XCTAttachment(screenshot: shot)
+        attachment.name = "Session Details shared canvas"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        XCTAssertLessThanOrEqual(colorDifference(top, bottom), 3, "Header and body must share one canvas.")
+        XCTAssertLessThanOrEqual(colorDifference(rail, pane), 3,
+                                 "No strip between the reading pane and right rail. RGB: \(rail), \(pane)")
+        XCTAssertGreaterThan(colorDifference(originalRail, rail), 3,
+                             "The rail switches surface when entering grouped details.")
+        backFromSessionDetails(in: app)
+        XCTAssertTrue(app.textViews["chat-composer"].waitForExistence(timeout: 8))
+        let returned = try orientedImage(XCUIScreen.main.screenshot())
+        let restoredRail = try sample(railPoint, in: returned)
+        XCTAssertLessThanOrEqual(colorDifference(restoredRail, originalRail), 3,
+                                 "Going back restores the original reading surface to the rail.")
+    }
+
+    @MainActor
+    func testThinkingHistoryIsCollapsedAndRedactedBlocksStayHidden() throws {
+        let app = try openChat("tool-records")
+        let toggle = app.descendants(matching: .any)["chat-thinking-toggle"].firstMatch
+        for _ in 0..<4 where !toggle.exists || !toggle.isHittable { app.swipeDown(velocity: .slow) }
+        XCTAssertTrue(toggle.waitForExistence(timeout: 8))
+        let thought = app.staticTexts["Public fixture reasoning summary."]
+        XCTAssertFalse(thought.exists, "History starts with Thinking collapsed.")
+        toggle.tap()
+        XCTAssertTrue(thought.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["Not a public block"].exists)
+        capture("Public Thinking expanded in transcript")
+        toggle.tap()
+        XCTAssertTrue(thought.waitForNonExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testLostSendResponseReconcilesWithoutResending() throws {
+        let app = try openChat()
+        let editor = app.textViews["chat-composer"]
+        let prompt = "fixture accepted before response was lost"
+        editor.tap()
+        editor.typeText(prompt)
+        app.buttons["chat-send"].tap()
+        let row = chatRows(app, containing: prompt)
+        XCTAssertTrue(row.firstMatch.waitForExistence(timeout: 10))
+        XCTAssertEqual(row.count, 1)
+        XCTAssertFalse(app.buttons["chat-resend"].exists)
+        XCTAssertFalse(app.staticTexts["Delivery not confirmed."].exists)
+    }
+
+    @MainActor
+    func testRunnerRetryShowsAttemptAndClearsWhenReplyLands() throws {
+        let app = try openChat()
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("fixture server retry")
+        app.buttons["chat-send"].tap()
+        let status = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS %@ OR value CONTAINS %@", "Retrying (429) · 2/10", "Retrying (429) · 2/10"
+        )).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        capture("Server retry status and countdown")
+        XCTAssertTrue(chatRows(app, containing: "Runner retry finished").firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(status.waitForNonExistence(timeout: 6))
+    }
+
+    @MainActor
+    func testChatTitleCapsuleRemainsAfterClearTopEdge() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000056"
+        let app = try openChat("scroll-stress", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false)
+        let capsule = app.buttons["fixed-chat-title"].firstMatch
+        XCTAssertTrue(capsule.waitForExistence(timeout: 10))
+        let newest = app.descendants(matching: .any).matching(identifier: "chat-turn-stress-100").firstMatch
+        waitUntil("Title and the chat must show together.") { capsule.isHittable && newest.isHittable }
+        capture("Chat title capsule with clear surrounding content")
+    }
+
+    @MainActor
+    func testChatPhotoOnlyHistoryAndUploadShowNativePreviews() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000051"
+        let app = try openChat("image-chat", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture,
+                               attachmentFixture: true, needsLive: false, fixturePort: 18479)
+        let received = app.descendants(matching: .any).matching(identifier: "chat-turn-inline-reply-photo").firstMatch
+        let photo = received.buttons["chat-photo"].firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 12))
+        photo.tap()
+        let full = app.images["chat-photo-full-rendered"].firstMatch
+        XCTAssertTrue(full.waitForExistence(timeout: 8))
+        app.buttons["Done"].firstMatch.tap()
+        app.buttons["composer-attach"].tap()
+        app.buttons["Files on this device"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["composer-remove-attachment"].firstMatch.waitForExistence(timeout: 10))
+        let send = app.buttons["chat-send"].firstMatch
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        waitUntil("Sending an image without text must leave a second in-chat image.") {
+            app.buttons.matching(identifier: "chat-photo").count == 2 &&
+            !app.buttons["composer-remove-attachment"].exists
+        }
+        let sent = app.buttons.matching(identifier: "chat-photo").element(boundBy: 1)
+        sent.tap()
+        XCTAssertTrue(full.waitForExistence(timeout: 10))
+        capture("Native viewer for a sent chat image")
+    }
+
+    @MainActor
+    func testTodoConcurrencyRequiresExplicitSave() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local test fixture.")
+        #else
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18479"
+        app.launch()
+        addTeardownBlock { @MainActor in
+            if (self.testRun?.failureCount ?? 0) > 0 {
+                let tree = XCTAttachment(string: app.debugDescription)
+                tree.lifetime = .keepAlways
+                self.add(tree)
+                self.capture("Native Todo concurrency failure")
+            }
+        }
+        let more = wide ? app.buttons["workspace-side-tab-more"].firstMatch : app.tabBars.buttons["More"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 12))
+        more.tap()
+        let todos = app.buttons["more-module-todos"].firstMatch
+        XCTAssertTrue(todos.waitForExistence(timeout: 10))
+        todos.tap()
+        let settings = app.buttons["todo-settings"].firstMatch
+        if !settings.isHittable {
+            let overflow = app.buttons["More Options"].firstMatch
+            if overflow.exists { overflow.tap() }
+        }
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        let stepper = app.steppers["todo-concurrency-stepper"].firstMatch
+        XCTAssertTrue(stepper.waitForExistence(timeout: 10))
+        let save = app.buttons["todo-concurrency-save"].firstMatch
+        XCTAssertFalse(save.isEnabled)
+        stepper.buttons["todo-concurrency-stepper-Increment"].tap()
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        XCTAssertTrue(app.alerts["Change server concurrency?"].waitForExistence(timeout: 5))
+        app.alerts.buttons["Apply"].tap()
+        waitUntil("Save must show the new server limit.") {
+            !save.isEnabled && app.staticTexts["todo-concurrency-current"].label.contains("3")
+        }
+        capture("Native Todo concurrency settings saved")
+        #endif
+    }
+
+    @MainActor
+    func testTodoEditsBriefAndReceivesQuestionAnswer() async throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local test fixture.")
+        #else
+        let fixture = UUID().uuidString
+        let port = UInt16(18478)
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = fixture
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
+        app.launch()
+        addTeardownBlock { @MainActor in
+            if (self.testRun?.failureCount ?? 0) > 0 {
+                let tree = XCTAttachment(string: app.debugDescription)
+                tree.lifetime = .keepAlways
+                self.add(tree)
+                self.capture("Native Todo editing and discussion failure")
+            }
+        }
+        let more = wide ? app.buttons["workspace-side-tab-more"].firstMatch : app.tabBars.buttons["More"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 12))
+        more.tap()
+        let todos = app.buttons["more-module-todos"].firstMatch
+        XCTAssertTrue(todos.waitForExistence(timeout: 10))
+        todos.tap()
+        let row = app.buttons["workspace-item-todo-waiting"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let edit = app.buttons["todo-edit"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        waitUntil("Detail must finish loading before editing.") { edit.isEnabled && edit.isHittable }
+        edit.tap()
+        let title = app.textFields["Title"].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        let previous = title.value as? String ?? ""
+        title.tap()
+        title.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count) + "Revised todo")
+        let save = app.buttons["Save"].firstMatch
+        XCTAssertTrue(save.waitForExistence(timeout: 8))
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Revised todo"].firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["Waiting User"].firstMatch.exists)
+        let ask = app.buttons["todo-ask-question"].firstMatch
+        if !ask.isHittable { app.swipeUp() }
+        waitUntil("Discussion must load before asking.") { ask.isEnabled && ask.isHittable }
+        ask.tap()
+        let input = app.descendants(matching: .any).matching(identifier: "todo-question-input").firstMatch
+        XCTAssertTrue(input.waitForExistence(timeout: 8))
+        input.tap()
+        input.typeText("What is next?")
+        app.buttons["todo-question-send"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Queued"].firstMatch.waitForExistence(timeout: 12))
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/test-\(fixture)/api/todos/todo-waiting/fixture-answer"))
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let state = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual(state?["answered"] as? Int, 1)
+        XCTAssertTrue(app.staticTexts["The fixture confirmed the next step."].firstMatch.waitForExistence(timeout: 14))
+        capture("Native Todo discussion with an answered question")
+        try await verifyTodoTidyFlow(in: app, fixture: fixture, port: port)
+        #endif
+    }
+
+    @MainActor
+    func testTodoDiscussionSummaryFromExistingAnswers() async throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local fixture.")
+        #else
+        let fixture = "00000000-0000-4000-8000-000000000102"
+        let port = UInt16(18478)
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = fixture
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
+        app.launch()
+        let more = wide ? app.buttons["workspace-side-tab-more"].firstMatch : app.tabBars.buttons["More"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 12))
+        more.tap()
+        let todos = app.buttons["more-module-todos"].firstMatch
+        XCTAssertTrue(todos.waitForExistence(timeout: 10))
+        todos.tap()
+        let row = app.buttons["workspace-item-todo-waiting"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let answer = app.staticTexts["The fixture confirmed the next step."].firstMatch
+        for _ in 0..<3 where !answer.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(answer.waitForExistence(timeout: 10))
+        try await verifyTodoTidyFlow(in: app, fixture: fixture, port: port)
+        capture("Todo discussion summary on wide layout")
+        #endif
+    }
+
+    @MainActor private func verifyTodoTidyFlow(in app: XCUIApplication, fixture: String, port: UInt16) async throws {
+        let tidy = app.buttons["todo-discussion-tidy"].firstMatch
+        for _ in 0..<4 where !tidy.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(tidy.isHittable)
+        tidy.tap()
+        let generate = app.buttons["Generate summary"].firstMatch
+        XCTAssertTrue(generate.waitForExistence(timeout: 10))
+
+        let countURL = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/test-\(fixture)/api/todos/todo-waiting/fixture-tidy-count"))
+        var countRequest = URLRequest(url: countURL)
+        countRequest.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        func tidyCount() async throws -> Int? {
+            let (countData, _) = try await URLSession.shared.data(for: countRequest)
+            let value = try JSONSerialization.jsonObject(with: countData) as? [String: Int]
+            return value?["count"]
+        }
+        let countBeforeConfirm = try await tidyCount()
+        XCTAssertEqual(countBeforeConfirm, 0)
+        generate.tap()
+        XCTAssertTrue(app.navigationBars["Discussion summary"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Fixture discussion consolidated.")).firstMatch.waitForExistence(timeout: 10))
+        app.buttons["Close"].firstMatch.tap()
+        let saved = app.buttons["todo-discussion-summary-open"].firstMatch
+        for _ in 0..<4 where !saved.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(saved.isHittable)
+        saved.tap()
+        XCTAssertTrue(app.navigationBars["Discussion summary"].waitForExistence(timeout: 12))
+        let countAfterReading = try await tidyCount()
+        XCTAssertEqual(countAfterReading, 1, "Reopening a summary must not charge for another generation.")
+    }
+
+    @MainActor
+    func testTodoLifecycleRequiresConfirmationAndReadsNewStatus() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local fixture.")
+        #else
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18478"
+        app.launch()
+        let more = wide ? app.buttons["workspace-side-tab-more"].firstMatch : app.tabBars.buttons["More"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 12))
+        more.tap()
+        let todos = app.buttons["more-module-todos"].firstMatch
+        XCTAssertTrue(todos.waitForExistence(timeout: 10))
+        todos.tap()
+        let row = app.buttons["workspace-item-todo-waiting"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let resume = app.buttons["todo-resume"].firstMatch
+        for _ in 0..<3 where !resume.isHittable { app.swipeUp(velocity: .slow) }
+        waitUntil("The stopped todo must load before resuming.") { resume.isEnabled && resume.isHittable }
+        resume.tap()
+        let confirmResume = app.buttons["Confirm resume"].firstMatch
+        XCTAssertTrue(confirmResume.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["todo-cancel"].exists)
+        confirmResume.tap()
+
+        let stop = app.buttons["todo-cancel"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 10))
+        for _ in 0..<3 where !stop.isHittable { app.swipeUp(velocity: .slow) }
+        stop.tap()
+        let confirmCancellation = app.buttons["Confirm cancellation"].firstMatch
+        XCTAssertTrue(confirmCancellation.waitForExistence(timeout: 8))
+        XCTAssertFalse(resume.exists)
+        confirmCancellation.tap()
+        XCTAssertTrue(app.staticTexts["Server status: Cancelled"].firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(resume.exists)
+        XCTAssertFalse(stop.exists)
+        #endif
+    }
+
+    @MainActor
+    func testArchiveAndRestoreTaskThroughArchivedList() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local test fixture.")
+        #else
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18477"
+        app.launch()
+        let tab = wide ? app.buttons["workspace-side-tab-tasks"].firstMatch : app.tabBars.buttons["Tasks"].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 12))
+        tab.tap()
+        let job = app.buttons["workspace-item-job-working"].firstMatch
+        XCTAssertTrue(job.waitForExistence(timeout: 10))
+        job.tap()
+        let archive = app.buttons["task-toggle-archive"].firstMatch
+        XCTAssertTrue(archive.waitForExistence(timeout: 8))
+        if !archive.isHittable { app.swipeUp() }
+        archive.tap()
+        let confirm = app.alerts["Archive this task?"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 6))
+        confirm.buttons["Cancel"].tap()
+        XCTAssertFalse(app.staticTexts["task-archived-label"].exists)
+        archive.tap()
+        confirm.buttons["Archive"].tap()
+        XCTAssertTrue(app.staticTexts["Task archived."].firstMatch.waitForExistence(timeout: 8))
+        if !wide { app.navigationBars.firstMatch.buttons.firstMatch.tap() }
+        XCTAssertFalse(job.exists)
+        func openScope(_ label: String) {
+            let option = app.descendants(matching: .any).matching(identifier: "tasks-toggle-archive").firstMatch
+            if option.exists && option.isHittable {
+                option.tap()
+            } else {
+                let settings = app.navigationBars["Tasks"].firstMatch
+                let ellipsis = settings.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "More")).firstMatch
+                if ellipsis.exists { ellipsis.tap() } else { settings.buttons.allElementsBoundByIndex.last?.tap() }
+                let command = app.descendants(matching: .any).matching(identifier: label).firstMatch
+                XCTAssertTrue(command.waitForExistence(timeout: 5), app.debugDescription)
+                command.tap()
+            }
+        }
+        openScope("Show archived tasks")
+        XCTAssertTrue(app.staticTexts["tasks-archive-scope"].firstMatch.waitForExistence(timeout: 6)
+                      || app.descendants(matching: .any)["tasks-archive-scope"].firstMatch.exists)
+        XCTAssertTrue(job.waitForExistence(timeout: 8))
+        job.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["task-archived-label"].firstMatch.waitForExistence(timeout: 8))
+        capture("Archived task preserves status and its logs")
+        XCTAssertTrue(archive.waitForExistence(timeout: 8))
+        if !archive.isHittable { app.swipeUp() }
+        archive.tap()
+        let restore = app.alerts["Restore this task?"].firstMatch
+        XCTAssertTrue(restore.waitForExistence(timeout: 6))
+        restore.buttons["Restore"].tap()
+        XCTAssertTrue(app.staticTexts["Task restored."].firstMatch.waitForExistence(timeout: 8))
+        if !wide { app.navigationBars.firstMatch.buttons.firstMatch.tap() }
+        XCTAssertFalse(job.exists)
+        openScope("Show main list")
+        XCTAssertTrue(job.waitForExistence(timeout: 8))
+        #endif
+    }
+
+    @MainActor
+    func testTaskFeedbackWaitsForServerAcknowledgment() async throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local test fixture.")
+        #else
+        let fixture = UUID().uuidString
+        let port = UInt16(18477)
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = fixture
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
+        app.launch()
+        addTeardownBlock { @MainActor in
+            if (self.testRun?.failureCount ?? 0) > 0 {
+                let tree = XCTAttachment(string: app.debugDescription)
+                tree.lifetime = .keepAlways
+                self.add(tree)
+                self.capture("Native task feedback failure")
+            }
+        }
+        let tab = wide ? app.buttons["workspace-side-tab-tasks"].firstMatch : app.tabBars.buttons["Tasks"].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 12))
+        tab.tap()
+        let job = app.buttons["workspace-item-job-working"].firstMatch
+        XCTAssertTrue(job.waitForExistence(timeout: 10))
+        job.tap()
+        let actionMenu = app.buttons["task-feedback-actions"].firstMatch
+        XCTAssertTrue(actionMenu.waitForExistence(timeout: 12))
+        if !actionMenu.isHittable { app.swipeUp() }
+        waitUntil("Task actions must become available after feedback loads.") { actionMenu.isEnabled && actionMenu.isHittable }
+        actionMenu.tap()
+        let cancelOption = app.descendants(matching: .any).matching(identifier: "Request cancellation").firstMatch
+        XCTAssertTrue(cancelOption.waitForExistence(timeout: 6))
+        cancelOption.tap()
+        let keep = app.buttons["Keep running"].firstMatch
+        XCTAssertTrue(keep.waitForExistence(timeout: 6))
+        keep.tap()
+        actionMenu.tap()
+        let pauseOption = app.descendants(matching: .any).matching(identifier: "Pause").firstMatch
+        XCTAssertTrue(pauseOption.waitForExistence(timeout: 6))
+        pauseOption.tap()
+        let pending = app.staticTexts["Awaiting acknowledgment"].firstMatch
+        XCTAssertTrue(pending.waitForExistence(timeout: 10))
+        XCTAssertFalse(actionMenu.isEnabled, "An outstanding command prevents another control request.")
+        XCTAssertTrue(app.staticTexts["Running"].firstMatch.exists)
+        capture("Task feedback queued separately from task status")
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/test-\(fixture)/api/tasks/job-working/fixture-ack"))
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let state = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual(state?["acknowledged"] as? Int, 1, "Declining cancellation must not have sent a request.")
+        XCTAssertTrue(app.staticTexts["Acknowledged"].firstMatch.waitForExistence(timeout: 14))
+        XCTAssertTrue(app.staticTexts["Running"].firstMatch.exists, "ACK alone must not change actual status.")
+        capture("Task acknowledgment visible beside its real status")
+        #endif
+    }
+
+    @MainActor
+    func testChatSearchFindsArchivedMessageWithoutWakingSession() async throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses a local test fixture.")
+        #else
+        let fixture = UUID().uuidString
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        let port = UInt16(18476)
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = fixture
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
+        app.launch()
+        addTeardownBlock { @MainActor in
+            if (self.testRun?.failureCount ?? 0) > 0 {
+                let tree = XCTAttachment(string: app.debugDescription)
+                tree.lifetime = .keepAlways
+                self.add(tree)
+                self.capture("Native chat search failure")
+            }
+        }
+        let all = app.buttons["chat-scope-all"]
+        let list = app.descendants(matching: .any).matching(identifier: "chat-session-list").firstMatch
+        if !list.waitForExistence(timeout: 3) {
+            XCTAssertTrue(all.waitForExistence(timeout: 12))
+            all.tap()
+        }
+        let searchID = "chat-session-bottom-search"
+        let field = wide
+            ? app.searchFields[searchID].firstMatch
+            : app.searchFields["Search chats and messages"].firstMatch
+        let dock = app.buttons[searchID]
+        if wide, dock.waitForExistence(timeout: 2), dock.isHittable { dock.tap() }
+        if !wide, !field.isHittable, list.isHittable { list.swipeDown(velocity: .slow) }
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        field.tap()
+        field.typeText("archived")
+        let hit = app.buttons["chat-search-hit-archived-checkpoint"]
+        XCTAssertTrue(hit.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["chat-search-hit-private-hit"].exists)
+        capture("Native chat search results")
+        hit.tap()
+        let archive = app.descendants(matching: .any).matching(identifier: "chat-turn-archived-checkpoint").firstMatch
+        waitUntil("Opening a search result must scroll to the older message.") { archive.exists && archive.isHittable }
+        XCTAssertTrue(app.buttons["chat-resume"].exists)
+        XCTAssertFalse(app.textViews["chat-composer"].exists)
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port)/test-\(fixture)/api/claudes/paused/stream-requests"))
+        var req = URLRequest(url: url)
+        req.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let state = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        XCTAssertEqual(state?["count"] as? Int, 0)
+        XCTAssertEqual(state?["running"] as? Bool, false)
+        capture("Archived search result in paused chat")
+        #endif
+    }
+
+    @MainActor
+    func testPausedHistoryAndTimelineRequireExplicitResume() throws {
+        let app = try openChat("paused-insights", fixture: "00000000-0000-4000-8000-000000000091")
+        let resume = app.buttons["chat-resume"]
+        XCTAssertTrue(resume.exists)
+        XCTAssertFalse(app.textViews["chat-composer"].exists)
+        let title = app.buttons["fixed-chat-title"]
+        XCTAssertEqual(title.value as? String, "Session paused")
+        title.tap()
+        app.buttons["Timelines"].tap()
+        XCTAssertTrue(app.buttons["timeline-jump-0"].waitForExistence(timeout: 12))
+        app.buttons["timeline-jump-0"].tap()
+        XCTAssertTrue(chatRows(app, containing: "Timeline source prompt in older history").firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(resume.exists)
+        XCTAssertFalse(app.textViews["chat-composer"].exists)
+        resume.doubleTap()
+        XCTAssertTrue(app.textViews["chat-composer"].waitForExistence(timeout: 12))
+        XCTAssertFalse(resume.exists)
+    }
+
+    @MainActor
+    func testResumeFailureLeavesHistoryReadable() throws {
+        let app = try openChat("paused-rejected", fixture: "00000000-0000-4000-8000-000000000092")
+        app.buttons["chat-resume"].tap()
+        XCTAssertTrue(app.staticTexts["Could not resume the session. Try again."].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["chat-resume"].isEnabled)
+        XCTAssertFalse(app.textViews["chat-composer"].exists)
+        XCTAssertTrue(chatRows(app, containing: "The current reply is done.").firstMatch.exists)
+    }
+
+    @MainActor
+    func testCompactGroupTapStopsAtSessionList() throws {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("Requires a narrow iPhone screen.") }
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let design = app.buttons["chat-group-alpha"]
+        let sample = app.buttons["chat-session-sample"]
+        let composer = app.textViews["chat-composer"]
+        for _ in 0..<2 {
+            XCTAssertTrue(design.waitForExistence(timeout: 12), app.debugDescription)
+            design.tap()
+            XCTAssertTrue(app.navigationBars["Design"].waitForExistence(timeout: 8), app.debugDescription)
+            XCTAssertTrue(sample.isHittable)
+            let unopened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == YES"), object: composer)
+            unopened.isInverted = true
+            XCTAssertEqual(XCTWaiter.wait(for: [unopened], timeout: 1.5), .completed,
+                           "Choosing a group must not also open a conversation.")
+            sample.tap()
+            XCTAssertTrue(composer.waitForExistence(timeout: 10), app.debugDescription)
+            goBack(in: app, destination: "Design")
+            XCTAssertTrue(sample.isHittable)
+            goBack(in: app, destination: "Groups")
+        }
+        app.buttons["chat-group-beta"].tap()
+        XCTAssertTrue(app.staticTexts["No conversations"].waitForExistence(timeout: 8))
+        XCTAssertFalse(composer.isHittable)
+    }
+
+    @MainActor
+    func testNativeChatGroupRenameKeepsItsSessions() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the loopback Chat group fixture.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18539"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = tablet ? .landscapeLeft : .portrait
+        app.launch()
+
+        let group = app.buttons["chat-group-alpha"].firstMatch
+        XCTAssertTrue(group.waitForExistence(timeout: 12))
+        group.tap()
+        let options = app.buttons["chat-list-options"].firstMatch
+        XCTAssertTrue(options.waitForExistence(timeout: 8), app.debugDescription)
+        options.tap()
+        app.buttons["chat-group-rename"].firstMatch.tap()
+        let editor = app.navigationBars["Rename group"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        let name = app.textFields["chat-group-rename-name"].firstMatch
+        let save = app.buttons["chat-group-rename-save"].firstMatch
+        XCTAssertEqual(name.value as? String, "Design")
+        XCTAssertFalse(save.isEnabled)
+        editor.buttons["Cancel"].tap()
+        XCTAssertTrue(app.buttons["chat-session-sample"].firstMatch.waitForExistence(timeout: 8))
+
+        options.tap()
+        app.buttons["chat-group-rename"].firstMatch.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        name.tap()
+        name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Design".count) + "Product Design")
+        XCTAssertEqual(name.value as? String, "Product Design")
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 10), app.debugDescription)
+        if tablet {
+            waitUntil("The group directory reflects the saved name.") { group.label.contains("Product Design") }
+            XCTAssertTrue(app.buttons["chat-session-sample"].firstMatch.exists)
+        } else {
+            XCTAssertTrue(app.navigationBars["Product Design"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+            XCTAssertTrue(app.buttons["chat-session-sample"].firstMatch.exists)
+            goBack(in: app, destination: "Groups")
+        }
+        XCTAssertTrue(group.label.contains("Product Design"), group.debugDescription)
+        XCTAssertTrue(app.buttons["chat-group-beta"].firstMatch.label.contains("Research"))
+        #endif
+    }
+
+    @MainActor
+    func testNativeGroupAndNewSession() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18540"
+        app.launch()
+        let design = app.buttons["chat-group-alpha"]
+        XCTAssertTrue(design.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(app.navigationBars["Groups"].exists)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            XCTAssertFalse(app.buttons["chat-session-sample"].isHittable)
+        }
+        capture("1 — Groups directory")
+        let paneSearch = app.searchFields["chat-group-bottom-search"]
+        let search = paneSearch.exists ? paneSearch : app.searchFields["Find a group"]
+        XCTAssertTrue(search.waitForExistence(timeout: 8))
+        if paneSearch.exists { XCTAssertGreaterThan(search.frame.midY, design.frame.midY) }
+        search.tap()
+        search.typeText("Des")
+        XCTAssertTrue(design.isHittable)
+        XCTAssertFalse(app.buttons["chat-group-beta"].isHittable)
+        design.tap()
+        let sample = app.buttons["chat-session-sample"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertFalse(app.buttons["chat-session-garden"].isHittable)
+        XCTAssertTrue(app.navigationBars["Design"].exists)
+        capture("2 — Design session list")
+        let new = app.buttons["New chat"]
+        XCTAssertTrue(new.waitForExistence(timeout: 10))
+        new.tap()
+        XCTAssertTrue(app.navigationBars["New Session"].waitForExistence(timeout: 8))
+        let group = app.buttons["new-session-group"]
+        XCTAssertTrue(group.waitForExistence(timeout: 8))
+        capture("New Session initial group")
+        let currentGroupAccessibility = [group.label, group.value as? String ?? ""].joined(separator: " ")
+        XCTAssertTrue(currentGroupAccessibility.contains("Design") || app.staticTexts["Design"].exists,
+                      "New Session must inherit Design, observed: " + currentGroupAccessibility)
+        let model = app.buttons["new-session-model"]
+        XCTAssertTrue(model.waitForExistence(timeout: 8))
+        model.tap()
+        app.buttons["model-browser-choice-harbor"].tap()
+        chooseExtendedContext(in: app)
+        capture("Session Model compact context")
+        app.buttons["model-browser-use"].tap()
+        app.buttons["new-session-profile"].tap()
+        app.buttons["Lab fixture"].tap()
+        capture("New Session inherits group")
+        app.buttons["Create"].tap()
+        let composer = app.textViews["chat-composer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 12), app.debugDescription)
+        composer.tap()
+        composer.typeText("First question")
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(chatRows(app, containing: "First question").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(chatRows(app, containing: "Received First question").firstMatch.waitForExistence(timeout: 12))
+        capture("3 — Conversation")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            goBack(in: app, destination: "Design")
+            XCTAssertTrue(sample.waitForExistence(timeout: 10))
+            goBack(in: app, destination: "Groups")
+            XCTAssertTrue(design.waitForExistence(timeout: 10))
+        }
+    }
+
+    @MainActor private func goBack(in app: XCUIApplication, destination: String) {
+        let named = app.buttons[destination].firstMatch
+        let generic = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", "BackButton", "Back")).firstMatch
+        if named.exists && named.isHittable {
+            named.tap()
+        } else {
+            XCTAssertTrue(generic.waitForExistence(timeout: 6), app.debugDescription)
+            generic.tap()
+        }
+        XCTAssertTrue(app.navigationBars[destination].waitForExistence(timeout: 8), app.debugDescription)
+    }
+
+    @MainActor
+    func testSessionLayersUpdateWithoutPullingToRefresh() async throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000005"
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = fixture
+        let fixtureEnvironment = ProcessInfo.processInfo.environment
+        let scheme = fixtureEnvironment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
+        let port = fixtureEnvironment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init) ?? 18443
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = scheme == "http" ? "1" : "0"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+
+        let all = app.buttons["chat-scope-all"]
+        XCTAssertTrue(all.waitForExistence(timeout: 12))
+        all.tap()
+        let attending = app.descendants(matching: .any).matching(identifier: "chat-status-section-attending").firstMatch
+        let working = app.descendants(matching: .any).matching(identifier: "chat-status-section-working").firstMatch
+        let watching = app.descendants(matching: .any).matching(identifier: "chat-status-section-watching").firstMatch
+        let row = app.buttons["chat-session-working"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(attending.exists && working.exists && watching.exists)
+        let oldY = row.frame.midY
+        capture("Attending, Working and Watching are separate")
+
+        let url = try XCTUnwrap(URL(string: "\(scheme)://127.0.0.1:\(port)/test-\(fixture)/api/claudes/working/test-finish-session"))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let finished = app.descendants(matching: .any).matching(identifier: "chat-status-section-finished").firstMatch
+        XCTAssertTrue(finished.waitForExistence(timeout: 19))
+        XCTAssertFalse(attending.exists)
+        XCTAssertGreaterThan(row.frame.midY, oldY + 25)
+        capture("Finished automatically appears after the offscreen turn ends")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            app.terminate()
+            app.launch()
+            XCTAssertTrue(all.waitForExistence(timeout: 10))
+            all.tap()
+            XCTAssertTrue(finished.waitForExistence(timeout: 12), "Unread completion survives app relaunch.")
+        }
+
+        row.tap()
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        waitUntil("The latest of the formerly unread chat is actually visible.") { latest.exists && latest.isHittable }
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            goBack(in: app, destination: "All Chats")
+        }
+        XCTAssertTrue(finished.waitForNonExistence(timeout: 8), "Reading the tail removes the last Finished marker.")
+        XCTAssertTrue(row.exists, "The read conversation remains in All Chats.")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            app.terminate()
+            app.launch()
+            XCTAssertTrue(all.waitForExistence(timeout: 10))
+            all.tap()
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            XCTAssertFalse(finished.exists, "A read completion must not be restored on relaunch.")
+        }
+    }
+
+    @MainActor
+    func testPadShowsGroupsSessionsAndConversationInSeparateColumns() throws {
+        guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("Requires an iPad-sized window.") }
+        let app = try openChat("sample", landscape: true)
+        let design = app.buttons["chat-group-alpha"]
+        XCTAssertTrue(design.waitForExistence(timeout: 8))
+        design.tap()
+        let sample = app.buttons["chat-session-sample"]
+        let history = app.scrollViews["chat-history"]
+        waitUntil("Groups, sessions, and messages are all simultaneously visible.") {
+            design.isHittable && sample.isHittable && history.isHittable
+        }
+        XCTAssertLessThan(design.frame.midX, sample.frame.midX)
+        XCTAssertLessThan(sample.frame.midX, history.frame.midX)
+        let artifact = app.buttons["composer-artifacts"]
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(artifact.waitForExistence(timeout: 10))
+        XCTAssertLessThan(artifact.frame.midY, editor.frame.minY, "iPad keeps the inline rail.")
+        XCTAssertLessThan(artifact.frame.midX, editor.frame.maxX)
+        capture("iPad — Groups, sessions, conversation")
+        app.buttons["chat-group-beta"].tap()
+        XCTAssertFalse(sample.isHittable)
+        XCTAssertTrue(app.staticTexts["No conversations"].waitForExistence(timeout: 8))
+        XCTAssertFalse(history.isHittable)
+        design.tap()
+        XCTAssertTrue(sample.waitForExistence(timeout: 8))
+        XCTAssertTrue(history.waitForExistence(timeout: 8), "Reopening the group restores its selected conversation.")
+    }
+
+    @MainActor
+    func testWideChatOpensAfterLongContextHandoff() throws {
+        let app = try openChat("working", landscape: true, fixture: "00000000-0000-4000-8000-000000000041",
+                               duoBook: true, needsLive: false, fixturePort: 18449)
+        let history = app.scrollViews["chat-history"]
+        let latest = chatRows(app, containing: "Newest reply after the long context handoff.").firstMatch
+        waitUntil("The newest message should actually render inside the wide chat viewport.") {
+            latest.exists && latest.isHittable && latest.frame.minY >= history.frame.minY
+                && latest.frame.maxY <= app.textViews["chat-composer"].frame.minY
+        }
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("Preserve this draft through reload")
+        waitForValue("Preserve this draft through reload", in: editor)
+        let actions = app.buttons["Conversation actions"]
+        XCTAssertTrue(actions.isHittable)
+        actions.tap()
+        let reload = app.buttons["chat-reload-messages"]
+        XCTAssertTrue(reload.waitForExistence(timeout: 5))
+        reload.tap()
+        waitUntil("Reload keeps the latest message visible and never replaces the draft.") {
+            latest.exists && latest.isHittable && latest.frame.minY >= history.frame.minY
+                && latest.frame.maxY <= editor.frame.minY
+                && (editor.value as? String)?.contains("Preserve this draft through reload") == true
+        }
+        capture("Wide chat after large compaction summary and tool records")
+
+        if app.keyboards.firstMatch.exists {
+            history.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.27)).tap()
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 6))
+        }
+
+        let full = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@",
+                                                   "chat-read-full-message", "Read full message")).firstMatch
+        for _ in 0..<8 {
+            if full.exists && full.isHittable { break }
+            let start = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.30))
+            let end = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.74))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.10)
+        }
+        XCTAssertTrue(full.exists && full.isHittable)
+        full.tap()
+        XCTAssertTrue(app.navigationBars["Full message"].waitForExistence(timeout: 8))
+        let next = app.buttons["chat-full-message-next"]
+        let page = app.staticTexts["chat-full-message-page"]
+        XCTAssertTrue(next.waitForExistence(timeout: 6))
+        XCTAssertTrue(page.label.hasPrefix("1 / "))
+        next.tap()
+        XCTAssertTrue(page.label.hasPrefix("2 / "))
+    }
+
+    @MainActor
+    func testHiddenHistoryScanOffersContinuation() throws {
+        let app = try openChat("working", fixture: "00000000-0000-4000-8000-000000000040", needsLive: false)
+        let earlier = app.buttons["chat-show-earlier"]
+        XCTAssertTrue(earlier.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["No messages yet"].exists)
+        XCTAssertTrue(earlier.isHittable)
+        earlier.tap()
+        XCTAssertTrue(chatRows(app, containing: "Recovered after bounded history scan").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(earlier.exists)
+    }
+
+    @MainActor
+    func testToolOnlyHistoryPageDoesNotFlashEmptyConversation() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("The HTTPS peer runs on the simulator host.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000004"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let all = app.buttons["chat-scope-all"]
+        XCTAssertTrue(all.waitForExistence(timeout: 20))
+        all.tap()
+        let working = app.buttons["chat-session-working"]
+        XCTAssertTrue(working.waitForExistence(timeout: 10))
+        working.tap()
+        let initial = app.descendants(matching: .any)["chat-initial-progress"].firstMatch
+        XCTAssertTrue(initial.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["No messages yet"].exists)
+        XCTAssertTrue(chatRows(app, containing: "Latest readable message before tool calls").firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Show earlier messages"].exists)
+        XCTAssertTrue(initial.waitForNonExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["composer-workers"].exists)
+        XCTAssertFalse(app.staticTexts["No messages yet"].exists)
+        capture("Duo — busy session after a tool-only history page")
+        #endif
+    }
+
+    @MainActor
+    func testDuoHandoffAndReentryKeepsSessionControlsBounded() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Use a disposable Duo simulator.")
+        #else
+        let device = XCUIDevice.shared
+        // Xcode 27.3 exposes XCUIHinge, but the Duo 27.2 runtime rejects angle changes.
+        // Run with TEST_RUNNER_TM_DUO_HANDOFF=1 and switch poses in Device Hub.
+        guard ProcessInfo.processInfo.environment["TM_DUO_HANDOFF"] == "1" else {
+            throw XCTSkip("Requires a Device Hub operator for display changes.")
+        }
+        defer { device.orientation = .portrait }
+        let app = try openChat("reading")
+        let history = app.scrollViews["chat-history"]
+        let editor = app.textViews["chat-composer"]
+        let mode = app.buttons["composer-mode"]
+        let workers = app.buttons["composer-workers"]
+        let jump = app.buttons["chat-jump-to-latest"]
+        let ready = chatRows(app, containing: "Live channel ready").firstMatch
+        func checkRail(_ name: String, outer: Bool) {
+            waitUntil("The session tools must appear in the active chat.") {
+                editor.exists && mode.exists && workers.exists && workers.isHittable
+                    && ready.exists && ready.isHittable
+            }
+            print(name, history.frame, editor.frame, workers.frame, mode.frame, ready.frame)
+            capture(name)
+            XCTAssertEqual(app.buttons.matching(identifier: "composer-workers").count, 1)
+            XCTAssertLessThan(workers.frame.height, 72)
+            XCTAssertEqual(ready.frame.minX, editor.frame.minX - 12, accuracy: 4)
+            XCTAssertTrue((0...40).contains(mode.frame.minY - ready.frame.maxY))
+            let actions = app.buttons["Conversation actions"]
+            XCTAssertTrue(actions.isHittable)
+            XCTAssertLessThanOrEqual(max(actions.frame.width, actions.frame.height), 60)
+            if outer {
+                XCTAssertGreaterThan(workers.frame.midX, editor.frame.maxX)
+            } else {
+                let title = app.buttons["fixed-chat-title"]
+                XCTAssertEqual(actions.frame.midY, title.frame.midY, accuracy: 10)
+                XCTAssertEqual(title.frame.midX, editor.frame.midX, accuracy: 22)
+                XCTAssertEqual(workers.frame.midY, mode.frame.midY, accuracy: 5)
+                XCTAssertLessThan(workers.frame.midX, editor.frame.maxX)
+            }
+        }
+        checkRail("Duo closed entry", outer: true)
+        let outerWidth = app.windows.firstMatch.frame.width
+        func awaitPose(open: Bool) {
+            print(open ? "Device Hub: Open" : "Device Hub: Closed")
+            let pose = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                MainActor.assumeIsolated {
+                    // The controls are replaced during handoff. Read only the
+                    // window until the new display owns the hierarchy.
+                    guard let window = try? app.windows.firstMatch.snapshot() else { return false }
+                    return open ? window.frame.width > outerWidth : window.frame.width == outerWidth
+                }
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [pose], timeout: 150), .completed)
+        }
+        awaitPose(open: true)
+        XCTAssertGreaterThan(app.windows.firstMatch.frame.width, app.windows.firstMatch.frame.height)
+        waitUntil("Opening the display should leave chat and session list usable.") {
+            let all = app.buttons["chat-scope-all"]
+            let sample = app.buttons["chat-session-sample"]
+            return (!all.exists || !all.isHittable) && sample.exists && sample.isHittable
+        }
+        checkRail("Duo open landscape", outer: false)
+        history.swipeDown(velocity: .fast)
+        XCTAssertTrue(jump.waitForExistence(timeout: 6))
+        capture("Duo reading older notes")
+        XCTAssertLessThanOrEqual(jump.frame.width, 48)
+        XCTAssertLessThanOrEqual(jump.frame.height, 48)
+        jump.tap()
+        waitUntil("Back at the latest reply.") { ready.isHittable && !jump.exists }
+        checkRail("Duo return to latest", outer: false)
+        let sample = app.buttons["chat-session-sample"]
+        let reading = app.buttons["chat-session-reading"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 6))
+        sample.tap()
+        let artifacts = app.buttons["composer-artifacts"]
+        XCTAssertTrue(artifacts.waitForExistence(timeout: 8))
+        XCTAssertEqual(artifacts.frame.midY, mode.frame.midY, accuracy: 5)
+        capture("Duo landscape artifacts")
+        let menu = app.buttons["Conversation actions"]
+        XCTAssertEqual(app.buttons.matching(identifier: "composer-artifacts").count, 1)
+        XCTAssertLessThanOrEqual(max(menu.frame.width, menu.frame.height), 60)
+        menu.tap()
+        XCTAssertTrue(app.buttons["Copy session title"].waitForExistence(timeout: 5))
+        capture("Duo landscape actions")
+        history.coordinate(withNormalizedOffset: CGVector(dx: 0.12, dy: 0.4)).tap()
+        XCTAssertTrue(app.buttons["Copy session title"].waitForNonExistence(timeout: 5))
+        reading.tap()
+        waitUntil("Return to the same chat on the open display.") {
+            app.buttons["fixed-chat-title"].exists && app.buttons["fixed-chat-title"].label == "Reading" && ready.exists && ready.isHittable
+        }
+        checkRail("Duo landscape reentry", outer: false)
+        awaitPose(open: false)
+        checkRail("Duo closed again", outer: true)
+        #endif
+    }
+
+    @MainActor
+    func testFastHistoryAndImmediateStreamStayInsideViewport() throws {
+        let app = try openChat("reading")
+        let history = app.scrollViews["chat-history"]
+        let ready = app.descendants(matching: .any)["chat-turn-live-channel-ready"].firstMatch
+        let last = app.descendants(matching: .any)["chat-turn-read-40"].firstMatch
+        let mode = app.buttons["composer-mode"]
+        XCTAssertTrue(mode.waitForExistence(timeout: 5))
+        let column = app.textViews["chat-composer"].frame.insetBy(dx: -26, dy: 0)
+        let row = ready.frame
+        let gap = mode.frame.minY - row.maxY
+        print("Fast entry viewport", history.frame, column, last.frame, row, "gap", gap)
+        capture("Fast history before first gesture")
+        XCTAssertTrue(ready.isHittable && last.isHittable)
+        XCTAssertEqual(row.minX, column.minX + 16, accuracy: 4)
+        XCTAssertEqual(last.frame.minX, row.minX, accuracy: 2)
+        XCTAssertGreaterThanOrEqual(gap, 0)
+        XCTAssertLessThanOrEqual(gap, 40)
+        XCTAssertFalse(app.buttons["chat-jump-to-latest"].exists)
+    }
+
+    @MainActor
+    func testDelayedWideHistoryFitsChatBeforeAnyScroll() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("The HTTPS peer runs on the simulator host.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000008"
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        let group = app.buttons["chat-group-alpha"]
+        XCTAssertTrue(group.waitForExistence(timeout: 20))
+        group.tap()
+        let sample = app.buttons["chat-session-sample"]
+        XCTAssertTrue(sample.waitForExistence(timeout: 10))
+        sample.tap()
+
+        let history = app.scrollViews["chat-history"]
+        let editor = app.textViews["chat-composer"]
+        let mode = app.buttons["composer-mode"]
+        let title = app.buttons["fixed-chat-title"]
+        let loading = app.descendants(matching: .any)["chat-initial-progress"].firstMatch
+        XCTAssertTrue(loading.waitForExistence(timeout: 6))
+        XCTAssertTrue(editor.exists && history.exists && title.exists)
+        let emptyViewport = history.frame
+        let emptyEditor = editor.frame
+        XCTAssertEqual(loading.frame.midX, emptyEditor.midX, accuracy: 12)
+
+        // Never tap or scroll the transcript. The stream sends no ready bubble.
+        let tail = app.descendants(matching: .any)["chat-turn-width-tail"].firstMatch
+        XCTAssertTrue(tail.waitForExistence(timeout: 10))
+        XCTAssertTrue(mode.exists)
+        func checkViewport() {
+            let viewport = history.frame
+            // The text view has 12pt inside the composer and 14pt outside.
+            // The scroll view can extend under the trailing system toolbar.
+            let column = editor.frame.insetBy(dx: -26, dy: 0)
+            let row = tail.frame
+            print("Chat frames", viewport, column, row, mode.frame, title.frame)
+            capture("Wide first page")
+            XCTAssertGreaterThanOrEqual(column.minX, viewport.minX - 2)
+            XCTAssertLessThanOrEqual(column.maxX, viewport.maxX + 2)
+            XCTAssertEqual(title.frame.midX, column.midX, accuracy: 22)
+            XCTAssertEqual(row.minX, column.minX + 16, accuracy: 4, "Missing assistant gutter on first display")
+            XCTAssertLessThanOrEqual(row.maxX, column.maxX - 12)
+            XCTAssertGreaterThan(row.width, column.width * 0.60)
+            let gap = mode.frame.minY - row.maxY
+            XCTAssertGreaterThanOrEqual(gap, 0, "The composer covers the final reply")
+            XCTAssertLessThanOrEqual(gap, 40, "Unexpected blank area after the last reply")
+            XCTAssertFalse(app.buttons["chat-jump-to-latest"].exists)
+        }
+        checkViewport()
+        XCTAssertEqual(history.frame.minX, emptyViewport.minX, accuracy: 2)
+        XCTAssertEqual(history.frame.width, emptyViewport.width, accuracy: 2)
+        XCTAssertEqual(editor.frame.midX, emptyEditor.midX, accuracy: 2)
+        XCTAssertEqual(editor.frame.width, emptyEditor.width, accuracy: 2)
+        // A closed Duo does not rotate to landscape. Exercise its width change by opening it in the handoff test.
+        if XCUIDevice.shared.hinge != nil { return }
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .portrait : .landscapeLeft
+        waitUntil("The detail column should reflow after rotation.") {
+            history.exists && abs(history.frame.width - emptyViewport.width) > 10 && tail.exists && mode.exists
+        }
+        checkViewport()
+        #endif
+    }
+
+    @MainActor
+    func testInitialChatProgressSitsBetweenTitleAndComposer() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("The HTTPS peer runs on the simulator host.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000001"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let all = app.buttons["chat-scope-all"]
+        XCTAssertTrue(all.waitForExistence(timeout: 20))
+        all.tap()
+        let row = app.buttons["chat-session-sample"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let progress = app.descendants(matching: .any)["chat-initial-progress"].firstMatch
+        XCTAssertTrue(progress.waitForExistence(timeout: 8), app.debugDescription)
+        let history = app.scrollViews["chat-history"]
+        let editor = app.textViews["chat-composer"]
+        let title = app.navigationBars["Sample chat"]
+        XCTAssertTrue(history.exists)
+        XCTAssertTrue(editor.exists)
+        XCTAssertTrue(title.exists)
+        XCTAssertEqual(progress.frame.midX, editor.frame.midX, accuracy: 18, "Center in the chat, not beneath the Duo toolbar.")
+        XCTAssertEqual(progress.frame.midY, (max(title.frame.maxY, history.frame.minY) + editor.frame.minY) / 2,
+                       accuracy: 46, "Center between the title and input, not at the top of the transcript.")
+        capture("Duo — centered first-load progress")
+        XCTAssertTrue(progress.waitForNonExistence(timeout: 15))
+        XCTAssertTrue(chatRows(app, containing: "Ready for a message").firstMatch.waitForExistence(timeout: 8))
+        #endif
+    }
+
+    @MainActor
+    func testWideChatListKeepsCountsAndShowsRecentMessagePreview() throws {
+        let app = try openChat("sample", landscape: true)
+        let group = app.buttons["chat-scope-unclassified"]
+        let sample = app.buttons["chat-session-sample"]
+        XCTAssertTrue(group.waitForExistence(timeout: 8))
+        XCTAssertTrue(sample.waitForExistence(timeout: 8))
+        let ungrouped = group.staticTexts.matching(NSPredicate(format: "label MATCHES %@", "[0-9]{2,}")).firstMatch
+        if ungrouped.exists {
+            XCTAssertLessThan(ungrouped.frame.height, 26, "Multi-digit counts must stay on one line.")
+        } else {
+            XCTAssertTrue((group.value as? String ?? "").contains("10 conversations"))
+        }
+        let preview = sample.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Ready for a message")).firstMatch
+        waitUntil("A recent reply should appear in the session row.") {
+            preview.exists || sample.label.contains("Ready for a message")
+        }
+        XCTAssertGreaterThan(sample.frame.width, 240, "Give the session list usable width.")
+        XCTAssertTrue(app.scrollViews["chat-history"].isHittable)
+        capture("Wide chat list — group counts and recent message")
+    }
+
+    @MainActor
+    func testJumpToLatestShowsOnlyAwayFromBottom() throws {
+        let app = try openChat("reading")
+        XCTAssertTrue(app.navigationBars["Reading"].waitForExistence(timeout: 8), app.debugDescription)
+        let history = app.scrollViews["chat-history"]
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        let jump = app.buttons["chat-jump-to-latest"]
+        let editor = app.textViews["chat-composer"]
+        XCTAssertFalse(jump.exists, "The latest message is already visible on opening.")
+        history.swipeDown(velocity: .fast)
+        XCTAssertTrue(jump.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(jump.isHittable)
+        let title = app.buttons["fixed-chat-title"]
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5), "The title hides while moving into older history.")
+        XCTAssertTrue(app.navigationBars["Reading"].exists, "The navigation bar stays in place.")
+        let start = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.62))
+        let towardLatest = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.43))
+        start.press(forDuration: 0.08, thenDragTo: towardLatest, withVelocity: .slow, thenHoldForDuration: 0.25)
+        XCTAssertTrue(title.waitForExistence(timeout: 5), "Reversing toward newer messages shows the title before the tail.")
+        XCTAssertTrue(jump.exists, "The return arrow remains available until near the tail.")
+        let mode = app.buttons["composer-mode"]
+        XCTAssertTrue(mode.exists)
+        XCTAssertLessThan(jump.frame.maxY, editor.frame.minY, "The button belongs above the editor.")
+        XCTAssertEqual(jump.frame.midY, mode.frame.midY, accuracy: 3, "The arrow shares the Agent row.")
+        XCTAssertGreaterThan(history.frame.maxY, mode.frame.midY,
+                             "The glass Agent row must overlap the transcript, not an empty gutter.")
+        XCTAssertGreaterThan(jump.frame.midX, editor.frame.midX + 60)
+        let viewportBeforeJump = history.frame
+        let composerBeforeJump = editor.frame.minY
+        capture("Jump to latest at the right edge of the Agent row")
+        jump.tap()
+        waitUntil("Jump to latest returns to the newest visible message.") {
+            latest.exists && latest.frame.maxY < editor.frame.minY && latest.frame.minY > 50
+        }
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 5))
+        XCTAssertLessThan(latest.frame.maxY, mode.frame.minY,
+                          "At rest the latest message stays clear of the glass row.")
+        XCTAssertEqual(history.frame.height, viewportBeforeJump.height, accuracy: 2,
+                       "Hiding the arrow must not change the viewport's height.")
+        XCTAssertEqual(editor.frame.minY, composerBeforeJump, accuracy: 2,
+                       "The composer stays put while the transcript scrolls.")
+        capture("Jump button disappears at latest message")
+    }
+
+    @MainActor
+    func testManualReturnToLatestKeepsTitleAfterBounce() throws {
+        let app = try openChat("reading", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let history = app.scrollViews["chat-history"]
+        let title = app.buttons["fixed-chat-title"]
+        let jump = app.buttons["chat-jump-to-latest"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        waitUntil("Open at the tail before the gesture.") { latest.isHittable && !jump.exists }
+
+        let lower = history.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.72))
+        let upper = history.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.38))
+        upper.press(forDuration: 0.08, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.20)
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(jump.exists)
+
+        history.swipeUp(velocity: .fast)
+        waitUntil("Manually scroll to the tail; do not tap the jump arrow.") { latest.isHittable && !jump.exists }
+        // Swipe over the bottom edge once more. UIKit must finish settling
+        // with the title still in place, not treat the spring as a new drag.
+        history.swipeUp(velocity: .fast)
+        XCTAssertTrue(title.exists && title.isHittable)
+        XCTAssertFalse(jump.exists)
+        upper.press(forDuration: 0.08, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.20)
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5), "A new intentional upward browse still hides it.")
+    }
+
+    @MainActor
+    func testPhoneComposerClearsBottomChrome() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "Tests the phone bottom gutter.")
+        let app = try openChat("composer-review")
+        let send = app.buttons["chat-send"]
+        let editor = app.textViews["chat-composer"]
+        let window = app.windows.firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 8))
+        let tabBar = app.tabBars.firstMatch
+        let edge = tabBar.exists && tabBar.isHittable ? tabBar.frame.minY : window.frame.maxY
+        XCTAssertGreaterThanOrEqual(edge - send.frame.maxY, 12)
+        capture("Phone composer with bottom gutter")
+        editor.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 2)
+    }
+
+    @MainActor
+    func testPadComposerHasRestingBottomGutter() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Tests the iPad bottom gutter.")
+        let app = try openChat("composer-review", landscape: true)
+        let editor = app.textViews["chat-composer"]
+        let send = app.buttons["chat-send"]
+        let window = app.windows.firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 8))
+        let restingGap = window.frame.maxY - send.frame.maxY
+        XCTAssertGreaterThanOrEqual(restingGap, 14,
+                                    "The resting input hugs neither the iPad window edge nor the home indicator.")
+        capture("iPad landscape composer with bottom gutter")
+        editor.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 2)
+        XCTAssertLessThan(send.frame.maxY, window.frame.maxY - restingGap - 60,
+                          "The composer moves up with the system keyboard and its accessory row.")
+        let hide = keyboard.buttons["Hide keyboard"].firstMatch
+        XCTAssertTrue(hide.waitForExistence(timeout: 8))
+        hide.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
+        waitUntil("Dismissing the keyboard restores the resting bottom margin.") {
+            abs(window.frame.maxY - send.frame.maxY - restingGap) <= 2
+        }
+    }
+
+    @MainActor
+    func testJumpToLatestSurvivesKeyboardDismissal() throws {
+        let app = try openChat("reading")
+        let history = app.scrollViews["chat-history"]
+        let editor = app.textViews["chat-composer"]
+        let keyboard = app.keyboards.firstMatch
+        let jump = app.buttons["chat-jump-to-latest"]
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        let previous = chatRows(app, containing: "Field note 40:").firstMatch
+
+        func latestIsVisible() -> Bool {
+            latest.exists && latest.isHittable && previous.exists && previous.isHittable
+                && latest.frame.maxY < editor.frame.minY
+        }
+
+        waitUntil("Opening the session should put its newest message just above the composer.") {
+            latestIsVisible() && editor.frame.minY - latest.frame.maxY < 95
+        }
+        let restingGap = latest.frame.minY - previous.frame.maxY
+        let restingTail = editor.frame.minY - latest.frame.maxY
+        for attempt in 1...3 {
+            history.swipeDown(velocity: .fast)
+            XCTAssertTrue(jump.waitForExistence(timeout: 6))
+            editor.tap()
+            if attempt == 1 { editor.typeText("Keep this draft") }
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 6))
+            XCTAssertTrue(jump.isHittable, "Opening the keyboard must not pretend the reader returned to the bottom.")
+            jump.tap()
+            waitUntil("The latest messages should be visible while the keyboard is open.", latestIsVisible)
+            XCTAssertTrue(keyboard.exists, "Jump to latest should not dismiss the active keyboard.")
+            let title = app.navigationBars["Reading"]
+            let window = app.windows.firstMatch
+            // Tap the empty trailing gutter safely below the native Back
+            // button rather than allowing the scroll view's estimated frame
+            // to determine a coordinate during a keyboard transition.
+            let point = CGVector(dx: editor.frame.maxX - window.frame.minX - 12,
+                                 dy: (title.frame.maxY + editor.frame.minY) / 2 - window.frame.minY)
+            window.coordinate(withNormalizedOffset: .zero).withOffset(point).tap()
+            XCTAssertTrue(keyboard.waitForNonExistence(timeout: 6))
+            XCTAssertTrue(title.exists, "Dismissing the keyboard must stay in the same conversation.")
+            waitUntil("The transcript should stay at the latest message after keyboard dismissal.", latestIsVisible)
+            XCTAssertTrue(jump.waitForNonExistence(timeout: 4))
+            XCTAssertEqual(latest.frame.minY - previous.frame.maxY, restingGap, accuracy: 4)
+            XCTAssertEqual(editor.frame.minY - latest.frame.maxY, restingTail, accuracy: 6)
+            XCTAssertFalse(app.buttons["chat-recover-viewport"].exists)
+            XCTAssertTrue((editor.value as? String ?? "").contains("Keep this draft"))
+        }
+        capture("Latest messages and draft after repeated keyboard dismissal")
+    }
+
+    @MainActor
+    func testIncomingStreamDoesNotMoveReadingPosition() async throws {
+        let fixture = UUID().uuidString
+        let app = try openChat("reading", fixture: fixture)
+        let history = app.scrollViews["chat-history"]
+        let jump = app.buttons["chat-jump-to-latest"]
+        let editor = app.textViews["chat-composer"]
+        let old = chatRows(app, containing: "Field note 1:").firstMatch
+        for _ in 0..<18 {
+            if old.exists && old.isHittable { break }
+            history.swipeDown(velocity: .fast)
+        }
+        XCTAssertTrue(old.exists && old.isHittable)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        let y = old.frame.minY
+        let fixtureEnvironment = ProcessInfo.processInfo.environment
+        let scheme = fixtureEnvironment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
+        let port = fixtureEnvironment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init) ?? 18443
+        let url = try XCTUnwrap(URL(string: "\(scheme)://127.0.0.1:\(port)/test-\(fixture)/api/claudes/reading/test-live-update"))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        try await Task.sleep(for: .seconds(4))
+        XCTAssertTrue(jump.isHittable, "Live updates must not resume following.")
+        XCTAssertEqual(old.frame.minY, y, accuracy: 4)
+        let finished = app.descendants(matching: .any).matching(identifier: "chat-status-section-finished").firstMatch
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            goBack(in: app, destination: "All Chats")
+            XCTAssertTrue(finished.waitForExistence(timeout: 8),
+                          "A selected chat stays unread if the latest output was not visible.")
+            let reading = app.buttons["chat-session-reading"]
+            XCTAssertTrue(reading.waitForExistence(timeout: 8))
+            reading.tap()
+            XCTAssertTrue(jump.waitForExistence(timeout: 8), "Reopening restores the earlier reading position.")
+        }
+        jump.tap()
+        let latest = chatRows(app, containing: "External update: progress received.").firstMatch
+        waitUntil("Jump should reveal the final response once.") {
+            latest.exists && latest.frame.minY > 50 && latest.frame.maxY < editor.frame.minY
+        }
+        XCTAssertEqual(chatRows(app, containing: "External update: progress received.").count, 1)
+        XCTAssertFalse(jump.exists)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            goBack(in: app, destination: "All Chats")
+            XCTAssertTrue(finished.waitForNonExistence(timeout: 8), "Viewing the actual latest reply clears Finished.")
+            XCTAssertTrue(app.buttons["chat-session-reading"].exists)
+        }
+    }
+
+    @MainActor
+    func testWideChatKeyboardLeavesStopReplyUnobstructed() throws {
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000057"
+        let app = try openChat("working", landscape: true, fixture: fixture)
+        try XCTSkipIf(app.windows.firstMatch.frame.width < 850, "Requires a wide workspace.")
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        let keyboard = app.keyboards.firstMatch
+        let stop = app.buttons["Stop reply"].firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["workspace-hide-keyboard"].exists)
+        waitUntil("Stop must stay tappable above the keyboard.") {
+            stop.isHittable && stop.frame.maxY <= keyboard.frame.minY + 2
+        }
+        stop.tap()
+        XCTAssertTrue(app.buttons["chat-send"].waitForExistence(timeout: 10))
+        if !keyboard.exists { editor.tap() }
+        editor.typeText("Keep my draft")
+        let systemHide = keyboard.buttons["Hide keyboard"].firstMatch
+        XCTAssertTrue(systemHide.waitForExistence(timeout: 8), app.debugDescription)
+        systemHide.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
+        XCTAssertTrue((editor.value as? String ?? "").contains("Keep my draft"))
+    }
+
+    @MainActor
+    func testTranscriptTapDismissesKeyboardWithoutClearingDraft() throws {
+        let app = try openChat("sample", fixture: "00000000-0000-4000-8000-000000000006")
+        let editor = app.textViews["chat-composer"]
+        let keyboard = app.keyboards.firstMatch
+        editor.tap()
+        editor.typeText("Keep this draft")
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        // Select via the native edit menu. Software keyboards can ignore
+        // Shift-left, leaving the caret unchanged before the test even starts.
+        editor.tap()
+        let selectAll = app.menuItems["Select All"]
+        if !selectAll.waitForExistence(timeout: 2) { editor.press(forDuration: 1) }
+        XCTAssertTrue(selectAll.waitForExistence(timeout: 4))
+        selectAll.tap()
+        waitForValue("Keep this draft [0,15]", in: editor)
+        // The system toolbar overlaps the trailing edge of the scroll view.
+        let history = app.scrollViews["chat-history"]
+        let blank = CGVector(dx: editor.frame.maxX - history.frame.minX - 8, dy: history.frame.height * 0.20)
+        history.coordinate(withNormalizedOffset: .zero).withOffset(blank).tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        waitForValue("Keep this draft [0,15]", in: editor)
+    }
+
+    @MainActor
+    func testFocusedComposerDoesNotSwallowMarkdownLink() throws {
+        let app = try openChat("sample", fixture: "00000000-0000-4000-8000-000000000007")
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("keep me")
+        let link = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Local fixture'")).firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 5))
+        link.tap()
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8), "The local HTTPS link should open on the first tap.")
+        app.activate()
+        waitForValue("keep me", in: editor)
+    }
+
+    @MainActor
+    func testChatRotationKeepsTailDraftAndSessionTools() throws {
+        let app = try openChat("reading")
+        defer { XCUIDevice.shared.orientation = .portrait }
+        let editor = app.textViews["chat-composer"]
+        let history = app.scrollViews["chat-history"]
+        let tail = chatRows(app, containing: "Live channel ready").firstMatch
+        editor.tap()
+        editor.typeText("rotate this draft")
+        waitUntil("The keyboard should leave the newest bubble above the editor.") {
+            tail.isHittable && tail.frame.maxY < editor.frame.minY
+        }
+        history.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.23)).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        for orientation in [UIDeviceOrientation.landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            waitUntil("Keep the selected chat and its latest row across width changes.") {
+                (app.frame.width > app.frame.height) == orientation.isLandscape
+                    && editor.exists && tail.exists && tail.isHittable && tail.frame.maxY < editor.frame.minY
+            }
+            waitForValue("rotate this draft", in: editor)
+            XCTAssertFalse(app.buttons["chat-jump-to-latest"].exists)
+            XCTAssertEqual(app.buttons.matching(identifier: "composer-workers").count, 1)
+            XCTAssertEqual(app.buttons.matching(identifier: "composer-settings").count, 1)
+        }
+    }
+
+    @MainActor
+    func testSendWhileReadingImmediatelyRevealsLatest() throws {
+        let app = try openChat("reading")
+        let history = app.scrollViews["chat-history"]
+        let jump = app.buttons["chat-jump-to-latest"]
+        let editor = app.textViews["chat-composer"]
+        let initialTail = chatRows(app, containing: "Live channel ready").firstMatch
+        waitUntil("A long conversation should open at the latest message without a gesture.") {
+            initialTail.exists && initialTail.frame.minY > history.frame.minY && initialTail.frame.maxY < editor.frame.minY
+        }
+        history.swipeDown(velocity: .fast)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        editor.tap()
+        editor.typeText("Sent while reading")
+        app.buttons["chat-send"].tap()
+        let echo = chatRows(app, containing: "Sent while reading").matching(NSPredicate(format: "label CONTAINS 'You'")).firstMatch
+        waitUntil("Sending should show the new message at the bottom in the same chat.") {
+            echo.exists && echo.frame.minY > history.frame.minY && echo.frame.maxY < editor.frame.minY
+        }
+        XCTAssertFalse(jump.exists)
+        capture("Sent while reading with keyboard")
+    }
+
+    @MainActor
+    func testAlreadyAtBottomFollowsExternalStreamingReply() async throws {
+        let fixture = UUID().uuidString
+        let app = try openChat("reading", fixture: fixture)
+        let history = app.scrollViews["chat-history"]
+        let editor = app.textViews["chat-composer"]
+        let initialTail = chatRows(app, containing: "Live channel ready").firstMatch
+        waitUntil("Latest message is already on screen.") {
+            initialTail.exists && initialTail.frame.minY > history.frame.minY && initialTail.frame.maxY < editor.frame.minY
+        }
+        let fixtureEnvironment = ProcessInfo.processInfo.environment
+        let scheme = fixtureEnvironment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
+        let port = fixtureEnvironment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init) ?? 18443
+        let url = try XCTUnwrap(URL(string: "\(scheme)://127.0.0.1:\(port)/test-\(fixture)/api/claudes/reading/test-live-update"))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let preview = app.descendants(matching: .any).matching(identifier: "chat-stream-preview").firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.isHittable)
+        XCTAssertLessThan(preview.frame.maxY, editor.frame.minY)
+        XCTAssertFalse(app.buttons["chat-jump-to-latest"].exists)
+        let latest = chatRows(app, containing: "External update: progress received.").firstMatch
+        waitUntil("Incoming reply remains in view without tapping jump.") {
+            latest.exists && latest.frame.minY > history.frame.minY && latest.frame.maxY < editor.frame.minY
+        }
+        XCTAssertFalse(preview.exists)
+        XCTAssertFalse(app.buttons["chat-jump-to-latest"].exists)
+    }
+
+    @MainActor
+    func testMixedTranscriptKeepsNativeScrollExtentStable() throws {
+        let landscape = ProcessInfo.processInfo.environment["TM_GALLERY_MODE"] == "landscape"
+        let app = try openChat("scroll-stress", landscape: landscape)
+        let history = app.scrollViews["chat-history"]
+        let extent = app.staticTexts["chat-scroll-extent"]
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        waitUntil("Mixed transcript finishes its initial layout.") {
+            extent.exists && (Int(extent.label) ?? 0) > 1_000 && latest.exists && latest.isHittable
+        }
+        let initial = try XCTUnwrap(Int(extent.label))
+        for _ in 0..<5 {
+            history.swipeDown(velocity: .fast)
+            let current = try XCTUnwrap(Int(extent.label))
+            XCTAssertEqual(Double(current), Double(initial), accuracy: 2,
+                           "Scrolling through differently sized rows must not change the native thumb size.")
+        }
+        let jump = app.buttons["chat-jump-to-latest"]
+        XCTAssertTrue(jump.isHittable)
+        jump.tap()
+        waitUntil("Return to latest with no empty viewport.") { latest.isHittable && !jump.exists }
+    }
+
+    @MainActor
+    func testForegroundKeepsTranscriptReadingPositionAndFollowsTail() throws {
+        try XCTSkipIf(UIDevice.current.userInterfaceIdiom != .phone, "Requires iPhone.")
+        let app = try openChat("scroll-stress")
+        let history = app.scrollViews["chat-history"]
+        let offset = app.staticTexts["chat-scroll-offset"]
+        let tail = chatRows(app, containing: "Live channel ready").firstMatch
+        let latest = app.buttons["chat-jump-to-latest"]
+        XCTAssertTrue(offset.waitForExistence(timeout: 8))
+        waitUntil("Start at the latest message.") { tail.isHittable && !latest.exists }
+
+        history.swipeDown(velocity: .slow)
+        history.swipeDown(velocity: .slow)
+        waitUntil("The reader is away from the latest message.") { latest.exists && !tail.isHittable }
+        let before = try XCTUnwrap(Int(offset.label))
+        XCTAssertGreaterThan(before, 100, "Verify a mid-history offset, not just the top.")
+
+        func backgroundAndReturn() {
+            XCUIDevice.shared.press(.home)
+            XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8)
+                          || app.state == .runningBackgroundSuspended)
+            app.activate()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 8))
+        }
+
+        backgroundAndReturn()
+        waitUntil("Return to the same pixel offset instead of the latest message.") {
+            guard let after = Int(offset.label) else { return false }
+            return abs(after - before) <= 4 && latest.exists && !tail.isHittable
+        }
+        latest.tap()
+        waitUntil("Reach the latest message before leaving again.") { tail.isHittable && !latest.exists }
+        backgroundAndReturn()
+        waitUntil("A reader already at the bottom still sees the latest message.") {
+            tail.isHittable && !latest.exists
+        }
+    }
+
+    @MainActor
+    func testLongMixedTranscriptScrollMetric() throws {
+        let app = try openChat("scroll-stress")
+        let history = app.scrollViews["chat-history"]
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        let jump = app.buttons["chat-jump-to-latest"]
+        XCTAssertTrue(latest.isHittable)
+        let options = XCTMeasureOptions()
+        options.iterationCount = 3
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
+        measure(metrics: [XCTOSSignpostMetric.scrollingAndDecelerationMetric], options: options) {
+            if jump.isHittable { jump.tap() }
+            // XCTest can return from tap while the lazy list is still
+            // presenting the programmatic scroll. Measure finger gestures
+            // only after the new viewport is visible again.
+            waitUntil("The long transcript should return to its last visible row.") {
+                latest.exists && latest.isHittable && !jump.exists
+            }
+            startMeasuring()
+            for _ in 0..<3 { history.swipeDown(velocity: .fast) }
+            stopMeasuring()
+            XCTAssertTrue(jump.exists)
+            XCTAssertFalse(app.buttons["chat-recover-viewport"].exists)
+        }
+    }
+
+    @MainActor
+    func testJumpToLatestStaysHiddenInShortConversation() throws {
+        let app = try openChat("working")
+        XCTAssertTrue(app.navigationBars["Working"].waitForExistence(timeout: 8))
+        let jump = app.buttons["chat-jump-to-latest"]
+        XCTAssertFalse(jump.exists)
+        let editor = app.textViews["chat-composer"]
+        let latest = chatRows(app, containing: "Live channel ready").firstMatch
+        app.scrollViews["chat-history"].swipeDown(velocity: .slow)
+        XCTAssertLessThan(latest.frame.maxY, editor.frame.minY)
+        XCTAssertFalse(jump.exists)
+    }
+
+    @MainActor
+    func testPullForOlderHistoryKeepsReadingAnchor() throws {
+        let app = try openChat("reading")
+        XCTAssertFalse(app.buttons["Load older messages"].exists)
+        let history = app.scrollViews["chat-history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 10))
+        let first = chatRows(app, containing: "Field note 1:").firstMatch
+        for _ in 0..<18 {
+            if first.exists, first.isHittable { break }
+            history.swipeDown(velocity: .fast)
+        }
+        XCTAssertTrue(first.exists && first.isHittable)
+        // The first row can be hittable with part of it still tucked under the
+        // navigation bar. Settle at the actual top before measuring the pull.
+        for _ in 0..<20 {
+            let y = first.frame.minY
+            let from = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.36))
+            // Use points, not a viewport percentage: on a portrait iPad the
+            // setup nudge must stay below the real pull-to-load threshold.
+            let to = from.withOffset(CGVector(dx: 0, dy: 26))
+            from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.10)
+            if abs(first.frame.minY - y) < 2 { break }
+        }
+        let older = chatRows(app, containing: "Archived checkpoint").firstMatch
+        XCTAssertFalse(older.exists && older.isHittable, "The fixture must not start with the archived page on screen.")
+        let before = first.frame.minY
+        let start = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.24))
+        let end = history.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.80))
+        start.press(forDuration: 0.18, thenDragTo: end)
+        // The lazy stack can materialize the newly inserted row just offscreen.
+        // Wait for the server page to be incorporated, not merely for the
+        // already-onscreen row to exist before the request returns.
+        XCTAssertTrue(older.waitForExistence(timeout: 8))
+        waitUntil("First visible message remains at the same pixel position after prepending.") {
+            abs(first.frame.minY - before) <= 4
+        }
+        XCTAssertEqual(first.frame.minY, before, accuracy: 4)
+        capture("History still anchored after pull")
+        if !older.exists || !older.isHittable { history.swipeDown(velocity: .slow) }
+        XCTAssertTrue(older.waitForExistence(timeout: 8))
+        XCTAssertTrue(older.isHittable)
+    }
+
 }

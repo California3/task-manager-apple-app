@@ -17,16 +17,95 @@ struct ComposerReplacement {
 final class CompletionTextView: UITextView {
     var handle: ((ComposerKey) -> Void)?
     var offeringChoices = false
+    var hardwareSubmit: (() -> Void)?
+    private(set) var insertingShortcutLineBreak = false
+
+    #if DEBUG && targetEnvironment(simulator)
+    // XCUITest exposes text but not UITextView's selected UTF-16 range.
+    private let inspectSelection = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000006"
+    override var accessibilityValue: String? {
+        get { inspectSelection ? "\(text ?? "") [\(selectedRange.location),\(selectedRange.length)]" : super.accessibilityValue }
+        set { super.accessibilityValue = newValue }
+    }
+    #endif
+
+    @discardableResult override func resignFirstResponder() -> Bool {
+        // UIKit can collapse the selection when its editing menu closes.
+        // Never restore over an IME commit or a simultaneous draft change.
+        let range = selectedRange
+        let previous = markedTextRange == nil ? text : nil
+        let resigned = super.resignFirstResponder()
+        if resigned, let previous, text == previous, selectedRange != range,
+           Range(range, in: previous) != nil {
+            selectedRange = range
+        }
+        return resigned
+    }
 
     override var keyCommands: [UIKeyCommand]? {
-        guard offeringChoices, markedTextRange == nil else { return super.keyCommands }
-        let bindings = [(UIKeyCommand.inputDownArrow, #selector(nextChoice)), (UIKeyCommand.inputUpArrow, #selector(previousChoice)),
-                        ("\t", #selector(choose)), ("\r", #selector(choose)), (UIKeyCommand.inputEscape, #selector(closeChoices))]
-        return bindings.map { input, action in
-            let key = UIKeyCommand(input: input, modifierFlags: [], action: action)
+        // Do not steal Return from a marked-text input method.
+        guard markedTextRange == nil else { return super.keyCommands }
+        var bindings: [(String, UIKeyModifierFlags, Selector)] = []
+        if offeringChoices {
+            bindings = [
+                (UIKeyCommand.inputDownArrow, [], #selector(nextChoice)),
+                (UIKeyCommand.inputUpArrow, [], #selector(previousChoice)),
+                ("\t", [], #selector(choose)),
+                (UIKeyCommand.inputEscape, [], #selector(closeChoices))
+            ]
+        }
+        // Mac compatibility mode forwards shortcuts through the responder
+        // command system. On iPad handle the physical key in pressesBegan.
+        if ProcessInfo.processInfo.isiOSAppOnMac {
+            if offeringChoices || hardwareSubmit != nil {
+                bindings.append(("\r", [], #selector(performHardwareReturn)))
+            }
+            if hardwareSubmit != nil {
+                bindings.append(("\r", .control, #selector(insertHardwareLineBreak)))
+            }
+        }
+        return bindings.map { input, flags, action in
+            let key = UIKeyCommand(input: input, modifierFlags: flags, action: action)
             key.wantsPriorityOverSystemBehavior = true
             return key
         } + (super.keyCommands ?? [])
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard !ProcessInfo.processInfo.isiOSAppOnMac, isFirstResponder,
+              markedTextRange == nil else {
+            super.pressesBegan(presses, with: event)
+            return
+        }
+        var remaining = presses
+        for press in presses {
+            guard let key = press.key,
+                  key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter else { continue }
+            let modifiers = key.modifierFlags.intersection([.shift, .control, .alternate, .command])
+            if modifiers == .control && hardwareSubmit != nil {
+                insertHardwareLineBreak()
+                remaining.remove(press)
+            } else if modifiers.isEmpty && (offeringChoices || hardwareSubmit != nil) {
+                performHardwareReturn()
+                remaining.remove(press)
+            }
+        }
+        if !remaining.isEmpty { super.pressesBegan(remaining, with: event) }
+    }
+
+    @objc private func performHardwareReturn() {
+        guard isFirstResponder, markedTextRange == nil else { return }
+        if offeringChoices { handle?(.choose) }
+        else { hardwareSubmit?() }
+    }
+
+    @objc private func insertHardwareLineBreak() {
+        guard isFirstResponder, markedTextRange == nil, hardwareSubmit != nil else { return }
+        // Route through UITextView so selection, undo and delegate updates
+        // behave as they do for a normal newline, bypassing slash selection.
+        insertingShortcutLineBreak = true
+        defer { insertingShortcutLineBreak = false }
+        insertText("\n")
     }
 
     @objc private func nextChoice() { handle?(.next) }
@@ -43,6 +122,9 @@ struct ComposerTextView: UIViewRepresentable {
     let replacement: ComposerReplacement?
     let confirmedSend: ConfirmedChatSend?
     let choices: Bool
+    var accessibilityTitle = "Message"
+    var accessibilityID = "chat-composer"
+    var hardwareSubmit: (() -> Void)? = nil
     let handle: (ComposerKey) -> Void
 
     func makeUIView(context: Context) -> CompletionTextView {
@@ -51,10 +133,10 @@ struct ComposerTextView: UIViewRepresentable {
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
-        view.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+        view.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 9, right: 0)
         view.textContainer.lineFragmentPadding = 0
-        view.accessibilityLabel = "Message"
-        view.accessibilityIdentifier = "chat-composer"
+        view.accessibilityLabel = accessibilityTitle
+        view.accessibilityIdentifier = accessibilityID
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return view
     }
@@ -81,15 +163,16 @@ struct ComposerTextView: UIViewRepresentable {
             coordinator.confirmationID = confirmedSend?.id
         }
         view.offeringChoices = choices
+        view.hardwareSubmit = hardwareSubmit
         view.handle = handle
-        if focused && !view.isFirstResponder && view.window != nil { view.becomeFirstResponder() }
-        if !focused && view.isFirstResponder { view.resignFirstResponder() }
+        coordinator.updateFocus(of: view)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompletionTextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
         let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: min(max(44, measured.height), (uiView.font?.lineHeight ?? 22) * 6 + 20))
+        let fourLines = ceil((uiView.font?.lineHeight ?? 22) * 4 + uiView.textContainerInset.top + uiView.textContainerInset.bottom)
+        return CGSize(width: width, height: min(max(44, measured.height), fourLines))
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -100,7 +183,33 @@ struct ComposerTextView: UIViewRepresentable {
         var replacementID: UUID?
         var confirmationID: UUID?
         var initialized = false
+        private var pendingFocus: (id: UUID, focused: Bool)?
         init(_ owner: ComposerTextView) { self.owner = owner }
+
+        func updateFocus(of view: CompletionTextView) {
+            let desired = owner.focused
+            guard view.isFirstResponder != desired else {
+                pendingFocus = nil
+                return
+            }
+            guard pendingFocus?.focused != desired else { return }
+            let id = UUID()
+            pendingFocus = (id, desired)
+
+            // UIKit asks the hosting view for the next responder. Calling
+            // this inside updateUIView can re-enter SwiftUI's layout graph.
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, self.pendingFocus?.id == id else { return }
+                self.pendingFocus = nil
+                guard let view, view.window != nil, self.owner.focused == desired,
+                      view.isFirstResponder != desired else { return }
+                if desired {
+                    view.becomeFirstResponder()
+                } else {
+                    view.resignFirstResponder()
+                }
+            }
+        }
 
         func apply(_ text: String, selection: NSRange, to view: UITextView) {
             if view.text != text { view.text = text }
@@ -116,14 +225,24 @@ struct ComposerTextView: UIViewRepresentable {
             view.invalidateIntrinsicContentSize()
         }
         func textViewDidChangeSelection(_ view: UITextView) {
-            guard !syncing else { return }
+            guard !syncing, view.isFirstResponder, view.selectedRange.location != NSNotFound else { return }
             owner.selection = view.selectedRange
             owner.composing = view.markedTextRange != nil
         }
-        func textViewDidBeginEditing(_ view: UITextView) { if !syncing { owner.focused = true } }
-        func textViewDidEndEditing(_ view: UITextView) { if !syncing { owner.focused = false; owner.composing = false } }
+        func textViewDidBeginEditing(_ view: UITextView) {
+            if !syncing && !owner.focused { owner.focused = true }
+        }
+        func textViewDidEndEditing(_ view: UITextView) {
+            guard !syncing else { return }
+            if owner.focused { owner.focused = false }
+            if owner.composing { owner.composing = false }
+        }
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-            if owner.choices && text == "\n" && view.markedTextRange == nil { owner.handle(.choose); return false }
+            if owner.choices, text == "\n", view.markedTextRange == nil,
+               (view as? CompletionTextView)?.insertingShortcutLineBreak != true {
+                owner.handle(.choose)
+                return false
+            }
             return true
         }
     }

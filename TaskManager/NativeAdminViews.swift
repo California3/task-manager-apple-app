@@ -1,0 +1,1306 @@
+import SwiftUI
+
+private struct AdminReceipt: Decodable {
+    let ok: Bool?
+    let status: String?
+}
+
+private struct ExecutorLock: Decodable { let locked: Bool }
+private struct ExecutorToken: Decodable { let token: String }
+private struct ExecutorList: Decodable { let executors: [NativeExecutor] }
+
+private struct NativeExecutor: Decodable, Identifiable {
+    let id: String
+    let name: String?
+    let hostname: String?
+    let kind: String?
+    let online: Bool?
+    let clientVersion: String?
+    let lastSeenAt: Double?
+    var isLocal: Bool { kind == "local" }
+    var title: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? hostname ?? id }
+    var status: String { isLocal ? "This host" : online == true ? "Online" : "Offline" }
+}
+
+private struct ExecutorRun: Decodable {
+    let id: String
+    let cmd: String?
+    let status: String?
+    let createdAt: Double?
+    let startedAt: Double?
+    let exitCode: Int?
+    let stdout: String?
+    let stderr: String?
+    var date: Double { startedAt ?? createdAt ?? 0 }
+}
+
+private struct ExecutorRuns: Decodable { let runs: [ExecutorRun] }
+private struct ExecutorCommands: Decodable { let commands: [ExecutorRun] }
+private struct ExecutorRecord: Identifiable {
+    let run: ExecutorRun
+    let managed: Bool
+    var id: String { (managed ? "managed-" : "legacy-") + run.id }
+}
+
+private extension TaskManagerAPI {
+    func adminExecutorLock() async throws -> ExecutorLock { try await request(["api", "executors", "lock"]) }
+    func unlockNativeExecutors(_ password: String) async throws -> ExecutorToken {
+        try await request(["api", "executors", "unlock"], body: JSONEncoder().encode(["password": password]))
+    }
+    func nativeExecutors(tabToken: String) async throws -> ExecutorList {
+        try await request(["api", "executors"], headers: executorHeaders(tabToken))
+    }
+    func nativeExecutor(_ id: String, token: String, rename: String? = nil) async throws -> NativeExecutor {
+        try await request(["api", "executors", id], method: rename == nil ? nil : "PATCH",
+                          body: try rename.map { try JSONEncoder().encode(["name": $0]) },
+                          headers: executorHeaders(token))
+    }
+    func nativeManagedRuns(_ id: String, token: String) async throws -> ExecutorRuns {
+        try await request(["api", "executors", id, "runs"], query: [.init(name: "limit", value: "50")], headers: executorHeaders(token))
+    }
+    func nativeLegacyRuns(_ id: String, token: String) async throws -> ExecutorCommands {
+        try await request(["api", "executors", id, "commands"], query: [.init(name: "limit", value: "50")], headers: executorHeaders(token))
+    }
+    func nativeRun(_ record: ExecutorRecord, token: String) async throws -> ExecutorRun {
+        let resource = record.managed ? "exec_runs" : "executor_commands"
+        return try await request(["api", resource, record.run.id], headers: executorHeaders(token))
+    }
+    func stopNativeManagedRun(_ id: String, token: String) async throws -> AdminReceipt {
+        try await request(["api", "exec_runs", id, "kill"], method: "POST", headers: executorHeaders(token))
+    }
+    func executorHeaders(_ token: String) -> [String: String] {
+        token.isEmpty ? [:] : ["X-Tab-Token": token]
+    }
+}
+
+struct NativeExecutorsView: View {
+    @Environment(\.workspacePanePalette) private var palette
+    let api: TaskManagerAPI
+    @State private var executors: [NativeExecutor] = []
+    @State private var password = ""
+    @State private var token = ""
+    @State private var locked = false
+    @State private var loading = true
+    @State private var unlocking = false
+    @State private var error: String?
+    @State private var search = ""
+    @State private var onlineOnly = false
+
+    @State private var selection: String?
+
+    var body: some View {
+        ModuleSplitViewport { layout in
+            if layout.split && !locked {
+                layout.columns {
+                    directory(split: true)
+                        .workspaceBottomSearch(query: $search, prompt: "Search executors", id: "executors-bottom-search")
+                        .background(palette.directory)
+                } detail: {
+                    if let executor = executors.first(where: { $0.id == selection }) {
+                        detail(executor, embedded: true)
+                            .accessibilityIdentifier(layout.book ? "executors-book-detail" : "executors-split-detail")
+                    } else {
+                        ContentUnavailableView("Select an executor", systemImage: "server.rack",
+                                               description: Text("View its status and recent runs."))
+                    }
+                }
+            } else {
+                directory(split: false)
+                    .modifier(WorkspaceNativeSearch(query: $search, enabled: !locked, prompt: Text("Search executors")))
+                    .navigationDestination(item: $selection) { id in
+                        if let executor = executors.first(where: { $0.id == id }) {
+                            detail(executor, embedded: false)
+                        }
+                    }
+            }
+        }
+        .navigationTitle("Executors")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+    }
+
+    private func detail(_ executor: NativeExecutor, embedded: Bool) -> some View {
+        NativeExecutorDetail(api: api, executor: executor, token: token, embedded: embedded, onUnauthorized: relock)
+            .id(executor.id)
+    }
+
+    private var showsExecutorInventory: Bool {
+        !executors.isEmpty || (!loading && error == nil)
+    }
+
+    @ViewBuilder private func directory(split: Bool) -> some View {
+        if split {
+            VStack(spacing: 0) {
+                if !locked && showsExecutorInventory {
+                    Toggle("Online only", isOn: $onlineOnly)
+                        .accessibilityIdentifier("executors-wide-online-only")
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity)
+                        .background(palette.directory)
+                    Divider()
+                }
+                directoryList(split: true)
+            }
+            .widePageRail(.directory)
+        } else {
+            directoryList(split: false)
+                .widePageRail(.directory)
+        }
+    }
+
+    private func directoryList(split: Bool) -> some View {
+        List {
+            if locked {
+                Section("Executor access") {
+                    if api.baseURL.scheme == "http" {
+                        Label("HTTP is not encrypted. The tab password and access token can be read on the network.",
+                              systemImage: "exclamationmark.shield")
+                            .font(.footnote).foregroundStyle(.orange)
+                            .accessibilityIdentifier("executors-http-warning")
+                    }
+                    SecureField("Tab password", text: $password)
+                        .textContentType(.password)
+                        .accessibilityIdentifier("executors-password")
+                        .onSubmit { Task { await unlock() } }
+                    Button("Unlock", systemImage: "lock.open") { Task { await unlock() } }
+                        .disabled(password.isEmpty || unlocking)
+                }
+            } else if showsExecutorInventory {
+                if !split {
+                    Toggle("Online only", isOn: $onlineOnly)
+                        .workspaceSplitDirectoryRow(split)
+                }
+                Section {
+                    let visible = executors.filter {
+                        (!onlineOnly || $0.online == true || $0.isLocal) &&
+                        (search.isEmpty || [$0.title, $0.hostname ?? "", $0.id].contains { $0.localizedCaseInsensitiveContains(search) })
+                    }
+                    if visible.isEmpty { Text("No matching executors").foregroundStyle(.secondary) }
+                    ForEach(visible) { executor in
+                        Button { selection = executor.id } label: {
+                            HStack {
+                                Image(systemName: "server.rack")
+                                    .foregroundStyle(executor.online == true || executor.isLocal ? Color.green : Color.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(executor.title).foregroundStyle(.primary)
+                                    Text([executor.status, executor.hostname].compactMap { $0 }.joined(separator: " · "))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if !split {
+                                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, split ? 8 : 0)
+                            .workspaceDirectorySelection(split && selection == executor.id)
+                        }
+                        .buttonStyle(.plain)
+                        .workspaceSplitDirectoryRow(split)
+                        .accessibilityAddTraits(split && selection == executor.id ? .isSelected : [])
+                    }
+                } header: {
+                    if !split { Text("Executors") }
+                }
+            }
+            if let error { Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) } }
+        }
+        .workspaceSplitDirectoryStyle(split, groupedInCompact: false)
+        .workspacePaneLoading(!locked && loading && executors.isEmpty && error == nil,
+                              "Loading executors…", id: "executors-initial-loading")
+        .refreshable { await load() }
+    }
+
+    private func relock() {
+        selection = nil
+        token = ""
+        password = ""
+        locked = true
+        executors = []
+    }
+
+    @MainActor private func load() async {
+        defer { loading = false }
+        do {
+            if token.isEmpty, try await api.adminExecutorLock().locked { relock(); return }
+            executors = try await api.nativeExecutors(tabToken: token).executors
+            locked = false
+            error = nil
+        } catch TaskManagerAPI.Failure.http(401) {
+            relock()
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.error = error.localizedDescription
+        }
+    }
+
+    @MainActor private func unlock() async {
+        guard !unlocking, !password.isEmpty else { return }
+        let input = password
+        password = ""
+        unlocking = true
+        defer { unlocking = false }
+        do {
+            token = try await api.unlockNativeExecutors(input).token
+            await load()
+        } catch TaskManagerAPI.Failure.http(401) {
+            error = "The Executors password did not match."
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct NativeExecutorDetail: View {
+    let api: TaskManagerAPI
+    let token: String
+    let embedded: Bool
+    let onUnauthorized: () -> Void
+    @State private var showRun: ExecutorRecord?
+    @State private var executor: NativeExecutor
+    @State private var records: [ExecutorRecord] = []
+    @State private var error: String?
+    @State private var renaming = false
+    @State private var proposedName = ""
+    @State private var loading = true
+
+    init(api: TaskManagerAPI, executor: NativeExecutor, token: String, embedded: Bool, onUnauthorized: @escaping () -> Void) {
+        self.api = api
+        self.token = token
+        self.embedded = embedded
+        self.onUnauthorized = onUnauthorized
+        _executor = State(initialValue: executor)
+    }
+
+    var body: some View {
+        List {
+            if embedded {
+                Text(executor.title).font(.largeTitle.bold())
+                    .accessibilityAddTraits(.isHeader)
+            }
+            Section("Executor") {
+                LabeledContent("Status", value: executor.status)
+                if let hostname = executor.hostname { LabeledContent("Host", value: hostname) }
+                if let version = executor.clientVersion { LabeledContent("Client", value: version) }
+                if let lastSeen = executor.lastSeenAt {
+                    LabeledContent("Last seen") { Text(Date(timeIntervalSince1970: lastSeen), style: .relative) }
+                }
+                if !executor.isLocal {
+                    Button("Rename", systemImage: "pencil") { proposedName = executor.title; renaming = true }
+                }
+            }
+            Section("Run history") {
+                if loading && records.isEmpty { ProgressView() }
+                else if records.isEmpty { Text("No recorded runs").foregroundStyle(.secondary) }
+                ForEach(records) { record in
+                    Button { showRun = record } label: {
+                        VStack(alignment: .leading) {
+                            Text(record.run.cmd ?? "Run").lineLimit(2)
+                            Text(record.run.status?.capitalized ?? "Unknown").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let error { Section { Text(error).foregroundStyle(.secondary) } }
+        }
+        .widePageRail(.settings, paneOwnsBackground: embedded)
+        .navigationTitle(embedded ? "" : executor.title)
+        .sheet(item: $showRun) { record in
+            NavigationStack {
+                NativeExecutorRunDetail(api: api, record: record, token: token, onUnauthorized: {
+                    showRun = nil
+                    onUnauthorized()
+                })
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { showRun = nil }
+                    }
+                }
+            }
+        }
+        .refreshable { await load() }
+        .task { await load() }
+        .alert("Rename executor", isPresented: $renaming) {
+            TextField("Name", text: $proposedName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { Task { await rename() } }
+        }
+    }
+
+    @MainActor private func load() async {
+        defer { loading = false }
+        do {
+            let id = executor.id
+            executor = try await api.nativeExecutor(id, token: token)
+            async let managed = api.nativeManagedRuns(id, token: token)
+            async let legacy = api.nativeLegacyRuns(id, token: token)
+            var merged: [ExecutorRecord] = []
+            do { merged += try await managed.runs.map { ExecutorRecord(run: $0, managed: true) } }
+            catch TaskManagerAPI.Failure.http(404) { /* Older servers only expose legacy commands. */ }
+            merged += try await legacy.commands.map { ExecutorRecord(run: $0, managed: false) }
+            records = merged.sorted { $0.run.date > $1.run.date }
+            error = nil
+        } catch { display(error) }
+    }
+
+    @MainActor private func rename() async {
+        let newName = proposedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty, !executor.isLocal, newName.count <= 100 else { return }
+        do { executor = try await api.nativeExecutor(executor.id, token: token, rename: newName) }
+        catch { display(error) }
+    }
+
+    private func display(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        if case TaskManagerAPI.Failure.http(401) = error {
+            onUnauthorized()
+            self.error = "Executors access expired. Go back to unlock."
+        } else { self.error = error.localizedDescription }
+    }
+}
+
+private struct NativeExecutorRunDetail: View {
+    let api: TaskManagerAPI
+    let record: ExecutorRecord
+    let token: String
+    let onUnauthorized: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var content: String?
+    @State private var logBytes = Data()
+    @State private var nextOffset: Int?
+    @State private var endOfLog = false
+    @State private var live = false
+    @State private var loading = false
+    @State private var error: String?
+    @State private var current: ExecutorRun?
+    @State private var statusOverride: String?
+    @State private var confirmsStop = false
+    @State private var stopping = false
+    var status: String { statusOverride ?? current?.status ?? record.run.status ?? "unknown" }
+    private var canFollow: Bool { record.managed && nextOffset != nil && !endOfLog }
+
+    var body: some View {
+        List {
+            Section("Run") {
+                LabeledContent("Status", value: status.capitalized)
+                if let code = current?.exitCode ?? record.run.exitCode { LabeledContent("Exit code", value: String(code)) }
+                if let cmd = record.run.cmd { Text(cmd).font(.footnote.monospaced()).textSelection(.enabled) }
+                if record.managed && ["queued", "running"].contains(status) {
+                    Button("Stop this run", systemImage: "stop.circle", role: .destructive) { confirmsStop = true }
+                        .disabled(stopping)
+                }
+            }
+            if live || canFollow {
+                Section {
+                    Button(live ? "Stop live log" : "Follow live log", systemImage: live ? "stop.circle" : "play.circle") {
+                        error = nil
+                        live.toggle()
+                    }
+                    .accessibilityIdentifier("executor-live-log-toggle")
+                    .disabled(loading || stopping)
+                } footer: {
+                    Text("Only new output is fetched. It stops when the run finishes and all output is read, or when you leave.")
+                }
+            }
+            Section(record.managed ? "Recent log" : "Recorded output") {
+                if let content {
+                    Text(verbatim: content.isEmpty ? "No output yet" : content)
+                        .font(.footnote.monospaced()).textSelection(.enabled)
+                        .accessibilityIdentifier("executor-log-output")
+                } else if error == nil { ProgressView() }
+                if let error { Text(error).foregroundStyle(.secondary) }
+            }
+        }
+        .widePageRail(.reading)
+        .navigationTitle("Run details")
+        .refreshable { if !live { await load() } }
+        .task { await load() }
+        .task(id: live) { if live { await follow() } }
+        .onChange(of: scenePhase) { if scenePhase != .active { live = false } }
+        .onDisappear { live = false }
+        .confirmationDialog("Stop this executor run?", isPresented: $confirmsStop, titleVisibility: .visible) {
+            Button("Stop run", role: .destructive) { Task { await stop() } }
+        }
+    }
+
+    @MainActor private func load() async {
+        guard !loading, !live else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let run = try await api.nativeRun(record, token: token)
+            guard run.id == record.run.id else { throw TaskManagerAPI.Failure.invalidResponse }
+            try Task.checkCancellation()
+            current = run
+            if record.managed {
+                let page = try await api.executorRunLogPage(id: record.run.id, tabToken: token, offset: nil)
+                try Task.checkCancellation()
+                apply(page, replace: true)
+            } else { content = [run.stdout, run.stderr].compactMap { $0 }.joined(separator: "\n") }
+            error = nil
+        } catch { display(error) }
+    }
+
+    @MainActor private func follow() async {
+        do {
+            while live, let offset = nextOffset, !endOfLog {
+                let page = try await api.executorRunLogPage(id: record.run.id, tabToken: token, offset: offset)
+                try Task.checkCancellation()
+                guard live else { return }
+                apply(page, replace: false)
+                if endOfLog {
+                    let run = try await api.nativeRun(record, token: token)
+                    try Task.checkCancellation()
+                    guard run.id == record.run.id else { throw TaskManagerAPI.Failure.invalidResponse }
+                    current = run
+                    statusOverride = run.status
+                    break
+                }
+                try await Task.sleep(for: .seconds(2))
+            }
+            if !Task.isCancelled { live = false }
+        } catch {
+            guard !Task.isCancelled, live else { return }
+            live = false
+            display(error)
+        }
+    }
+
+    private func apply(_ page: TaskManagerAPI.ExecutorLogPage, replace: Bool) {
+        if replace { logBytes = Data() }
+        logBytes.append(page.data)
+        if logBytes.count > 64 * 1024 { logBytes = Data(logBytes.suffix(64 * 1024)) }
+        content = String(decoding: logBytes.drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
+        nextOffset = page.nextOffset
+        endOfLog = page.endOfLog
+        if let status = page.status { statusOverride = status }
+    }
+
+    @MainActor private func stop() async {
+        guard !stopping else { return }
+        live = false
+        stopping = true
+        defer { stopping = false }
+        do {
+            statusOverride = try await api.stopNativeManagedRun(record.run.id, token: token).status
+            await load()
+        } catch { display(error) }
+    }
+
+    private func display(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        if case TaskManagerAPI.Failure.http(401) = error {
+            onUnauthorized()
+            self.error = "Executors access expired. Go back to unlock."
+        } else { self.error = error.localizedDescription }
+    }
+}
+
+private struct NativePlugin: Decodable, Identifiable {
+    let id: String
+    let label: String?
+    let blurb: String?
+    let running: Bool?
+    let builtin: Bool?
+    let hasHttp: Bool?
+    let uiUrl: String?
+    let configured: Bool?
+    let lastExit: Int?
+    let uptimeSec: Int?
+    var title: String { label ?? id }
+    var status: String {
+        if builtin == true { return "Built-in app" }
+        if running == true { return "Running" }
+        if let lastExit, lastExit != 0 { return "Stopped · exit \(lastExit)" }
+        return "Stopped"
+    }
+}
+
+private struct NativePluginList: Decodable { let plugins: [NativePlugin] }
+private struct NativePluginLogs: Decodable { let content: String }
+private struct NativePluginField: Decodable, Identifiable {
+    let key: String
+    let label: String?
+    let description: String?
+    let help: String?
+    let secret: Bool?
+    let required: Bool?
+    var id: String { key }
+    var title: String { label ?? key }
+    var sensitive: Bool {
+        if secret == true { return true }
+        let name = key.lowercased()
+        return ["token", "password", "secret", "api_key", "apikey", "private_key", "cookie", "credential"].contains { name.contains($0) }
+    }
+}
+private struct NativePluginConfigValue: Decodable {
+    let text: String
+    init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if let string = try? value.decode(String.self) { text = string }
+        else if let bool = try? value.decode(Bool.self) { text = bool ? "true" : "false" }
+        else if let number = try? value.decode(Double.self) { text = String(number) }
+        else { text = "" }
+    }
+}
+private struct NativePluginConfig: Decodable {
+    let configFields: [NativePluginField]
+    let values: [String: NativePluginConfigValue]
+}
+private enum NativePluginAction: String, Identifiable {
+    case start, restart, stop
+    var id: String { rawValue }
+    var label: String { rawValue.capitalized }
+}
+
+private extension TaskManagerAPI {
+    func nativePlugins() async throws -> NativePluginList { try await request(["api", "plugins"]) }
+    func nativePlugin(_ id: String, action: NativePluginAction? = nil) async throws -> NativePlugin {
+        try await request(["api", "plugins", id] + [action?.rawValue].compactMap { $0 },
+                          method: action == nil ? nil : "POST")
+    }
+    func nativePluginConfig(_ id: String) async throws -> NativePluginConfig {
+        try await request(["api", "plugins", id, "config"])
+    }
+    func saveNativePluginConfig(_ id: String, values: [String: String]) async throws -> AdminReceipt {
+        try await request(["api", "plugins", id, "config"], method: "PUT",
+                          body: JSONEncoder().encode(["env_vars": values]))
+    }
+    func nativePluginLogs(_ id: String) async throws -> NativePluginLogs {
+        try await request(["api", "plugins", id, "logs"], query: [.init(name: "limit", value: "65536")])
+    }
+    func nativePluginURL(_ id: String) -> URL? {
+        guard id.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]*$", options: .regularExpression) != nil else { return nil }
+        let url = baseURL.appendingPathComponent("plugins", isDirectory: true).appendingPathComponent(id, isDirectory: true)
+        return Self.sameOrigin(url, baseURL) ? url : nil
+    }
+
+    func nativeBuiltinPluginURL(_ relative: String?) -> URL? {
+        // Built-ins have a backend-relative ui_url, not a /plugins/app:… route.
+        // Never use a server-provided absolute URL or lift the configured prefix.
+        guard let relative, relative.hasPrefix("./") else { return nil }
+        let parts = relative.dropFirst(2).split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty,
+              parts.allSatisfy({ $0.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil })
+        else { return nil }
+        let url = parts.reduce(baseURL) { $0.appendingPathComponent(String($1)) }
+        return Self.sameOrigin(url, baseURL) ? url : nil
+    }
+}
+
+struct NativePluginsView: View {
+    @Environment(\.workspacePanePalette) private var palette
+    let api: TaskManagerAPI
+    @State private var plugins: [NativePlugin] = []
+    @State private var search = ""
+    @State private var screen = PluginScreen.launch
+    @State private var filter = PluginFilter.all
+    @State private var selection: PluginSelection?
+    @State private var error: String?
+    @State private var loading = true
+    @Environment(\.dynamicTypeSize) private var dynamicType
+
+    private struct PluginSelection: Hashable, Identifiable { let id: String }
+    private enum PluginScreen: String, CaseIterable { case launch = "Launch", manage = "Manage" }
+    private enum PluginFilter: String, CaseIterable {
+        case all = "All", running = "Running", attention = "Needs attention", stopped = "Stopped"
+    }
+
+    private var managed: [NativePlugin] {
+        plugins.filter { $0.builtin != true }.sorted {
+            if $0.needsAttention != $1.needsAttention { return $0.needsAttention }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+    }
+
+    private var visible: [NativePlugin] {
+        let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return managed.filter { plugin in
+            let matchesStatus: Bool
+            switch filter {
+            case .all: matchesStatus = true
+            case .running: matchesStatus = plugin.running == true
+            case .attention: matchesStatus = plugin.needsAttention
+            case .stopped: matchesStatus = plugin.running != true
+            }
+            return matchesStatus && (term.isEmpty || [plugin.title, plugin.id, plugin.blurb ?? ""].contains {
+                $0.localizedCaseInsensitiveContains(term)
+            })
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("Plugins view", selection: $screen) {
+                ForEach(PluginScreen.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 330)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .accessibilityIdentifier("plugins-view-picker")
+
+            if screen == .launch {
+                launch
+            } else {
+                ModuleSplitViewport { layout in
+                    if layout.split {
+                        layout.columns {
+                            directory(split: true)
+                                .workspaceBottomSearch(query: $search, prompt: "Find a plugin", id: "plugins-bottom-search")
+                                .background(palette.directory)
+                        } detail: {
+                            if let selection {
+                                detail(selection, embedded: true)
+                                    .accessibilityIdentifier(layout.book ? "plugins-book-detail" : "plugins-split-detail")
+                            } else {
+                                ContentUnavailableView("Select a plugin", systemImage: "powerplug",
+                                                       description: Text("Inspect its status, configuration, and logs."))
+                            }
+                        }
+                    } else {
+                        directory(split: false)
+                            .modifier(WorkspaceNativeSearch(query: $search, enabled: true, prompt: Text("Find a plugin")))
+                            .navigationDestination(item: $selection) { detail($0, embedded: false) }
+                    }
+                }
+            }
+        }
+        .workspacePaneCanvas(palette.grouped)
+        .navigationTitle("Plugins")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button("Refresh plugins", systemImage: "arrow.clockwise") { Task { await load() } }
+                    .disabled(loading)
+            }
+        }
+    }
+
+    private var launch: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 23) {
+                if let error { failure(error) }
+                launchGroup("Built-in", systemImage: "square.grid.2x2", plugins.filter { $0.builtin == true })
+                launchGroup("Apps", systemImage: "app", managed.filter { $0.running == true && $0.hasHttp == true })
+                launchGroup("Services", systemImage: "gearshape.2", managed.filter { $0.running == true && $0.hasHttp != true })
+                if !loading && error == nil && !managed.contains(where: { $0.running == true }) {
+                    ContentUnavailableView {
+                        Label("No running plugins", systemImage: "powerplug")
+                    } description: { Text("Use Manage to configure or start an installed plugin.") } actions: {
+                        Button("Manage plugins") { screen = .manage }
+                    }
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: 920)
+            .frame(maxWidth: .infinity)
+        }
+        .workspacePaneLoading(loading && plugins.isEmpty && error == nil,
+                              "Loading plugins…", id: "plugins-launch-initial-loading")
+        .refreshable { await load() }
+    }
+
+    @ViewBuilder private func launchGroup(_ title: String, systemImage: String, _ entries: [NativePlugin]) -> some View {
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(entries.count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: dynamicType.isAccessibilitySize ? 240 : 150,
+                                                     maximum: dynamicType.isAccessibilitySize ? 360 : 260),
+                                             spacing: 12, alignment: .topLeading)], alignment: .leading, spacing: 12) {
+                    ForEach(entries) { plugin in
+                        if let url = launchURL(plugin) {
+                            Link(destination: url) { launchTile(plugin, systemImage: systemImage, opens: true) }
+                                .buttonStyle(.plain)
+                        } else if plugin.builtin != true {
+                            Button {
+                                filter = .all
+                                search = ""
+                                screen = .manage
+                                selection = PluginSelection(id: plugin.id)
+                            } label: { launchTile(plugin, systemImage: systemImage, opens: false) }
+                            .buttonStyle(.plain)
+                        } else {
+                            launchTile(plugin, systemImage: systemImage, opens: false)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func launchURL(_ plugin: NativePlugin) -> URL? {
+        if plugin.builtin == true { return api.nativeBuiltinPluginURL(plugin.uiUrl) }
+        return plugin.hasHttp == true && plugin.running == true ? api.nativePluginURL(plugin.id) : nil
+    }
+
+    private func launchTile(_ plugin: NativePlugin, systemImage: String, opens: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: systemImage).font(.title3.weight(.medium)).foregroundStyle(.tint)
+                Spacer()
+                Image(systemName: opens ? "arrow.up.right" : "chevron.forward")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+            Text(plugin.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+            if let blurb = plugin.blurb, !blurb.isEmpty {
+                Text(blurb).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            PluginStateLabel(plugin: plugin)
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, minHeight: 106, alignment: .leading)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        .contentShape(RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("plugin-launch-" + plugin.id)
+    }
+
+    private func directory(split: Bool) -> some View {
+        VStack(spacing: 0) {
+            if split {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Installed").font(.headline).accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("plugins-directory-title")
+                        inventorySummary
+                    }
+                    Spacer(minLength: 0)
+                    statusPicker.labelsHidden()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.directory)
+                Divider()
+            }
+            directoryList(split: split)
+        }
+    }
+
+    private var inventorySummary: some View {
+        Text("\(managed.count) installed · \(managed.filter { $0.running == true }.count) running")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .accessibilityIdentifier("plugins-directory-summary")
+    }
+
+    private var statusPicker: some View {
+        Picker("Status", selection: $filter) {
+            ForEach(PluginFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.menu)
+        .accessibilityIdentifier("plugins-status-filter")
+    }
+
+    private func directoryList(split: Bool) -> some View {
+        List {
+            if !split {
+                Section { statusPicker } footer: { inventorySummary }
+            }
+            if let error { failure(error) }
+            Section {
+                if !loading && visible.isEmpty && error == nil {
+                    ContentUnavailableView(search.isEmpty && filter == .all ? "No installed plugins" : "No matching plugins",
+                                           systemImage: "powerplug")
+                }
+                ForEach(visible) { plugin in
+                    Button {
+                        selection = PluginSelection(id: plugin.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: plugin.hasHttp == true ? "app" : "gearshape.2")
+                                .frame(width: 21).foregroundStyle(.tint).accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(plugin.title).font(.subheadline.weight(.semibold))
+                                PluginStateLabel(plugin: plugin)
+                            }
+                            Spacer(minLength: 0)
+                            if !split { Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary) }
+                        }
+                        .padding(.vertical, 4)
+                        .padding(.horizontal, split ? 8 : 0)
+                        .workspaceDirectorySelection(split && selection?.id == plugin.id)
+                    }
+                    .buttonStyle(.plain)
+                    .workspaceSplitDirectoryRow(split)
+                    .accessibilityAddTraits(split && selection?.id == plugin.id ? .isSelected : [])
+                    .accessibilityIdentifier("plugin-manage-" + plugin.id)
+                }
+            } header: {
+                if !split { Text("Installed") }
+            }
+        }
+        .workspaceSplitDirectoryStyle(split)
+        .scrollDismissesKeyboard(.interactively)
+        .workspacePaneLoading(loading && plugins.isEmpty && error == nil,
+                              "Loading plugins…", id: "plugins-manage-initial-loading")
+        .refreshable { await load() }
+    }
+
+    private func failure(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+            Button("Retry") { Task { await load() } }
+        }
+    }
+
+    @ViewBuilder private func detail(_ route: PluginSelection, embedded: Bool) -> some View {
+        if let plugin = managed.first(where: { $0.id == route.id }) {
+            NativePluginDetail(api: api, plugin: plugin, embedded: embedded) { updated in
+                if let index = plugins.firstIndex(where: { $0.id == updated.id }) { plugins[index] = updated }
+            }
+            .id(plugin.id)
+        } else {
+            ContentUnavailableView("Plugin unavailable", systemImage: "powerplug")
+        }
+    }
+
+    @MainActor private func load() async {
+        defer { loading = false }
+        do {
+            let list = try await api.nativePlugins().plugins
+            guard !Task.isCancelled else { return }
+            plugins = list
+            error = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+struct NativeDistributionPluginDetail: View {
+    let api: TaskManagerAPI
+    let pluginID: String
+    @State private var plugin: NativePlugin?
+    @State private var unavailable = false
+
+    var body: some View {
+        Group {
+            if let plugin {
+                NativePluginDetail(api: api, plugin: plugin, embedded: false) { _ in }
+            } else if unavailable {
+                ContentUnavailableView("Plugin unavailable", systemImage: "powerplug")
+            } else {
+                ProgressView("Loading plugin…")
+            }
+        }
+        .task(id: pluginID) {
+            do { plugin = try await api.nativePlugin(pluginID) }
+            catch { if !Task.isCancelled { unavailable = true } }
+        }
+    }
+}
+
+private extension NativePlugin {
+    var needsAttention: Bool { configured == false || (running != true && (lastExit ?? 0) != 0) }
+    var statusColor: Color {
+        if builtin == true { return .secondary }
+        if running == true { return .green }
+        return needsAttention ? .orange : .secondary
+    }
+}
+
+private struct PluginStateLabel: View {
+    let plugin: NativePlugin
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(plugin.statusColor).frame(width: 6, height: 6).accessibilityHidden(true)
+            Text(plugin.status).lineLimit(2)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+}
+
+private struct NativePluginDetail: View {
+    let api: TaskManagerAPI
+    let embedded: Bool
+    @State private var plugin: NativePlugin
+    let onUpdate: (NativePlugin) -> Void
+    @State private var action: NativePluginAction?
+    @State private var confirmsAction = false
+    @State private var performing = false
+    @State private var error: String?
+    @State private var panel = PluginPanel.overview
+    @State private var openedConfig = false
+
+    private enum PluginPanel: String, CaseIterable {
+        case overview = "Overview", configuration = "Configuration", logs = "Logs"
+    }
+
+    init(api: TaskManagerAPI, plugin: NativePlugin, embedded: Bool, onUpdate: @escaping (NativePlugin) -> Void) {
+        self.api = api
+        self.embedded = embedded
+        self.onUpdate = onUpdate
+        _plugin = State(initialValue: plugin)
+    }
+
+    var body: some View {
+        Group {
+            if embedded {
+                VStack(alignment: .leading, spacing: 0) {
+                    header.padding(.horizontal, 20).padding(.vertical, 10)
+                    Picker("Plugin detail", selection: $panel) {
+                        ForEach(PluginPanel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 8)
+                    .accessibilityIdentifier("plugin-detail-picker")
+                    Divider()
+                    ZStack {
+                        switch panel {
+                        case .overview: overview
+                        case .configuration: Color.clear
+                        case .logs: NativePluginLogView(api: api, plugin: plugin, embedded: true)
+                            .id(plugin.id)
+                        }
+                        if openedConfig {
+                            NativePluginConfigView(api: api, plugin: plugin, embedded: true, onSaved: load)
+                                .opacity(panel == .configuration ? 1 : 0)
+                                .allowsHitTesting(panel == .configuration)
+                                .accessibilityHidden(panel != .configuration)
+                        }
+                    }
+                }
+                .widePageRail(.reading, paneOwnsBackground: true)
+                .onChange(of: panel) { _, next in
+                    if next == .configuration { openedConfig = true }
+                }
+            } else {
+                overview.navigationTitle(plugin.title).navigationBarTitleDisplayMode(.inline)
+            }
+        }
+        .task { await load() }
+        .confirmationDialog("Change plugin state?", isPresented: $confirmsAction, titleVisibility: .visible) {
+            if let action {
+                Button("\(action.label) \(plugin.title)", role: action == .stop ? .destructive : nil) {
+                    Task { await perform(action) }
+                }
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: plugin.hasHttp == true ? "app" : "gearshape.2")
+                .font(.title3.weight(.semibold)).foregroundStyle(.tint)
+                .frame(width: 42, height: 42)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(plugin.title).font(.headline).accessibilityAddTraits(.isHeader)
+                PluginStateLabel(plugin: plugin)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var overview: some View {
+        List {
+            if !embedded { Section { header } }
+            Section("Runtime") {
+                if let uptime = plugin.uptimeSec, plugin.running == true {
+                    LabeledContent("Uptime", value: Duration.seconds(uptime).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated)))
+                }
+                if let configured = plugin.configured {
+                    LabeledContent("Configuration", value: configured ? "Ready" : "Needs attention")
+                }
+                if plugin.running == true {
+                    if plugin.hasHttp == true, let url = api.nativePluginURL(plugin.id) {
+                        Link(destination: url) { Label("Open plugin", systemImage: "arrow.up.right.square") }
+                    }
+                    Button("Restart", systemImage: "arrow.clockwise") { confirm(.restart) }.disabled(performing)
+                    Button("Stop", systemImage: "stop.circle", role: .destructive) { confirm(.stop) }.disabled(performing)
+                } else if plugin.configured == false {
+                    if embedded {
+                        Button("Configure plugin", systemImage: "gear") { panel = .configuration }
+                    } else {
+                        NavigationLink { NativePluginConfigView(api: api, plugin: plugin, onSaved: load) } label: {
+                            Label("Configure plugin", systemImage: "gear")
+                        }
+                    }
+                } else {
+                    Button("Start", systemImage: "play.circle") { confirm(.start) }.disabled(performing)
+                }
+                if performing { ProgressView("Updating plugin") }
+                if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }
+            }
+            if !embedded {
+                Section("Manage") {
+                    NavigationLink { NativePluginConfigView(api: api, plugin: plugin, onSaved: load) } label: {
+                        Label("Configuration", systemImage: "gear")
+                    }
+                    NavigationLink { NativePluginLogView(api: api, plugin: plugin) } label: {
+                        Label("Logs", systemImage: "doc.text")
+                    }
+                }
+            }
+            Section("About") {
+                if let blurb = plugin.blurb, !blurb.isEmpty { Text(blurb) }
+                LabeledContent("Identifier", value: plugin.id)
+                LabeledContent("Type", value: plugin.hasHttp == true ? "App" : "Background service")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(embedded ? .hidden : .automatic)
+        .refreshable { await load() }
+    }
+
+    private func confirm(_ action: NativePluginAction) { self.action = action; confirmsAction = true }
+
+    @MainActor private func load() async {
+        guard !performing else { return }
+        do {
+            let updated = try await api.nativePlugin(plugin.id)
+            guard !Task.isCancelled, !performing, updated.id == plugin.id else { return }
+            plugin = updated
+            onUpdate(updated)
+            error = nil
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    @MainActor private func perform(_ action: NativePluginAction) async {
+        guard !performing else { return }
+        performing = true
+        defer { performing = false }
+        do {
+            let updated = try await api.nativePlugin(plugin.id, action: action)
+            guard updated.id == plugin.id else { throw TaskManagerAPI.Failure.invalidResponse }
+            plugin = updated
+            onUpdate(updated)
+            error = nil
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct NativePluginConfigView: View {
+    let api: TaskManagerAPI
+    let plugin: NativePlugin
+    var embedded = false
+    var onSaved: @MainActor () async -> Void = {}
+    @State private var config: NativePluginConfig?
+    @State private var draft: [String: String] = [:]
+    @State private var saving = false
+    @State private var confirmsSave = false
+    @State private var error: String?
+    @State private var notice: String?
+
+    var body: some View {
+        Form {
+            if let config {
+                Section {
+                    if config.configFields.isEmpty { Text("No editable fields").foregroundStyle(.secondary) }
+                    ForEach(config.configFields) { field in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if field.sensitive {
+                                let stored = config.values[field.key]?.text.isEmpty == false
+                                if api.baseURL.scheme == "https" {
+                                    Text(field.title)
+                                    SecureField(stored ? "Saved · enter replacement" : "Enter value",
+                                                text: value(for: field.key))
+                                        .textContentType(.password)
+                                } else {
+                                    LabeledContent(field.title, value: stored ? "Saved" : "Not set")
+                                    Text("Connect over HTTPS to edit this field.").font(.caption).foregroundStyle(.secondary)
+                                }
+                            } else {
+                                TextField(field.title + (field.required == true ? " *" : ""), text: value(for: field.key))
+                            }
+                            if let help = field.description ?? field.help, !help.isEmpty {
+                                Text(help).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("Secret values are never shown. Leaving a replacement blank preserves the saved value. Changes may require a restart.")
+                }
+            } else if error == nil {
+                HStack { Spacer(); ProgressView("Loading configuration"); Spacer() }
+            }
+            if let error { Text(error).foregroundStyle(.secondary) }
+            if let notice { Text(notice).foregroundStyle(.secondary) }
+            if embedded, config != nil {
+                Section {
+                    Button("Save configuration", systemImage: "checkmark") { confirmsSave = true }
+                        .disabled(changes.isEmpty || saving)
+                }
+            }
+        }
+        .modifier(PluginPanelChrome(title: "Configuration", embedded: embedded, rail: .settings))
+        .task { if config == nil { await load() } }
+        .refreshable { if changes.isEmpty { await load() } }
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                if !embedded {
+                    Button("Save") { confirmsSave = true }.disabled(changes.isEmpty || saving)
+                }
+            }
+        }
+        .confirmationDialog("Save changes to \(plugin.title)?", isPresented: $confirmsSave, titleVisibility: .visible) {
+            Button("Save configuration") { Task { await save() } }
+        }
+    }
+
+    private var changes: [String: String] {
+        guard let config else { return [:] }
+        return config.configFields.reduce(into: [:]) { updates, field in
+            guard let value = draft[field.key] else { return }
+            if field.sensitive {
+                if api.baseURL.scheme == "https", !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { updates[field.key] = value }
+            } else if value != config.values[field.key]?.text ?? "" {
+                updates[field.key] = value
+            }
+        }
+    }
+
+    private func value(for key: String) -> Binding<String> {
+        Binding(get: { draft[key] ?? "" }, set: { draft[key] = $0; notice = nil })
+    }
+
+    @MainActor private func load() async {
+        do {
+            let config = try await api.nativePluginConfig(plugin.id)
+            self.config = config
+            draft = config.configFields.reduce(into: [:]) { result, field in
+                if !field.sensitive { result[field.key] = config.values[field.key]?.text ?? "" }
+            }
+            error = nil
+        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+    }
+
+    @MainActor private func save() async {
+        guard !saving else { return }
+        let updates = changes
+        guard !updates.isEmpty else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            _ = try await api.saveNativePluginConfig(plugin.id, values: updates)
+            await load()
+            notice = "Saved. Restart the plugin if needed."
+            await onSaved()
+            for key in updates.keys where config?.configFields.first(where: { $0.key == key })?.sensitive == true {
+                draft.removeValue(forKey: key)
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct NativePluginLogView: View {
+    private struct Event: Decodable { let type: String; let text: String? }
+
+    let api: TaskManagerAPI
+    let plugin: NativePlugin
+    var embedded = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var content: String?
+    @State private var error: String?
+    @State private var live = false
+    @State private var receiving = false
+
+    var body: some View {
+        List {
+            Section {
+                Button(live ? "Stop live updates" : "Start live updates",
+                       systemImage: live ? "stop.circle" : "play.circle") {
+                    receiving = false
+                    error = nil
+                    live.toggle()
+                }
+                .accessibilityIdentifier("plugin-live-logs-toggle")
+                if live {
+                    Label(receiving ? "Live" : "Connecting…",
+                          systemImage: receiving ? "dot.radiowaves.left.and.right" : "ellipsis")
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("Live updates stop when you leave this view. Only recent output is shown.")
+            }
+            Section("Recent log") {
+                if let content {
+                    Text(verbatim: content.isEmpty ? "No log output" : content)
+                        .font(.footnote.monospaced()).textSelection(.enabled)
+                        .accessibilityIdentifier("plugin-log-output")
+                } else if error == nil {
+                    HStack { Spacer(); ProgressView("Loading logs"); Spacer() }
+                }
+                if let error { Text(error).foregroundStyle(.secondary) }
+            }
+        }
+        .modifier(PluginPanelChrome(title: "\(plugin.title) logs", embedded: embedded, rail: .reading))
+        .refreshable { if !live { await load() } }
+        .task(id: live) {
+            if live { await tail() }
+            else if content == nil && error == nil { await load() }
+        }
+        .onChange(of: scenePhase) { if scenePhase != .active { live = false } }
+        .onDisappear { live = false }
+    }
+
+    @MainActor private func load() async {
+        do {
+            let snapshot = try await api.nativePluginLogs(plugin.id).content
+            guard !Task.isCancelled, !live else { return }
+            content = Self.bounded(snapshot)
+            error = nil
+        } catch {
+            if !Task.isCancelled && !live { self.error = error.localizedDescription }
+        }
+    }
+
+    @MainActor private func tail() async {
+        var pending: String?
+        var primer = true
+        do {
+            let lines = try await api.pluginLogLines(plugin.id)
+            for try await line in lines {
+                guard live, !Task.isCancelled else { return }
+                if line.hasPrefix("data:") {
+                    // The existing API uses one JSON data field per frame.
+                    pending = String(line.dropFirst(5))
+                } else if line.isEmpty {
+                    guard let payload = pending else { continue }
+                    pending = nil
+                    guard let event = try? JSONDecoder().decode(Event.self, from: Data(payload.utf8)) else { continue }
+                    if event.type == "heartbeat" { receiving = true }
+                    if event.type == "log", let text = event.text {
+                        // The first SSE message already contains recent output, so replace the REST snapshot.
+                        content = Self.bounded((primer ? "" : content ?? "") + text)
+                        primer = false
+                        receiving = true
+                    }
+                }
+            }
+        } catch {
+            guard !Task.isCancelled, live else { return }
+        }
+        guard !Task.isCancelled, live else { return }
+        receiving = false
+        error = "Live updates stopped. Start them again to reconnect."
+        live = false
+    }
+
+    private static func bounded(_ text: String) -> String {
+        let suffix = text.utf8.suffix(48 * 1024)
+        // A byte-range tail can begin inside a Unicode scalar.
+        return String(decoding: suffix.drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
+    }
+}
+
+private struct PluginPanelChrome: ViewModifier {
+    let title: String
+    let embedded: Bool
+    let rail: WidePageRail
+
+    func body(content: Content) -> some View {
+        if embedded { content.scrollContentBackground(.hidden) }
+        else { content.widePageRail(rail).navigationTitle(title).navigationBarTitleDisplayMode(.inline) }
+    }
+}

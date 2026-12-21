@@ -19,7 +19,7 @@ struct PinnedMessagesView: View {
             }
             ForEach(pins.items) { pin in
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(verbatim: pin.text.isEmpty ? pin.preview : pin.text).textSelection(.enabled)
+                    ChatMarkdown(source: ChatArtifactReference.plainDisplay(pin.text.isEmpty ? pin.preview : pin.text)).equatable()
                     Button("Show in conversation", systemImage: "text.bubble") { reveal(pin.id) }
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("reveal-pin-" + pin.id)

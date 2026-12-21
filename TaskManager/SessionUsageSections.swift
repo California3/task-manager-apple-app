@@ -31,7 +31,7 @@ struct SessionUsageSections: View {
                         LabeledContent("Auto-compact threshold", value: threshold.formatted())
                     }
                 } else if loading {
-                    ProgressView("Loading context")
+                    centeredProgress("Loading context", id: "session-context-progress")
                 } else {
                     Text(contextError ?? "Live context unavailable").foregroundStyle(.secondary)
                 }
@@ -39,7 +39,11 @@ struct SessionUsageSections: View {
         }
         Section("Session usage") {
             if let usage, usage.hasData {
-                if let total = usage.totalTokens { LabeledContent("Total tokens", value: total.formatted()) }
+                if let total = usage.totalTokens {
+                    LabeledContent("Total tokens", value: total.formatted())
+                        .accessibilityElement(children: .combine)
+                        .accessibilityIdentifier("session-usage-total")
+                }
                 breakdown(usage.totals)
                 if let rate = usage.cacheHitPct {
                     LabeledContent("Cache hit rate", value: (rate / 100).formatted(.percent.precision(.fractionLength(0...1))))
@@ -54,11 +58,21 @@ struct SessionUsageSections: View {
                     }
                 }
             } else if loading {
-                ProgressView("Loading usage")
+                centeredProgress("Loading usage", id: "session-usage-progress")
             } else {
                 Text(usageError ?? "Usage unavailable").foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func centeredProgress(_ title: LocalizedStringKey, id: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small).accessibilityHidden(true)
+            Text(title).font(.footnote).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .accessibilityIdentifier(id)
     }
 
     @ViewBuilder private func breakdown(_ item: TokenBreakdown) -> some View {

@@ -1,0 +1,34 @@
+{
+  "configurations": [
+    {
+      "id": "8DC5EA1C-E94D-4AC0-BBDD-5DBF52E84E8B",
+      "name": "Internal feedback regression",
+      "options": {}
+    }
+  ],
+  "defaultOptions": {
+    "environmentVariableEntries": [
+      {
+        "key": "TM_UI_FIXTURE_HTTP",
+        "value": "1",
+        "enabled": true
+      }
+    ]
+  },
+  "testTargets": [
+    {
+      "target": {
+        "containerPath": "container:TaskManager.xcodeproj",
+        "identifier": "B20000000000000000000001",
+        "name": "WorkspaceUITests"
+      },
+      "parallelizable": false,
+      "selectedTests": [
+        "WorkspaceFlowTests/testPhoneComposerClearsBottomChrome()",
+        "WorkspaceFlowTests/testPadComposerHasRestingBottomGutter()",
+        "WorkspaceFlowTests/testInspectSessionActivity()"
+      ]
+    }
+  ],
+  "version": 1
+}

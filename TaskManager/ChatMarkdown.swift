@@ -7,6 +7,21 @@ import AppKit
 
 struct ChatMarkdown: View, Equatable {
     let source: String
+    let selectsText: Bool
+    let continuedTable: Bool
+    let cacheLayout: Bool
+
+    init(source: String, selectsText: Bool = true, continuedTable: Bool = false, cacheLayout: Bool = false) {
+        self.source = source
+        self.selectsText = selectsText
+        self.continuedTable = continuedTable
+        self.cacheLayout = cacheLayout
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.source == rhs.source && lhs.selectsText == rhs.selectsText
+            && lhs.continuedTable == rhs.continuedTable && lhs.cacheLayout == rhs.cacheLayout
+    }
 
     struct Block {
         var text: AttributedString
@@ -15,11 +30,18 @@ struct ChatMarkdown: View, Equatable {
         var quoted = false
         var isCode = false
         var language: String?
+        var tableID: Int?
+        var tableRow: Int?
+        var tableColumn: Int?
+        var tableHeader = false
+        var tableAlignments: [PresentationIntent.TableColumn.Alignment] = []
+        var depth = 0
     }
 
     static func blocks(_ source: String) -> [Block] {
         guard let document = try? AttributedString(markdown: source),
               !document.characters.isEmpty else { return [Block(text: AttributedString(source))] }
+        var seenListItems: Set<Int> = []
         return document.runs[\.presentationIntent].map { intent, range in
             var block = Block(text: AttributedString(document[range]))
             block.text.presentationIntent = nil
@@ -27,26 +49,200 @@ struct ChatMarkdown: View, Equatable {
                 if let scheme = run.link?.scheme?.lowercased(), ["http", "https"].contains(scheme) { continue }
                 block.text[run.range].link = nil
             }
+            for run in block.text.runs where run.inlinePresentationIntent?.contains(.code) == true {
+                block.text[run.range].font = .system(.body, design: .monospaced)
+            }
             var ordinal: Int?
+            var itemID: Int?
             for component in intent?.components ?? [] {
                 switch component.kind {
                 case .header(let level): block.heading = level
-                case .listItem(let number): ordinal = number
+                case .listItem(let number):
+                    if ordinal == nil { ordinal = number; itemID = component.identity }
+                    block.depth += 1
                 case .orderedList where block.marker == nil: block.marker = ordinal.map { "\($0)." }
                 case .unorderedList where block.marker == nil: block.marker = "•"
                 case .blockQuote: block.quoted = true
+                case .table(let columns):
+                    block.tableID = component.identity
+                    block.tableAlignments = columns.map(\.alignment)
+                case .tableHeaderRow: block.tableRow = component.identity; block.tableHeader = true
+                case .tableRow: block.tableRow = component.identity
+                case .tableCell(let column): block.tableColumn = column
                 case .codeBlock(let hint): block.isCode = true; block.language = hint
                 default: break
                 }
             }
+            if let itemID, !seenListItems.insert(itemID).inserted { block.marker = nil }
             return block
         }
     }
 
+    private struct SectionBlock {
+        let block: Block
+        var cells: [Block] = []
+    }
+
+    private static func layoutBlocks(_ source: String) -> [SectionBlock] {
+        var result: [SectionBlock] = []
+        for block in blocks(source) {
+            if let tableID = block.tableID, block.tableRow != nil, block.tableColumn != nil {
+                if result.last?.block.tableID == tableID {
+                    result[result.count - 1].cells.append(block)
+                } else {
+                    result.append(SectionBlock(block: block, cells: [block]))
+                }
+            } else {
+                result.append(SectionBlock(block: block))
+            }
+        }
+        return result
+    }
+
+    private final class CachedLayout {
+        let sections: [SectionBlock]
+        init(_ sections: [SectionBlock]) { self.sections = sections }
+    }
+
+    private static let transcriptLayouts: NSCache<NSString, CachedLayout> = {
+        let cache = NSCache<NSString, CachedLayout>()
+        cache.countLimit = 160
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    private var sections: [SectionBlock] {
+        // Stable chat messages are revisited as lazy transcript rows appear
+        // and disappear. Cache parsed structure, not resolved view geometry.
+        // Keep streaming prefixes and document readers out of this cache.
+        guard cacheLayout else { return Self.layoutBlocks(source) }
+        let key = source as NSString
+        if let cached = Self.transcriptLayouts.object(forKey: key) { return cached.sections }
+        let sections = Self.layoutBlocks(source)
+        let blocks = sections.reduce(0) { $0 + 1 + $1.cells.count }
+        Self.transcriptLayouts.setObject(CachedLayout(sections), forKey: key,
+                                         cost: source.utf8.count * 4 + blocks * 256)
+        return sections
+    }
+
+    enum ColumnAlignment: Equatable { case leading, center, trailing }
+    struct ColumnPresentation: Equatable {
+        let alignment: ColumnAlignment
+        let widthUnits: Int
+        let numeric: Bool
+    }
+
+    private static let numberPattern = try! NSRegularExpression(
+        pattern: #"^[+−-]?\s*(?:\p{Sc}\s*)?(?:\p{Nd}+(?:[.,٬٫’\p{Zs}]\p{Nd}+)*|[.,٫]\p{Nd}+)(?:[eE][+−-]?\p{Nd}+)?(?:\s*[%‰％]|\s*\p{Sc})?$"#
+    )
+
+    static func numericValue(_ value: String) -> Bool {
+        var candidate = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.first == "(" && candidate.last == ")" {
+            candidate = String(candidate.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        guard !candidate.isEmpty, candidate.utf16.count <= 128 else { return false }
+        return numberPattern.firstMatch(in: candidate, range: NSRange(candidate.startIndex..., in: candidate)) != nil
+    }
+
+    static func columnPresentation(_ cells: [Block], stableFromHeader: Bool) -> [ColumnPresentation] {
+        let byColumn = Dictionary(grouping: cells) { $0.tableColumn ?? 0 }
+        let columnCount = max((byColumn.keys.max() ?? -1) + 1, cells.first?.tableAlignments.count ?? 0)
+        let explicit = cells.first?.tableAlignments ?? []
+        return (0..<columnCount).map { index in
+            let column = byColumn[index] ?? []
+            let header = column.first(where: \.tableHeader).map { String($0.text.characters.prefix(44)) } ?? ""
+            let body = column.lazy.filter { !$0.tableHeader }.prefix(12)
+                .map { String($0.text.characters.prefix(130)).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !["—", "–", "-", "N/A"].contains($0) }
+            let numericHeader = ["#", "n", "count", "total", "amount", "price", "cost", "rate", "change", "%",
+                                 "数量", "合计", "总数", "价格", "金额", "比例", "占比"].contains(header.lowercased())
+            // Keep continued Wiki regions stable: body samples only affect chat columns.
+            let numeric = stableFromHeader ? numericHeader : (!body.isEmpty && body.allSatisfy(numericValue))
+            let alignment: ColumnAlignment = switch explicit.indices.contains(index) ? explicit[index] : .left {
+            case .center: .center
+            case .right: .trailing
+            case .left: numeric ? .trailing : .leading
+            @unknown default: numeric ? .trailing : .leading
+            }
+            let measured = (stableFromHeader ? [header] : [header] + body).map { value in
+                value.prefix(40).reduce(0) { $0 + ($1.isASCII ? 1 : 2) }
+            }.max() ?? 0
+            let proseHeader = ["description", "details", "notes", "context", "summary", "描述", "详情", "说明", "备注", "摘要"]
+                .contains(header.lowercased())
+            let floor = numeric ? 12 : (stableFromHeader ? (proseHeader ? 29 : 17) : 10)
+            return ColumnPresentation(alignment: alignment,
+                                      widthUnits: min(numeric ? 24 : 33, max(floor, measured)),
+                                      numeric: numeric)
+        }
+    }
+
+    @ScaledMetric(relativeTo: .callout) private var columnUnit: CGFloat = 7.4
+    @ScaledMetric(relativeTo: .callout) private var horizontalPadding: CGFloat = 11
+    @ScaledMetric(relativeTo: .callout) private var verticalPadding: CGFloat = 8
+    @Environment(\.displayScale) private var displayScale
+
+    private func table(_ cells: [Block], hideHeader: Bool) -> some View {
+        let grouped = Dictionary(grouping: cells) { $0.tableRow ?? 0 }
+        let rows = grouped.keys.sorted().filter { !hideHeader || grouped[$0]?.first?.tableHeader != true }
+        let columns = Self.columnPresentation(cells, stableFromHeader: !selectsText)
+        return ScrollView(.horizontal) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(rows, id: \.self) { row in
+                    let rowCells = grouped[row] ?? []
+                    let header = rowCells.first?.tableHeader == true
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(columns.indices, id: \.self) { index in
+                            let cell = rowCells.first { $0.tableColumn == index }
+                            let column = columns[index]
+                            let numeric = !header && cell.map { Self.numericValue(String($0.text.characters.prefix(130))) } == true
+                            let placement = numeric && column.alignment != .center ? .trailing : column.alignment
+                            let align: Alignment = switch placement {
+                            case .leading: .topLeading
+                            case .center: .top
+                            case .trailing: .topTrailing
+                            }
+                            let textAlign: TextAlignment = switch placement {
+                            case .leading: .leading
+                            case .center: .center
+                            case .trailing: .trailing
+                            }
+                            let font: Font = header ? .callout.weight(.semibold) : .callout
+                            Text(cell?.text ?? AttributedString())
+                                .font(numeric ? font.monospacedDigit() : font)
+                                .multilineTextAlignment(textAlign)
+                                .accessibilityAddTraits(header ? .isHeader : [])
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: CGFloat(column.widthUnits) * columnUnit, alignment: align)
+                                .padding(.horizontal, horizontalPadding)
+                                .padding(.vertical, verticalPadding)
+                                .modifier(MarkdownSelection(enabled: selectsText))
+                        }
+                    }
+                    .background(header ? Color.primary.opacity(0.065) : .clear)
+                    .overlay(alignment: .bottom) {
+                        if row != rows.last || header {
+                            Rectangle().fill(Color.primary.opacity(header ? 0.14 : 0.08))
+                                .frame(height: 1 / displayScale)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: columns.reduce(CGFloat.zero) { $0 + CGFloat($1.widthUnits) * columnUnit + 2 * horizontalPadding })
+        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .accessibilityIdentifier("chat-markdown-table")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(Self.blocks(source).enumerated()), id: \.offset) { _, block in
-                if block.isCode {
+            ForEach(Array(sections.enumerated()), id: \.offset) { offset, section in
+                let block = section.block
+                if !section.cells.isEmpty {
+                    table(section.cells, hideHeader: continuedTable && offset == 0)
+                } else if block.isCode {
                     let code = String(block.text.characters)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
@@ -62,21 +258,35 @@ struct ChatMarkdown: View, Equatable {
                             }.labelStyle(.iconOnly).buttonStyle(.borderless)
                         }
                         ScrollView(.horizontal) {
-                            Text(verbatim: code).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                            Text(verbatim: code).font(.system(.callout, design: .monospaced)).fixedSize().modifier(MarkdownSelection(enabled: selectsText))
                         }
                     }
                     .padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if block.quoted { Rectangle().fill(.secondary).frame(width: 2).accessibilityHidden(true) }
-                        if let marker = block.marker { Text(verbatim: marker) }
+                        if let marker = block.marker { Text(verbatim: marker).fixedSize() }
                         Text(block.text)
                             .font(block.heading.map { $0 == 1 ? .title2.bold() : .headline } ?? .body)
                             .accessibilityAddTraits(block.heading == nil ? [] : .isHeader)
-                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .modifier(MarkdownSelection(enabled: selectsText))
+                    }
+                    .padding(.leading, CGFloat(min(max(block.depth - 1, 0), 3) * 10 + (block.quoted ? 9 : 0)))
+                    .overlay(alignment: .leading) {
+                        if block.quoted { Capsule().fill(.secondary.opacity(0.55)).frame(width: 2).accessibilityHidden(true) }
                     }
                 }
             }
         }
+    }
+}
+
+
+private struct MarkdownSelection: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled { content.textSelection(.enabled) }
+        else { content }
     }
 }

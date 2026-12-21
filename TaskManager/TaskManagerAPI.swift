@@ -2,6 +2,12 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+#if canImport(Security)
+import Security
+#endif
+#if canImport(Network)
+import Network
+#endif
 
 struct WorkItem: Identifiable {
     enum Kind: String, CaseIterable, Identifiable {
@@ -27,6 +33,7 @@ struct WorkItem: Identifiable {
     var brief: String?
     var plan: String?
     var priority: Int?
+    var archived: Bool? = nil
 
     var statusLabel: String {
         status.replacingOccurrences(of: "_", with: " ").capitalized
@@ -40,16 +47,99 @@ struct TaskLog: Decodable, Identifiable {
     let content: String
 }
 
+enum TaskFeedbackAction: String, Encodable, CaseIterable, Hashable {
+    case pause, resume, retry, cancel, note
+
+    var title: String {
+        switch self {
+        case .pause: "Pause"
+        case .resume: "Resume"
+        case .retry: "Retry"
+        case .cancel: "Request cancellation"
+        case .note: "Send note"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .pause: "pause"
+        case .resume: "play"
+        case .retry: "arrow.clockwise"
+        case .cancel: "stop.circle"
+        case .note: "text.bubble"
+        }
+    }
+
+    func isAvailable(for status: String) -> Bool {
+        let terminal = ["success", "done", "completed", "failed", "error", "cancelled", "canceled", "skipped", "archived"]
+        switch self {
+        case .pause: return ["running", "working"].contains(status)
+        case .resume: return status == "paused"
+        case .retry: return ["failed", "error", "cancelled", "canceled"].contains(status)
+        case .cancel: return !terminal.contains(status)
+        case .note: return true
+        }
+    }
+}
+
+struct TaskFeedbackRecord: Decodable, Identifiable {
+    let id: Int
+    let taskId: String
+    let action: String
+    let note: String?
+    let createdAt: Date
+    let ackedAt: Date?
+}
+
 struct TodoDraft: Encodable {
     var title = ""
     var body = ""
     var priority = 0
 }
 
+struct TodoPatch: Encodable {
+    let title: String?
+    let body: String?
+    let priority: Int?
+
+    init(previous: TodoDraft, draft: TodoDraft) {
+        title = previous.title == draft.title ? nil : draft.title
+        body = previous.body == draft.body ? nil : draft.body
+        priority = previous.priority == draft.priority ? nil : draft.priority
+    }
+
+    var hasChanges: Bool { title != nil || body != nil || priority != nil }
+}
+
+struct TodoQuestion: Decodable, Identifiable {
+    let id: Int
+    let todoId: String
+    let question: String
+    let answer: String?
+    let status: String
+    let createdAt: Date
+    let answeredAt: Date?
+
+    var pending: Bool { ["pending", "answering", "deferred"].contains(status) }
+
+    var displayStatus: String {
+        switch status {
+        case "pending": "Queued"
+        case "answering": "Answering"
+        case "deferred": "Waiting for more information"
+        case "answered": "Answered"
+        case "failed": "Answer failed"
+        default: "Status unavailable"
+        }
+    }
+}
+
 struct TaskManagerAPI {
     let baseURL: URL
     let token: String
-    private let transport: URLSession
+    let transport: URLSession
+    /// True for the default (non-injected) transport, i.e. real app traffic.
+    private let usesDefaultTransport: Bool
 
     init(baseURL: URL, token: String) {
         self.init(baseURL: baseURL, token: token, transport: Self.session)
@@ -59,6 +149,7 @@ struct TaskManagerAPI {
         self.baseURL = baseURL
         self.token = token
         self.transport = transport
+        self.usesDefaultTransport = transport === Self.session
     }
 
     enum Failure: LocalizedError {
@@ -69,27 +160,58 @@ struct TaskManagerAPI {
         var errorDescription: String? {
             switch self {
             case .invalidURL:
-                return "Enter an HTTPS server address without a username, password, query, or fragment."
+                return "Enter an HTTP or HTTPS server address without a username, password, query, or fragment."
             case .invalidResponse:
                 return "The server did not return a Task Manager response."
             case .http(401), .http(403):
                 return "Access denied. Check the server address, credentials, and access rules."
+            case .http(let status) where (300..<400).contains(status):
+                return "The server tried to redirect (\(status)). Redirects are not followed so your credential stays on the address you entered."
             case .http(let status):
                 return "The server returned HTTP \(status)."
             }
         }
     }
 
+    /// True when the address would open a plaintext (non-TLS) connection.
+    /// Used only for a non-blocking warning — HTTP is still accepted.
+    static func isPlaintextHTTP(_ address: String) -> Bool {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasPrefix("http://")
+    }
+
+    /// True when both URLs share scheme, host and effective port. The
+    /// Authorization header is attached only to requests that stay on the
+    /// origin the user typed, so a credential can never be handed to another
+    /// host or downgraded to plain HTTP by a crafted path or redirect.
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        let schemeA = a.scheme?.lowercased() ?? ""
+        let schemeB = b.scheme?.lowercased() ?? ""
+        guard schemeA == schemeB else { return false }
+        guard (a.host?.lowercased() ?? "") == (b.host?.lowercased() ?? "") else { return false }
+        return effectivePort(a, scheme: schemeA) == effectivePort(b, scheme: schemeB)
+    }
+
+    private static func effectivePort(_ url: URL, scheme: String) -> Int? {
+        if let port = url.port { return port }
+        switch scheme {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
     static func serverURL(_ address: String) throws -> URL {
         guard var parts = URLComponents(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
-              parts.scheme?.lowercased() == "https",
+              let scheme = parts.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
               let host = parts.host, !host.isEmpty,
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil
         else { throw Failure.invalidURL }
 
-        parts.scheme = "https"
+        parts.scheme = scheme
         parts.host = host.lowercased()
-        if parts.port == 443 { parts.port = nil }
+        if parts.port == (scheme == "https" ? 443 : 80) { parts.port = nil }
         while parts.percentEncodedPath.hasSuffix("/") {
             parts.percentEncodedPath.removeLast()
         }
@@ -103,10 +225,11 @@ struct TaskManagerAPI {
         guard health.ok else { throw Failure.invalidResponse }
     }
 
-    func items(_ kind: WorkItem.Kind, search: String = "") async throws -> [WorkItem] {
-        let filters = search.isEmpty ? [] : [URLQueryItem(name: "q", value: search)]
+    func items(_ kind: WorkItem.Kind, search: String = "", archivedOnly: Bool = false) async throws -> [WorkItem] {
+        var filters = search.isEmpty ? [] : [URLQueryItem(name: "q", value: search)]
         switch kind {
         case .tasks:
+            if archivedOnly { filters.append(URLQueryItem(name: "archived", value: "only")) }
             struct Response: Decodable { let tasks: [ServerTask] }
             let response: Response = try await request(["api", "tasks"], query: filters)
             return response.tasks.map(\.item)
@@ -128,6 +251,14 @@ struct TaskManagerAPI {
         }
     }
 
+    func setTaskArchived(_ id: WorkItem.ID, archived: Bool) async throws {
+        guard id.kind == .tasks else { throw Failure.invalidResponse }
+        let task: ServerTask = try await request(["api", "tasks", id.value, "archive"],
+                                                 query: [URLQueryItem(name: "archived", value: archived ? "true" : "false")],
+                                                 method: "POST")
+        guard task.id == id.value, task.archived == archived else { throw Failure.invalidResponse }
+    }
+
     func logs(_ id: WorkItem.ID) async throws -> [TaskLog] {
         struct Response: Decodable { let logs: [TaskLog] }
         let response: Response = try await request(
@@ -137,11 +268,119 @@ struct TaskManagerAPI {
         return response.logs
     }
 
+    func taskFeedback(_ id: WorkItem.ID, unacknowledgedOnly: Bool = false) async throws -> [TaskFeedbackRecord] {
+        guard id.kind == .tasks else { throw Failure.invalidURL }
+        struct Response: Decodable { let feedbacks: [TaskFeedbackRecord] }
+        var filter = [URLQueryItem(name: "limit", value: "500")]
+        if unacknowledgedOnly { filter.append(.init(name: "unacked", value: "true")) }
+        let response: Response = try await request(["api", "tasks", id.value, "feedbacks"], query: filter)
+        return response.feedbacks.filter { $0.taskId == id.value }
+    }
+
+    func submitTaskFeedback(_ action: TaskFeedbackAction, note: String = "", to id: WorkItem.ID) async throws -> TaskFeedbackRecord {
+        guard id.kind == .tasks else { throw Failure.invalidURL }
+        struct Payload: Encodable {
+            let action: TaskFeedbackAction
+            let note: String
+            let payload: [String: String]
+        }
+        let body = try JSONEncoder().encode(Payload(action: action, note: note, payload: [:]))
+        let result: TaskFeedbackRecord = try await request(["api", "tasks", id.value, "feedbacks"], body: body)
+        guard result.taskId == id.value, result.action == action.rawValue else { throw Failure.invalidResponse }
+        return result
+    }
+
     func create(_ draft: TodoDraft) async throws -> WorkItem {
         let todo: ServerTodo = try await request(
             ["api", "todos"], body: JSONEncoder().encode(draft)
         )
         return todo.item
+    }
+
+    func editTodo(_ id: WorkItem.ID, changes: TodoPatch) async throws -> WorkItem {
+        guard id.kind == .todos, changes.hasChanges else { throw Failure.invalidResponse }
+        let todo: ServerTodo = try await request(["api", "todos", id.value], method: "PATCH",
+                                                 body: JSONEncoder().encode(changes))
+        guard todo.id == id.value else { throw Failure.invalidResponse }
+        return todo.item
+    }
+
+    static let todoConcurrencyRange = 1...20
+
+    func todoConcurrency() async throws -> Int {
+        struct Settings: Decodable { let maxConcurrent: Int }
+        let current: Settings = try await request(["api", "todos", "settings"])
+        guard current.maxConcurrent > 0 else { throw Failure.invalidResponse }
+        return current.maxConcurrent
+    }
+
+    func saveTodoConcurrency(_ value: Int) async throws -> Int {
+        guard Self.todoConcurrencyRange.contains(value) else { throw Failure.invalidResponse }
+        struct Settings: Decodable { let maxConcurrent: Int }
+        let settings: Settings = try await request(["api", "todos", "settings"], method: "PUT",
+            body: JSONEncoder().encode(["max_concurrent": value]))
+        guard settings.maxConcurrent > 0 else { throw Failure.invalidResponse }
+        return settings.maxConcurrent
+    }
+
+    func todoQuestions(_ id: WorkItem.ID) async throws -> [TodoQuestion] {
+        guard id.kind == .todos else { throw Failure.invalidURL }
+        struct Response: Decodable { let questions: [TodoQuestion] }
+        let response: Response = try await request(["api", "todos", id.value, "questions"])
+        return response.questions.filter { $0.todoId == id.value }
+    }
+
+    func askTodoQuestion(_ text: String, in id: WorkItem.ID) async throws -> TodoQuestion {
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard id.kind == .todos, (1...5000).contains(term.unicodeScalars.count) else { throw Failure.invalidResponse }
+        let row: TodoQuestion = try await request(["api", "todos", id.value, "questions"],
+                                                  body: JSONEncoder().encode(["question": term]))
+        guard row.todoId == id.value else { throw Failure.invalidResponse }
+        return row
+    }
+
+    enum TodoLifecycleAction: String, Identifiable {
+        case cancel, resume
+        var id: String { rawValue }
+
+        func permits(_ status: String) -> Bool {
+            switch self {
+            case .cancel: ["running", "pending"].contains(status)
+            case .resume: ["waiting_user", "failed", "done", "cancelled"].contains(status)
+            }
+        }
+    }
+
+    func changeTodoLifecycle(_ action: TodoLifecycleAction, id: WorkItem.ID) async throws {
+        guard id.kind == .todos else { throw Failure.invalidURL }
+        struct Receipt: Decodable { let ok: Bool }
+        let receipt: Receipt = try await request(["api", "todos", id.value, action.rawValue], method: "POST")
+        guard receipt.ok else { throw Failure.invalidResponse }
+    }
+
+    struct TodoDiscussionSummary: Decodable, Identifiable {
+        let path: String
+        let text: String
+        let truncated: Bool
+        var id: String { path }
+    }
+
+    private static let todoSummaryPath = "shared/discussion-tidy.md"
+
+    func tidyTodoDiscussion(_ id: WorkItem.ID) async throws {
+        guard id.kind == .todos else { throw Failure.invalidURL }
+        struct Receipt: Decodable { let ok: Bool; let path: String; let size: Int }
+        let result: Receipt = try await request(["api", "todos", id.value, "questions", "tidy"],
+                                                method: "POST", timeout: 120)
+        guard result.ok, result.path == Self.todoSummaryPath, result.size > 0 else { throw Failure.invalidResponse }
+    }
+
+    func todoDiscussionSummary(_ id: WorkItem.ID) async throws -> TodoDiscussionSummary {
+        guard id.kind == .todos else { throw Failure.invalidURL }
+        let document: TodoDiscussionSummary = try await request(["api", "todos", id.value, "file"],
+            query: [.init(name: "path", value: Self.todoSummaryPath)])
+        guard document.path == Self.todoSummaryPath else { throw Failure.invalidResponse }
+        return document
     }
 
     func markDone(_ id: WorkItem.ID) async throws -> WorkItem {
@@ -161,11 +400,20 @@ struct TaskManagerAPI {
         return descriptor
     }
 
-    func modelCatalog(for state: SessionControlState) async throws -> SessionModelCatalog {
-        try await request(["api", "claudes", "runner-models", state.runner], query: [.init(name: "sid", value: state.id)])
+    func modelCatalog(for state: SessionControlState, refresh: Bool = false) async throws -> SessionModelCatalog {
+        try await runnerModelCatalog(state.runner, sessionID: state.id, refresh: refresh)
     }
 
-    private func checkControlState(_ previous: SessionControlState) async throws {
+    private func runnerModelCatalog(_ runner: String, sessionID: String? = nil,
+                                    refresh: Bool) async throws -> SessionModelCatalog {
+        var query: [URLQueryItem] = []
+        if let sessionID { query.append(.init(name: "sid", value: sessionID)) }
+        if refresh { query.append(.init(name: "refresh", value: "1")) }
+        return try await request(["api", "claudes", "runner-models", runner], query: query)
+    }
+
+    @discardableResult
+    private func checkControlState(_ previous: SessionControlState) async throws -> SessionControlState {
         let current = try await sessionState(previous.id, runner: previous.runner)
         guard !current.locked else { throw SessionControlError.locked }
         guard !current.replying else { throw SessionControlError.busy }
@@ -173,6 +421,110 @@ struct TaskManagerAPI {
             throw SessionControlError.changed
         }
         try Task.checkCancellation()
+        return current
+    }
+
+    func setReasoningEffort(_ effort: String, from previous: SessionControlState) async throws {
+        guard ["", "low", "medium", "high", "xhigh", "max"].contains(effort) else {
+            throw SessionControlError.unsupported
+        }
+        let descriptor = try await controls(for: previous.runner)
+        guard descriptor.supports("effort_set") else { throw SessionControlError.unsupported }
+        let state = try await checkControlState(previous)
+        guard state.running else { throw SessionControlError.stopped }
+        guard state.reasoningEffort == previous.reasoningEffort else { throw SessionControlError.changed }
+        let payload = try JSONEncoder().encode(["effort": effort])
+        let result: ReasoningReply = try await request(["api", "claudes", previous.id, "sdk", "set-effort"], body: payload)
+        try result.requireSuccess()
+    }
+
+    func setThinkingBudget(_ budget: Int?, from previous: SessionControlState) async throws {
+        guard budget.map({ $0 >= 0 }) ?? true else { throw SessionControlError.invalidThinkingBudget }
+        let descriptor = try await controls(for: previous.runner)
+        guard descriptor.supports("thinking_set") else { throw SessionControlError.unsupported }
+        let state = try await checkControlState(previous)
+        guard state.running else { throw SessionControlError.stopped }
+        guard state.thinkingBudget == previous.thinkingBudget else { throw SessionControlError.changed }
+        // An explicit JSON null restores Adaptive; zero turns thinking off.
+        let payload = try JSONSerialization.data(withJSONObject: ["max_thinking_tokens": budget.map { $0 as Any } ?? NSNull()])
+        let result: ReasoningReply = try await request(["api", "claudes", previous.id, "sdk", "set-thinking"], body: payload)
+        try result.requireSuccess()
+    }
+
+    private struct ReasoningReply: Decodable {
+        let ok: Bool
+        let needsResume: Bool?
+        func requireSuccess() throws {
+            if ok { return }
+            if needsResume == true { throw SessionControlError.stopped }
+            throw Failure.invalidResponse
+        }
+    }
+
+    func workspaceFiles(_ sid: String, matching query: String) async throws -> ChatWorkspaceFilePage {
+        try await request(["api", "claudes", sid, "files"],
+                          query: [.init(name: "q", value: query), .init(name: "limit", value: "200")])
+    }
+
+    /// Retrieve a file listed by the session workspace API. Only the
+    /// selected path is sent to the configured server; credentials never
+    /// appear in a URL. The caller owns the destination directory.
+    func downloadWorkspaceFile(_ sid: String, path: String, to destination: URL) async throws {
+        _ = try ChatAttachment.workspaceReference(path)
+        try await downloadResource(["api", "claudes", sid, "file"], query: [.init(name: "path", value: path)], to: destination)
+    }
+
+    /// Streaming download, constrained to the configured Task Manager origin.
+    func downloadResource(_ segments: [String], query: [URLQueryItem] = [],
+                          headers: [String: String] = [:], allowedStatuses: Set<Int> = [200],
+                          method: String = "GET", body: Data? = nil, to destination: URL) async throws {
+        guard destination.isFileURL, (method == "GET" && body == nil) || (method == "POST" && body != nil),
+              var request = makeRequest(segments, query: query, body: body)
+        else { throw Failure.invalidURL }
+        request.httpMethod = method
+
+        for (name, value) in headers {
+            guard name.lowercased() == "range", !value.contains("\r"), !value.contains("\n") else {
+                throw Failure.invalidURL
+            }
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 30
+        let fm = FileManager.default
+        let staging = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: staging) }
+
+        #if canImport(Network)
+        if baseURL.scheme == "http", usesDefaultTransport {
+            let status = try await PlainTextTransport.download(request, allowedStatuses: allowedStatuses, to: staging)
+            guard allowedStatuses.contains(status) else { throw Failure.http(status) }
+            try Task.checkCancellation()
+            try fm.moveItem(at: staging, to: destination)
+            return
+        }
+        #endif
+        #if canImport(Darwin)
+        if usesDefaultTransport {
+            let (url, response) = try await transport.download(for: request)
+            defer { try? fm.removeItem(at: url) }
+            guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
+            guard allowedStatuses.contains(http.statusCode) else { throw Failure.http(http.statusCode) }
+            try Task.checkCancellation()
+            try fm.moveItem(at: url, to: staging)
+            try Task.checkCancellation()
+            try fm.moveItem(at: staging, to: destination)
+            return
+        }
+        #endif
+        // URLProtocol fixtures supply Data rather than launching a system download.
+        let (data, response) = try await transport.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
+        guard allowedStatuses.contains(http.statusCode) else { throw Failure.http(http.statusCode) }
+        try Task.checkCancellation()
+        try data.write(to: staging)
+        try Task.checkCancellation()
+        try fm.moveItem(at: staging, to: destination)
     }
 
     func changeModel(to model: String, from previous: SessionControlState) async throws {
@@ -296,6 +648,101 @@ struct TaskManagerAPI {
         return branch
     }
 
+    struct NoContent: Decodable {}
+
+    func stopSession(_ sid: String) async throws {
+        struct Receipt: Decodable { let killed: Bool }
+        let result: Receipt = try await request(["api", "claudes", sid, "kill"],
+                                                query: [.init(name: "sig", value: "TERM")], method: "POST")
+        guard result.killed else { throw Failure.invalidResponse }
+    }
+
+    func deleteSession(_ sid: String) async throws {
+        let _: NoContent = try await request(["api", "claudes", sid], method: "DELETE")
+    }
+
+    func messageLink(in sid: String, messageID: String) -> URL? {
+        guard !sid.isEmpty, !messageID.isEmpty,
+              var parts = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        let componentCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let session = sid.addingPercentEncoding(withAllowedCharacters: componentCharacters),
+              let event = messageID.addingPercentEncoding(withAllowedCharacters: componentCharacters) else { return nil }
+        if !parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath += "/" }
+        parts.percentEncodedFragment = "tab=claudes&claude=\(session)&event=\(event)"
+        return parts.url
+    }
+
+    struct NotebookNote: Decodable {
+        let id: String?
+        let title: String?
+        let content: String?
+    }
+
+    func prependMessageToSessionNotes(_ text: String, in session: Conversation) async throws {
+        struct Ensure: Decodable { let note: NotebookNote }
+        let root = ["plugins", "notebook", "api", "notes"]
+        let ensurePayload = ["sid": session.id, "title": session.displayTitle, "fallback_content": session.notes ?? ""]
+        let ensured: Ensure = try await request(root + ["ensure-session"], body: JSONEncoder().encode(ensurePayload))
+        guard ensured.note.id == session.id else { throw Failure.invalidResponse }
+        let note: NotebookNote = try await request(root + [session.id, "inject"], body: JSONEncoder().encode([
+            "text": text, "position": "start"
+        ]))
+        guard note.id == session.id else { throw Failure.invalidResponse }
+    }
+
+    func createNotebookNote(from text: String) async throws -> NotebookNote {
+        let line = text.split(whereSeparator: \.isNewline).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+        let stripped = line.trimmingCharacters(in: .whitespaces).replacingOccurrences(
+            of: #"^(?:#{1,6}|[-*+]|\d+[.)])\s+"#, with: "", options: .regularExpression
+        )
+        let title = stripped.isEmpty ? "Untitled" : (stripped.count > 80 ? String(stripped.prefix(79)) + "…" : stripped)
+        let note: NotebookNote = try await request(["plugins", "notebook", "api", "notes"],
+                                                   body: JSONEncoder().encode(["title": title, "content": text]))
+        guard note.id?.isEmpty == false else { throw Failure.invalidResponse }
+        return note
+    }
+
+    func spawnMessageFork(_ sid: String, through messageID: String, prompt: String, ask: Bool) async throws -> SessionWorker {
+        struct Request: Encodable {
+            let forkFromSid: String
+            let forkUpToMessageId: String
+            let prompt: String
+            let title: String
+            let injectResult: Bool
+        }
+        guard !sid.isEmpty, !messageID.isEmpty, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw Failure.invalidResponse
+        }
+        let title = (ask ? "Ask: " : "") + String((prompt.split(whereSeparator: \.isNewline).first ?? "").prefix(60))
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let body = try encoder.encode(Request(forkFromSid: sid, forkUpToMessageId: messageID,
+                                              prompt: ask ? ComposerMode.ask.encode(prompt) : prompt,
+                                              title: title, injectResult: !ask))
+        let worker: SessionWorker = try await request(["api", "claudes", sid, "spawn-subagent"], body: body)
+        guard worker.parentSid == sid, worker.id > 0 else { throw Failure.invalidResponse }
+        return worker
+    }
+
+    func sendToMessageFork(_ text: String, in sid: String, workerID: Int) async throws -> SessionWorker {
+        let worker: SessionWorker = try await request(["api", "claudes", sid, "subagents", String(workerID), "send"],
+                                                      body: JSONEncoder().encode(["text": text]))
+        guard worker.parentSid == sid, worker.id == workerID else { throw Failure.invalidResponse }
+        return worker
+    }
+
+    enum WorkerAction: String {
+        case interrupt, redirect, takeControl = "take-control", returnControl = "return"
+    }
+
+    func manageWorker(_ action: WorkerAction, in sid: String, workerID: Int, text: String? = nil) async throws -> SessionWorker {
+        let payload: [String: String] = text.map { ["text": $0] } ?? [:]
+        let worker: SessionWorker = try await request(["api", "claudes", sid, "subagents", String(workerID), action.rawValue],
+                                                      body: JSONEncoder().encode(payload))
+        guard worker.parentSid == sid, worker.id == workerID else { throw Failure.invalidResponse }
+        return worker
+    }
+
     func pins(_ sid: String) async throws -> [ChatPin] {
         struct Page: Decodable { let pins: [ChatPin] }
         let page: Page = try await request(["api", "claudes", sid, "pins"])
@@ -316,6 +763,53 @@ struct TaskManagerAPI {
         return try await request(["api", "claudes"], body: JSONEncoder().encode(payload))
     }
 
+    func groups() async throws -> [ConversationGroup] {
+        struct Reply: Decodable { let groups: [ConversationGroup] }
+        let reply: Reply = try await request(["api", "claudes", "groups"])
+        return reply.groups
+    }
+
+    func createGroup(_ name: String) async throws -> ConversationGroup {
+        try await request(["api", "claudes", "groups"], body: JSONEncoder().encode(["name": name]))
+    }
+
+    func moveConversation(_ sid: String, from old: String?, to group: String?) async throws {
+        struct Reply: Decodable { let ok: Bool; let id: String; let groupId: String? }
+        let payload = ["expected_group_id": old, "group_id": group]
+        let reply: Reply = try await request(["api", "claudes", sid, "group"], method: "PATCH",
+                                             body: JSONEncoder().encode(payload))
+        guard reply.ok, reply.id == sid, reply.groupId == group else { throw Failure.invalidResponse }
+    }
+
+    func newSessionRunners() async throws -> [RunnerControls] {
+        struct Reply: Decodable { let runners: [RunnerControls] }
+        let reply: Reply = try await request(["api", "claudes", "runners"])
+        return reply.runners
+    }
+
+    func newSessionModels(_ runner: String, refresh: Bool = false) async throws -> SessionModelCatalog {
+        try await runnerModelCatalog(runner, refresh: refresh)
+    }
+
+    func environmentProfileNames() async throws -> [String] {
+        struct Reply: Decodable { let names: [String] }
+        let reply: Reply = try await request(["api", "settings", "env-profiles", "names"])
+        return reply.names
+    }
+
+    func workspaceDirectories(_ path: String = "") async throws -> WorkspaceDirectory {
+        try await request(["api", "claudes", "browse-dirs"], query: [.init(name: "path", value: path)])
+    }
+
+    func newConversation(_ options: NewConversationOptions) async throws -> Conversation {
+        guard options.workspaceDir == nil || options.envProfile == nil else { throw Failure.invalidResponse }
+        if let workspace = options.workspaceDir {
+            _ = try await workspaceDirectories(workspace)
+        }
+        let route = options.workspaceDir == nil ? ["api", "claudes"] : ["api", "claudes", "import"]
+        return try await request(route, body: JSONEncoder().encode(options))
+    }
+
     func rename(_ sid: String, to title: String) async throws -> Conversation {
         try await request(["api", "claudes", sid], method: "PATCH", body: JSONEncoder().encode(["title": title]))
     }
@@ -334,16 +828,207 @@ struct TaskManagerAPI {
         guard response.ok else { throw Failure.invalidResponse }
     }
 
-    func conversations() async throws -> [Conversation] {
+    struct MessageSearchHit: Decodable, Identifiable {
+        struct ID: Hashable {
+            let sessionID: String
+            let eventID: String
+        }
+
+        let sessionID: String
+        let eventID: String?
+        let snippet: String?
+        let role: String?
+
+        var id: ID { ID(sessionID: sessionID, eventID: eventID ?? "") }
+
+        enum CodingKeys: String, CodingKey {
+            case sessionID = "sid"
+            case eventID = "eventUuid"
+            case snippet, role
+        }
+    }
+
+    func searchMessages(_ text: String) async throws -> [MessageSearchHit] {
+        let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard term.unicodeScalars.count >= 2 else { return [] }
+        struct Response: Decodable {
+            let results: [MessageSearchHit]
+            let ok: Bool?
+        }
+        let response: Response = try await request(["api", "claudes", "search"], query: [
+            .init(name: "q", value: term), .init(name: "limit", value: "50"),
+        ])
+        guard response.ok != false else { throw Failure.invalidResponse }
+        var seen = Set<MessageSearchHit.ID>()
+        return response.results.filter {
+            !$0.sessionID.isEmpty && !$0.id.eventID.isEmpty && seen.insert($0.id).inserted
+        }
+    }
+
+    func conversations(includeAwaitingHistory: Bool = false) async throws -> [Conversation] {
         struct Page: Decodable { let sessions: [Conversation] }
-        let page: Page = try await request(["api", "claudes"], query: [.init(name: "light", value: "true")])
+        let query = includeAwaitingHistory ? [] : [URLQueryItem(name: "light", value: "true")]
+        let page: Page = try await request(["api", "claudes"], query: query)
         return page.sessions
+    }
+
+    func addGlobalFileReference(_ selected: GlobalFile, to target: Conversation) async throws -> String {
+        guard target.canReceiveFileReference else { throw GlobalFileReferenceError.destinationChanged }
+        let current: Conversation = try await request(["api", "claudes", target.id])
+        guard current.id == target.id, current.title == target.title, current.canReceiveFileReference else {
+            throw GlobalFileReferenceError.destinationChanged
+        }
+        let file = try await globalFile(id: selected.id)
+        guard file.id == selected.id, file.filename == selected.filename, file.sha256 == selected.sha256,
+              file.size == selected.size,
+              let url = makeRequest(["api", "files", file.id, "download"], query: [], body: nil)?.url else {
+            throw GlobalFileReferenceError.fileChanged
+        }
+        struct Reference: Encodable {
+            let filename: String
+            let fileID: String
+            let size: Int64
+            let downloadURL: URL
+        }
+        struct Seed: Encodable {
+            let filename: String
+            let content: String
+            let unique: Bool
+        }
+        struct Receipt: Decodable { let filename: String }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let reference = Reference(filename: file.filename, fileID: file.id, size: file.size, downloadURL: url)
+        let filename = "task-manager-file-" + UUID().uuidString.lowercased() + ".json"
+        let payload = Seed(filename: filename, content: String(decoding: try encoder.encode(reference), as: UTF8.self),
+                           unique: true)
+        let data = try encoder.encode(payload)
+        try Task.checkCancellation()
+        do {
+            let receipt: Receipt = try await request(["api", "claudes", target.id, "seed-file"],
+                                                      method: "POST", body: data)
+            guard receipt.filename == filename else { throw GlobalFileReferenceError.unknownReceipt }
+            return receipt.filename
+        } catch let Failure.http(status) where [400, 401, 403, 404, 409, 422].contains(status) {
+            throw Failure.http(status)
+        } catch {
+            throw GlobalFileReferenceError.unknownReceipt
+        }
+    }
+
+    func sessionMemory(_ sid: String) async throws -> SessionMemoryIndex {
+        try await request(["api", "claudes", sid, "memory"])
+    }
+
+    func sessionMemoryFile(_ sid: String, filename: String) async throws -> SessionMemoryDocument {
+        guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".." else { throw Failure.invalidURL }
+        return try await request(["api", "claudes", sid, "memory", filename])
+    }
+
+    func sessionTimeline(_ sid: String) async throws -> SessionTimelineDocument {
+        try await request(["api", "claudes", sid, "timeline"])
+    }
+
+    func sessionReportDates(_ sid: String) async throws -> [SessionReportDate] {
+        struct CalendarResponse: Decodable { let dates: [SessionReportDate] }
+        let result: CalendarResponse = try await request(["api", "claudes", sid, "reports"])
+        return result.dates
+    }
+
+    func sessionReport(_ sid: String, day: String) async throws -> SessionReportDocument {
+        guard day.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else { throw Failure.invalidURL }
+        return try await request(["api", "claudes", sid, "reports", day])
     }
 
     func history(_ sid: String, before: String? = nil) async throws -> ChatPage {
         var query = [URLQueryItem(name: "limit", value: "50")]
         if let before { query.append(.init(name: "before", value: before)) }
         return try await request(["api", "claudes", sid, "messages"], query: query)
+    }
+
+    func conversationPreview(_ sid: String) async throws -> String? {
+        let page: ChatPage = try await request(["api", "claudes", sid, "messages"], query: [
+            .init(name: "limit", value: "12"), .init(name: "max_field_bytes", value: "8000"),
+        ])
+        for event in page.messages.reversed() where ["assistant", "user", "human"].contains(event.role) {
+            let displayed = event.role == "assistant" ? event.text : ChatArtifactReference.plainDisplay(event.text)
+            let trimmed = displayed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if event.role != "assistant",
+               trimmed.range(of: #"^<(?:task-notification|bg-event|bg-task-result|task-done|bg-intervention|bg-task-progress|bg-review|subagent-result)(?=[\s>])"#, options: .regularExpression) != nil {
+                continue
+            }
+            let normalized = String(trimmed.prefix(600))
+                .split(whereSeparator: \.isNewline)
+                .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("|") }
+                .map { $0.replacingOccurrences(of: #"^\s{0,3}(?:#{1,6}\s+|>\s*)"#,
+                                               with: "", options: .regularExpression) }
+                .joined(separator: " ")
+            let markdown = try? AttributedString(markdown: normalized,
+                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+            let prose = markdown.map { String($0.characters) } ?? normalized
+            let snippet = prose.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            if !snippet.isEmpty { return snippet }
+        }
+        return nil
+    }
+
+    func composerWatchers(_ sid: String) async throws -> ComposerWatchers {
+        try await request(["api", "claudes", sid])
+    }
+
+    func artifactViewerURL(session sid: String, artifact id: String? = nil) -> URL? {
+        guard !sid.isEmpty,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        let mount = components.percentEncodedPath
+        components.percentEncodedPath = (mount.hasSuffix("/") ? String(mount.dropLast()) : mount) + "/plugins/artifacts/"
+        components.queryItems = [
+            .init(name: "v", value: "0.4.9"), .init(name: "embed", value: "1"),
+            .init(name: "sid", value: sid), .init(name: "artifact", value: id ?? ""),
+        ]
+        // The plugin reads URLSearchParams, which decodes a literal + as a
+        // space, unlike Foundation URLComponents.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url, Self.sameOrigin(url, baseURL) else { return nil }
+        return url
+    }
+
+    func composerArtifacts(_ sid: String) async throws -> [ComposerArtifact] {
+        struct Plugin: Decodable { let running: Bool; let hasHttp: Bool }
+        struct List: Decodable { let artifacts: [ComposerArtifact] }
+        let plugin: Plugin = try await request(["api", "plugins", "artifacts"])
+        guard plugin.running, plugin.hasHttp else { return [] }
+        let result: List = try await request(["plugins", "artifacts", "api", "sessions", sid, "artifacts"])
+        return result.artifacts
+    }
+
+    func composerQueue(_ sid: String) async throws -> ComposerQueue {
+        try await request(["api", "claudes", sid, "queue"])
+    }
+
+    func popQueuedMessage(in sid: String) async throws -> (message: String, count: Int) {
+        let reply: QueueMutation = try await request(["api", "claudes", sid, "queue", "last"], method: "DELETE")
+        guard let message = reply.message, !message.isEmpty else { throw Failure.invalidResponse }
+        return (message, reply.count)
+    }
+
+    func clearComposerQueue(_ sid: String) async throws {
+        let _: QueueMutation = try await request(["api", "claudes", sid, "queue"], method: "DELETE")
+    }
+
+    func enqueue(_ text: String, in sid: String) async throws -> ComposerQueue {
+        try await request(["api", "claudes", sid, "queue"], body: JSONEncoder().encode(["message": text]))
+    }
+
+    /// POST has no idempotency key on the current server. A transport error
+    /// or server-side timeout cannot tell us whether the runner received it.
+    static func sendResultIsUncertain(_ error: Error) -> Bool {
+        if error is ChatFailure { return false }
+        switch error {
+        case Failure.http(let status): return status == 408 || status >= 500
+        case Failure.invalidURL: return false
+        case Failure.invalidResponse: return true
+        default: return true
+        }
     }
 
     func send(_ text: String, to sid: String) async throws {
@@ -353,13 +1038,83 @@ struct TaskManagerAPI {
         guard result.ok else { throw ChatFailure.resume }
     }
 
+    /// Live-feed lines as strings, choosing the transport by scheme:
+    /// `https://` uses URLSession (system ATS + explicit trust evaluation);
+    /// `http://` uses the raw-TCP engine so no ATS relaxation is needed.
+    struct LiveLines: AsyncSequence {
+        typealias Element = String
+        let pull: () async throws -> String?
+
+        struct AsyncIterator: AsyncIteratorProtocol {
+            let pull: () async throws -> String?
+            mutating func next() async throws -> String? { try await pull() }
+        }
+
+        func makeAsyncIterator() -> AsyncIterator { AsyncIterator(pull: pull) }
+
+        init(pull: @escaping () async throws -> String?) { self.pull = pull }
+
+        init<S: AsyncSequence>(wrapping sequence: S) where S.Element == String {
+            var iterator = sequence.makeAsyncIterator()
+            self.pull = { try await iterator.next() }
+        }
+    }
+
     #if canImport(Darwin)
-    func live(_ sid: String) async throws -> URLSession.AsyncBytes {
-        guard var req = makeRequest(["api", "claudes", sid, "jsonl-stream"], query: [], body: nil)
+    func liveLines(_ sid: String) async throws -> LiveLines {
+        guard var request = streamRequest(sid) else { throw Failure.invalidURL }
+        request.timeoutInterval = 60
+        #if canImport(Network)
+        if baseURL.scheme == "http", usesDefaultTransport {
+            let exchange = try await PlainTextTransport.eventStream(request)
+            guard exchange.status == 200 else { throw Failure.http(exchange.status) }
+            return LiveLines(wrapping: exchange.stream)
+        }
+        #endif
+        return LiveLines(wrapping: try await urlSessionLive(request).lines)
+    }
+
+    func pluginLogLines(_ id: String) async throws -> LiveLines {
+        let cap = 256 * 1024
+        guard var request = makeRequest(["api", "plugins", id, "logs", "stream"], query: [], body: nil)
         else { throw Failure.invalidURL }
-        req.timeoutInterval = 60
-        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-        let (bytes, response) = try await transport.bytes(for: req)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 60
+        #if canImport(Network)
+        if baseURL.scheme == "http", usesDefaultTransport {
+            let exchange = try await PlainTextTransport.eventStream(request, maxLineBytes: cap)
+            guard exchange.status == 200 else { throw Failure.http(exchange.status) }
+            guard exchange.headers["content-type"]?.split(separator: ";").first?.lowercased() == "text/event-stream"
+            else { throw Failure.invalidResponse }
+            return LiveLines(wrapping: exchange.stream)
+        }
+        #endif
+        let bytes = try await urlSessionLive(request)
+        var iterator = bytes.makeAsyncIterator()
+        return LiveLines(pull: {
+            var line = Data()
+            var received = false
+            while let byte = try await iterator.next() {
+                received = true
+                if byte == 10 { break }
+                guard line.count < cap else { throw Failure.invalidResponse }
+                line.append(byte)
+            }
+            guard received else { return nil }
+            if line.last == 13 { line.removeLast() }
+            return String(decoding: line, as: UTF8.self)
+        })
+    }
+
+    private func streamRequest(_ sid: String) -> URLRequest? {
+        guard var request = makeRequest(["api", "claudes", sid, "jsonl-stream"], query: [], body: nil)
+        else { return nil }
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        return request
+    }
+
+    private func urlSessionLive(_ request: URLRequest) async throws -> URLSession.AsyncBytes {
+        let (bytes, response) = try await transport.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
         guard http.statusCode == 200 else { throw Failure.http(http.statusCode) }
         guard response.mimeType == "text/event-stream" else { throw Failure.invalidResponse }
@@ -367,18 +1122,118 @@ struct TaskManagerAPI {
     }
     #endif
 
-    private func request<Value: Decodable>(
+    func answerChatPermission(in sid: String, toolUseID: String, allow: Bool,
+                              mode: String? = nil, content: String? = nil) async throws {
+        struct Reply: Decodable { let ok: Bool }
+        var fields = ["tool_use_id": toolUseID, "behavior": allow ? "allow" : "deny"]
+        if let mode { fields["mode"] = mode }
+        if let content { fields["content"] = content }
+        let response: Reply = try await request(["api", "claudes", sid, "sdk", "answer"],
+                                                method: "POST", body: try JSONEncoder().encode(fields))
+        guard response.ok else { throw ChatPermissionIssue.noLongerConfirmed }
+    }
+
+    func answerRunnerQuestion(in sid: String, request question: RunnerQuestion,
+                              choice: RunnerQuestion.Choice) async throws {
+        struct Reply: Decodable { let ok: Bool }
+        guard let answer = question.answer(choice) else { throw Failure.invalidResponse }
+        let result: Reply = try await request(["api", "claudes", sid, "runner", "ui-answer"],
+                                              method: "POST", body: try JSONEncoder().encode(answer))
+        guard result.ok else { throw ChatPermissionIssue.noLongerConfirmed }
+    }
+
+    func request<Value: Decodable>(
         _ segments: [String], query: [URLQueryItem] = [], method: String? = nil, body: Data? = nil,
-        contentType: String? = nil
+        contentType: String? = nil, headers: [String: String] = [:], rawText: Bool = false, timeout: TimeInterval = 15
     ) async throws -> Value {
-        guard var request = makeRequest(segments, query: query, body: body) else {
-            throw Failure.invalidURL
+        let result = try await resourceResponse(segments, query: query, method: method, body: body,
+                                                contentType: contentType, headers: headers, rawText: rawText, timeout: timeout)
+        if rawText {
+            guard (200..<300).contains(result.status) else { throw Failure.http(result.status) }
+            guard let decoded = String(bytes: result.data, encoding: .utf8), let text = decoded as? Value else { throw Failure.invalidResponse }
+            return text
+        }
+        return try decode(Value.self, from: result.data, status: result.status)
+    }
+
+    struct ExecutorLogPage {
+        let data: Data
+        let nextOffset: Int?
+        let endOfLog: Bool
+        let status: String?
+    }
+
+    func executorRunLogPage(id: String, tabToken: String, offset: Int?) async throws -> ExecutorLogPage {
+        let limit = 64 * 1024
+        var query = [URLQueryItem(name: "limit", value: String(limit))]
+        query.append(offset.map { URLQueryItem(name: "offset", value: String($0)) }
+                     ?? URLQueryItem(name: "tail", value: String(limit)))
+        let r = try await resourceResponse(["api", "exec_runs", id, "log"], query: query,
+                                           method: "GET", body: nil, contentType: nil,
+                                           headers: tabToken.isEmpty ? [:] : ["X-Tab-Token": tabToken], rawText: true)
+        guard r.status == 200 else { throw Failure.http(r.status) }
+        guard r.data.count <= limit else { throw Failure.invalidResponse }
+        let fields = r.headers
+        guard let start = fields["x-exec-run-offset"].flatMap(Int.init),
+              let next = fields["x-exec-run-next-offset"].flatMap(Int.init),
+              let eof = fields["x-exec-run-eof"], eof == "0" || eof == "1" else {
+            // Older server/fixture: allow one snapshot, never invent byte offsets.
+            guard offset == nil else { throw Failure.invalidResponse }
+            return ExecutorLogPage(data: r.data, nextOffset: nil, endOfLog: true, status: nil)
+        }
+        guard start >= 0, next >= start, next - start == r.data.count,
+              offset == nil || offset == start else { throw Failure.invalidResponse }
+        let rawStatus = fields["x-exec-run-status"]
+        let known = ["queued", "running", "done", "failed", "killed", "offline", "timeout",
+                     "timed_out", "cancelled", "canceled", "error"]
+        return ExecutorLogPage(data: r.data, nextOffset: next, endOfLog: eof == "1",
+                               status: rawStatus.flatMap { known.contains($0) ? $0 : nil })
+    }
+
+    private func resourceResponse(
+        _ segments: [String], query: [URLQueryItem], method: String?, body: Data?,
+        contentType: String?, headers: [String: String], rawText: Bool, timeout: TimeInterval = 15
+    ) async throws -> (status: Int, data: Data, headers: [String: String]) {
+        guard var request = makeRequest(segments, query: query, body: body) else { throw Failure.invalidURL }
+        request.timeoutInterval = timeout
+        let allowed = Set(["x-tab-token", "x-settings-token", "content-range"])
+        for (name, value) in headers {
+            guard allowed.contains(name.lowercased()), !value.contains("\r"), !value.contains("\n") else {
+                throw Failure.invalidURL
+            }
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        if segments.starts(with: ["api", "settings"]) {
+            request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         }
         if let method { request.httpMethod = method }
+        if rawText { request.setValue("text/plain, */*;q=0.8", forHTTPHeaderField: "Accept") }
         if let contentType { request.setValue(contentType, forHTTPHeaderField: "Content-Type") }
+        else if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        #if canImport(Network)
+        // Plaintext `http://` never touches URLSession: ATS therefore never
+        // applies and does not need relaxing. The URL (and its typed path
+        // prefix, query and same-origin credential rule) comes straight from
+        // `makeRequest`, so the wire target always matches what the
+        // URLSession path would have produced.
+        if baseURL.scheme == "http", usesDefaultTransport {
+            let response = try await PlainTextTransport.perform(request, timeout: timeout)
+            return (response.status, response.body, response.headers)
+        }
+        #endif
         let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
-        guard (200..<300).contains(http.statusCode) else { throw Failure.http(http.statusCode) }
+        let responseHeaders = http.allHeaderFields.reduce(into: [String: String]()) { result, field in
+            if let name = field.key as? String, let value = field.value as? String {
+                result[name.lowercased()] = value
+            }
+        }
+        return (http.statusCode, data, responseHeaders)
+    }
+
+    private func decode<Value: Decodable>(_ type: Value.Type, from data: Data, status: Int) throws -> Value {
+        guard (200..<300).contains(status) else { throw Failure.http(status) }
+        if status == 204, type == NoContent.self, let receipt = NoContent() as? Value { return receipt }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -400,7 +1255,7 @@ struct TaskManagerAPI {
         guard var parts = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
         parts.percentEncodedPath += path
         parts.queryItems = query.isEmpty ? nil : query
-        guard let url = parts.url else { return nil }
+        guard let url = parts.url, Self.sameOrigin(url, baseURL) else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if !token.isEmpty {
@@ -418,10 +1273,28 @@ struct TaskManagerAPI {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
+    /// Transport guard for the URLSession (HTTPS) path.
+    ///
+    /// HTTPS runs under the full system ATS policy — the app ships no ATS
+    /// relaxation (`AppInfo.plist` only sets `NSAllowsLocalNetworking` for
+    /// loopback fixtures). On top of system ATS this delegate adds:
+    ///
+    /// - Redirects are refused, so an endpoint can never bounce the
+    ///   Authorization header to a third host or downgrade to plain HTTP.
+    /// - Server trust (certificate chain + hostname) is evaluated explicitly
+    ///   with `SecTrustEvaluateWithError`; anything untrusted is cancelled.
+    /// - Non-server-trust challenges are cancelled rather than answered.
+    /// - `makeRequest` refuses to build a request that would leave the origin
+    ///   the user typed, so the credential never crosses scheme/host/port.
+    ///
+    /// Plaintext `http://` never uses this session at all — it goes through
+    /// `PlainTextTransport` (raw TCP, Network.framework), which is why no
+    /// `NSAllowsArbitraryLoads` is needed to accept runtime-typed hosts.
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession, task: URLSessionTask,
@@ -429,6 +1302,27 @@ struct TaskManagerAPI {
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
             completionHandler(nil)
+        }
+
+        func urlSession(
+            _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            #if canImport(Security)
+            guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                  let trust = challenge.protectionSpace.serverTrust else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+                return
+            }
+            var error: CFError?
+            if SecTrustEvaluateWithError(trust, &error) {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            }
+            #else
+            completionHandler(.performDefaultHandling, nil)
+            #endif
         }
     }
 }
@@ -453,10 +1347,11 @@ private struct ServerTask: Decodable {
     let updatedAt: Date
     let message: String?
     let progress: Double?
+    let archived: Bool?
 
     var item: WorkItem {
         WorkItem(id: .init(kind: .tasks, value: id), title: name, status: status, updated: updatedAt,
-                 message: message, progress: progress, category: type)
+                 message: message, progress: progress, category: type, archived: archived)
     }
 }
 
@@ -478,5 +1373,240 @@ private struct ServerTodo: Decodable {
         }
         return WorkItem(id: .init(kind: .todos, value: id), title: title, status: status, updated: updatedAt,
                         message: lastMessage, brief: body, plan: plan, priority: priority)
+    }
+}
+
+struct WikiPage: Decodable, Identifiable, Equatable {
+    let id: String
+    let title: String
+    let content: String?
+    let summary: String?
+    let tags: [String]?
+    let updatedAt: Double?
+    var editable: Bool { !id.contains(":") && content != nil }
+}
+
+struct WikiPageIndex: Decodable {
+    struct Tag: Decodable { let tag: String }
+    let rows: [WikiPage]
+    let allTags: [Tag]?
+}
+
+struct WikiQueryResult: Decodable {
+    struct Source: Decodable, Identifiable, Hashable {
+        let sourceId: String
+        let pageId: String
+        let pageTitle: String
+        let heading: String
+        let snippet: String?
+        var id: String { sourceId }
+    }
+
+    let answer: String
+    let model: String?
+    let costUsd: Double?
+    let sources: [Source]
+
+    var citedSources: [Source] {
+        let pattern = /\[S([0-9]+)\]/
+        let citations = answer.matches(of: pattern).map { "S" + $0.1 }
+        let byID = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen: Set<String> = []
+        return citations.compactMap { id in
+            guard seen.insert(id).inserted, let source = byID[id], !source.pageId.isEmpty,
+                  source.pageId != ".", source.pageId != "..",
+                  !source.pageId.contains("/"), !source.pageId.contains("\\") else { return nil }
+            return source
+        }
+    }
+}
+
+struct WikiQueryTurn: Encodable, Identifiable {
+    let id = UUID()
+    let question: String
+    let result: WikiQueryResult
+
+    enum CodingKeys: String, CodingKey { case question, answer }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(String(question.unicodeScalars.prefix(1500)), forKey: .question)
+        try container.encode(String(result.answer.unicodeScalars.prefix(3000)), forKey: .answer)
+    }
+}
+
+struct WikiInputSummary: Decodable, Identifiable {
+    struct OutputPage: Decodable {
+        let id: String
+        let title: String
+        let deleted: Bool
+    }
+
+    enum Status: String, CaseIterable, Identifiable {
+        case pending, processing, done, skipped, failed
+        var id: Self { self }
+        var title: String {
+            switch self {
+            case .pending: "Queued"
+            case .processing: "Processing"
+            case .done: "Completed"
+            case .skipped: "Skipped"
+            case .failed: "Failed"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .pending: "clock"
+            case .processing: "arrow.trianglehead.clockwise.rotate.90"
+            case .done: "checkmark.circle"
+            case .skipped: "forward.end"
+            case .failed: "exclamationmark.circle"
+            }
+        }
+    }
+
+    let id: String
+    let title: String?
+    let kind: String
+    let status: String
+    let createdAt: Date
+    let processedAt: Date?
+    let page: OutputPage?
+    // Do not retain source payloads, sender addresses, worker reasoning or server stack traces.
+    var knownStatus: Status? { Status(rawValue: status) }
+    var displayTitle: String {
+        guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return "Untitled input"
+        }
+        return String(title.unicodeScalars.prefix(180))
+    }
+    var kindLabel: String {
+        switch kind {
+        case "paste": "Pasted text"
+        case "link": "Link"
+        case "md_file": "Markdown file"
+        case "skill": "Skill"
+        case "memory": "Memory"
+        default: "Input"
+        }
+    }
+}
+
+struct WikiInputIndex: Decodable {
+    let rows: [WikiInputSummary]
+    let counts: [String: Int]
+}
+
+struct WikiConfiguration: Decodable {
+    let config: [String: String]
+    static let editableKeys: Set<String> = [
+        "search_strategy", "search_alias_enabled", "search_related_enabled",
+        "claude_model", "claude_budget", "claude_timeout", "dream_enabled",
+        "dream_interval_hours", "dream_max_actions", "query_budget", "query_timeout", "query_topn"
+    ]
+}
+
+enum WikiIssue: LocalizedError {
+    case changed, invalidSetting, titleCollision
+    var errorDescription: String? {
+        switch self {
+        case .changed: "This changed on the server. Copy your draft and reopen it before saving."
+        case .invalidSetting: "Check the numeric settings and try again."
+        case .titleCollision: "A page with that title already exists. Choose another title or open the existing page."
+        }
+    }
+}
+
+extension TaskManagerAPI {
+    func askWiki(_ question: String, history: [WikiQueryTurn]) async throws -> WikiQueryResult {
+        struct Entry: Encodable {
+            let question: String
+            let history: [WikiQueryTurn]
+        }
+        let input = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !input.isEmpty, input.unicodeScalars.count <= 2000 else { throw Failure.invalidResponse }
+        let body = Entry(question: input, history: Array(history.suffix(8)))
+        let result: WikiQueryResult = try await request(
+            ["api", "wiki", "query"], method: "POST", body: JSONEncoder().encode(body), timeout: 625)
+        guard !result.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              result.answer.unicodeScalars.count <= 100_000 else { throw Failure.invalidResponse }
+        return result
+    }
+
+    func wikiInputs(status: WikiInputSummary.Status?, offset: Int) async throws -> WikiInputIndex {
+        var query: [URLQueryItem] = [.init(name: "limit", value: "20"), .init(name: "offset", value: String(offset))]
+        if let status { query.append(.init(name: "status", value: status.rawValue)) }
+        return try await request(["api", "wiki", "inputs"], query: query)
+    }
+
+    func wikiInput(_ id: String) async throws -> WikiInputSummary {
+        guard !id.isEmpty, id != ".", id != "..", !id.contains("/"), !id.contains("\\") else {
+            throw Failure.invalidResponse
+        }
+        let result: WikiInputSummary = try await request(["api", "wiki", "inputs", id])
+        guard result.id == id else { throw Failure.invalidResponse }
+        return result
+    }
+
+    func wikiPages(query text: String, tag: String?) async throws -> WikiPageIndex {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var query = [URLQueryItem(name: cleaned.isEmpty ? "fields" : "q", value: cleaned.isEmpty ? "meta" : cleaned)]
+        if let tag { query.append(.init(name: "tag", value: tag)) }
+        if cleaned.isEmpty { return try await request(["api", "wiki", "pages"], query: query) }
+        struct Search: Decodable {
+            struct Hit: Decodable { let page: WikiPage }
+            let rows: [Hit]
+        }
+        let result: Search = try await request(["api", "wiki", "search"], query: query)
+        var seen: Set<String> = []
+        return WikiPageIndex(rows: result.rows.map(\.page).filter { seen.insert($0.id).inserted }, allTags: nil)
+    }
+
+    func wikiPage(_ id: String) async throws -> WikiPage {
+        struct Result: Decodable { let page: WikiPage }
+        let result: Result = try await request(["api", "wiki", "pages", id])
+        guard result.page.id == id else { throw Failure.invalidResponse }
+        return result.page
+    }
+
+    func saveWikiPage(title: String, content: String, initial: WikiPage?) async throws -> WikiPage {
+        struct Entry: Encodable {
+            let id: String?
+            let title: String
+            let content: String
+            let mode: String
+        }
+        struct Result: Decodable { let page: WikiPage }
+        if let initial {
+            guard initial.editable else { throw Failure.invalidResponse }
+            // API has no atomic revision precondition; reject stale reads before any POST.
+            guard try await wikiPage(initial.id) == initial else { throw WikiIssue.changed }
+        }
+        try Task.checkCancellation()
+        let body = Entry(id: initial?.id, title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                         content: content, mode: initial == nil ? "create_only" : "upsert")
+        do {
+            let result: Result = try await request(["api", "wiki", "pages"], method: "POST", body: JSONEncoder().encode(body))
+            if let initial, initial.id != result.page.id { throw Failure.invalidResponse }
+            return result.page
+        } catch Failure.http(409) where initial == nil { throw WikiIssue.titleCollision }
+    }
+
+    func wikiConfiguration() async throws -> WikiConfiguration {
+        try await request(["api", "wiki", "config"])
+    }
+
+    func saveWikiConfiguration(_ changes: [String: String], initial: WikiConfiguration) async throws -> WikiConfiguration {
+        guard !changes.isEmpty, Set(changes.keys).isSubset(of: WikiConfiguration.editableKeys) else { throw WikiIssue.invalidSetting }
+        for (key, value) in changes {
+            if key == "claude_model" || key == "search_strategy" || key.hasSuffix("_enabled") { continue }
+            if !value.isEmpty, !(Double(value).map { $0.isFinite && $0 >= 0 } ?? false) {
+                throw WikiIssue.invalidSetting
+            }
+        }
+        let current = try await wikiConfiguration()
+        guard changes.keys.allSatisfy({ current.config[$0] == initial.config[$0] }) else { throw WikiIssue.changed }
+        try Task.checkCancellation()
+        return try await request(["api", "wiki", "config"], method: "PATCH", body: JSONEncoder().encode(changes))
     }
 }

@@ -84,7 +84,7 @@ struct ServerSettings: View {
                     }
                 }
                 Section {
-                    TextField("https://example.invalid", text: $address)
+                    TextField("https://example.invalid or http://192.168.1.10:7729", text: $address)
                         .textContentType(.URL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -100,10 +100,17 @@ struct ServerSettings: View {
                     SecureField("Optional access token", text: $token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                    if TaskManagerAPI.isPlaintextHTTP(address) {
+                        Label("This connection uses plain HTTP. Anything sent over it can be read or changed on the network.",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                            .font(.footnote)
+                            .accessibilityIdentifier("server-plaintext-warning")
+                    }
                 } header: {
                     Text("Task Manager server")
                 } footer: {
-                    Text("Use the HTTPS address of your Task Manager instance. If it requires TM_TOKEN for changes, enter it here.")
+                    Text("Enter the HTTP or HTTPS address of your Task Manager instance (IP or hostname). HTTPS certificate and host are verified. If the server requires TM_TOKEN for changes, enter it here.")
                 }
                 .disabled(testing)
                 if let error {
@@ -111,16 +118,7 @@ struct ServerSettings: View {
                         .accessibilityIdentifier("server-connection-error")
                 }
                 Section {
-                    Button {
-                        Task { await connect() }
-                    } label: {
-                        if testing {
-                            ProgressView("Connecting…")
-                        } else {
-                            Text("Connect")
-                        }
-                    }
-                    .disabled(testing || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if testing { ProgressView("Connecting…") }
                     Button("Open Demo Workspace", action: onDemo)
                         .disabled(testing)
                 }
@@ -132,6 +130,10 @@ struct ServerSettings: View {
                         Button("Cancel") { dismiss() }.disabled(testing)
                     }
                 }
+            }
+            .pagePrimaryAction("Connect", icon: "arrow.right",
+                               enabled: !testing && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                Task { await connect() }
             }
             .interactiveDismissDisabled(testing)
             .onAppear {
