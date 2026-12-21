@@ -387,6 +387,7 @@ struct MessageForkView: View {
             Section("Current model") {
                 LabeledContent("Runner", value: worker.runner ?? "Unknown")
                 LabeledContent("Model", value: modelName(worker) ?? "Not reported")
+                    .accessibilityIdentifier("worker-current-model")
             }
             Section {
                 Text("Changing a subagent’s model is not available in this app yet.")

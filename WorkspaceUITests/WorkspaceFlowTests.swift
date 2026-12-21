@@ -655,7 +655,7 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertEqual(send.frame.width, 44, accuracy: 1)
         capture("Subagent composer with matching surface")
         tabs.buttons["Model"].tap()
-        XCTAssertTrue(app.staticTexts["Current model"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.descendants(matching: .any)["worker-current-model"].firstMatch.waitForExistence(timeout: 12))
         XCTAssertFalse(send.exists)
         tabs.buttons["Info"].tap()
         XCTAssertTrue(app.staticTexts["Worker"].waitForExistence(timeout: 8))

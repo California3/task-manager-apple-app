@@ -1715,9 +1715,13 @@ private struct TranscriptView: View {
             return composerFocused ? 4 : 14
         }
 
-        // On touch devices, don't add a second gap above the software keyboard.
-        guard !composerFocused else { return 0 }
+        // iPad may retain text focus after its keyboard is dismissed, and
+        // a hardware keyboard need not alter the safe area at all. Keep a
+        // stable gutter and let the system apply the keyboard's own inset.
         if !duoInnerLayout && UIDevice.current.userInterfaceIdiom == .pad { return 12 }
+
+        // On Duo, don't add a second gap above the software keyboard.
+        guard !composerFocused else { return 0 }
         guard horizontalSizeClass == .compact || duoInnerLayout else { return 0 }
         // Remove only part of the resting bottom inset. Keep a minimum gutter
         // above the home gesture and never borrow from the keyboard inset.
