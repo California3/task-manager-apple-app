@@ -442,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
         if (request.path.startswith("/admin-auth-test-") or request.path.startswith("/test-00000000-0000-0000-0000-000000000101/")) and "/plugins/pi-runner/" in request.path:
             if request.path.endswith("/plugins/pi-runner/"):
                 content = b"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>html,body{background:#dbe8ef;min-height:100%;margin:0} h1,output{margin:12px}</style><h1>Managed admin fixture</h1><output id="result">Waiting</output><output id="scope"></output>
+<style>html,body{background:#81b6de;min-height:180vh;margin:0} h1,output,button{margin:12px}</style><button onclick="this.textContent='Check top control';document.querySelector('#top-result').textContent='Top control works'">Check top control</button><span id="top-result"></span><h1>Managed admin fixture</h1><output id="result">Waiting</output><output id="scope"></output>
 <script>(async()=>{
 try {
   const marker=localStorage.getItem('tm-settings-admin-tok');

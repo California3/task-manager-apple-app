@@ -64,7 +64,6 @@ struct ArtifactFullPage: View {
     var body: some View {
         NavigationStack {
             ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID)
-                .modifier(FullPageWebViewport())
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -88,13 +87,14 @@ struct ArtifactWebView: View {
     @State private var failure: String?
     @State private var loading = true
     @State private var attempt = 0
+    @State private var canvas = UIColor.systemBackground
 
     var body: some View {
         Group {
             if let url = api.artifactViewerURL(session: sessionID, artifact: artifactID) {
                 ArtifactBrowser(url: url, proxy: api.scopedProxy,
                                 executorAPI: api.executorProxy == nil ? nil : api,
-                                loading: $loading, failure: $failure)
+                                loading: $loading, failure: $failure, canvas: $canvas)
                     .id(attempt)
                     .overlay {
                         if let failure {
@@ -119,18 +119,19 @@ struct ArtifactWebView: View {
                 ContentUnavailableView("Artifact unavailable", systemImage: "doc")
             }
         }
+        .modifier(FullPageWebViewport(canvas: canvas))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("artifact-viewer")
     }
 }
 
 private struct ArtifactBrowser: UIViewRepresentable {
-    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
     let url: URL
     let proxy: ServerProxyTunnel?
     let executorAPI: TaskManagerAPI?
     @Binding var loading: Bool
     @Binding var failure: String?
+    @Binding var canvas: UIColor
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -179,7 +180,8 @@ private struct ArtifactBrowser: UIViewRepresentable {
         ))
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = context.coordinator
-        browser.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
+        browser.scrollView.contentInsetAdjustmentBehavior = .automatic
+        context.coordinator.observeCanvas(browser)
         browser.isOpaque = false
         browser.backgroundColor = .clear
         if proxy == nil && executorAPI == nil {
@@ -208,10 +210,10 @@ private struct ArtifactBrowser: UIViewRepresentable {
 
     func updateUIView(_ browser: WKWebView, context: Context) {
         context.coordinator.owner = self
-        browser.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
     }
 
     static func dismantleUIView(_ browser: WKWebView, coordinator: Coordinator) {
+        coordinator.canvasObserver.stop()
         coordinator.prepare?.cancel()
         browser.navigationDelegate = nil
         browser.stopLoading()
@@ -223,6 +225,13 @@ private struct ArtifactBrowser: UIViewRepresentable {
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var owner: ArtifactBrowser
+        let canvasObserver = FullPageWebCanvasObserver()
+        func observeCanvas(_ web: WKWebView) {
+            canvasObserver.start(web) { [weak self] color in
+                guard let self, !self.owner.canvas.isEqual(color) else { return }
+                self.owner.canvas = color
+            }
+        }
         var handler: ScopedArtifactSchemeHandler?
         var scopedURL: URL?
         var prepare: Task<Void, Never>?

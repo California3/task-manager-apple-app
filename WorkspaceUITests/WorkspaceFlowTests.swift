@@ -259,11 +259,10 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    func testFullPageSideRailWebViewport() throws {
+    func testFullPageWebViewportKeepsHeaderAndPaint() throws {
         #if targetEnvironment(simulator)
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
-        app.launchEnvironment["TM_UI_WEB_SIDE_RAIL"] = "1"
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-0000-0000-000000000101"
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         XCUIDevice.shared.orientation = .portrait
@@ -286,11 +285,46 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertTrue(web.staticTexts["Managed admin fixture"].firstMatch.waitForExistence(timeout: 20), app.debugDescription)
         let window = app.windows.firstMatch.frame
-        XCTAssertEqual(web.frame.minY, window.minY, accuracy: 2, "Full page consumes the top container inset in side-rail mode.")
-        XCTAssertEqual(web.frame.maxY, window.maxY, accuracy: 2, "Full page consumes the bottom container inset in side-rail mode.")
+        let bar = app.navigationBars["Pi Runner"].firstMatch
+        XCTAssertTrue(bar.waitForExistence(timeout: 8))
+        let top = web.buttons["Check top control"].firstMatch
+        XCTAssertTrue(top.waitForExistence(timeout: 8))
+        XCTAssertGreaterThanOrEqual(top.frame.minY, bar.frame.maxY - 2,
+                                   "The top web control must be below the visible native title bar.")
+        XCTAssertTrue(top.isHittable)
+        top.tap()
+        XCTAssertTrue(web.staticTexts["Top control works"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Close"].firstMatch.isHittable)
         XCTAssertTrue(app.buttons["Reload"].firstMatch.isHittable)
-        capture("Synthetic vertical-rail viewport fills both edges")
+        // Sample the actual pixels, rather than assuming a full-height WebView
+        // means there is no white band. Native safe area stays intact.
+        let image = app.windows.firstMatch.screenshot().image
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+        func rgb(_ y: CGFloat) throws -> [Int] {
+            let point = CGPoint(x: image.size.width * 0.32, y: image.size.height * y)
+            let pixel = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1), format: format)
+                .image { _ in image.draw(at: CGPoint(x: -point.x, y: -point.y)) }.cgImage)
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            ctx.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            let v = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+            return [Int(v[0]), Int(v[1]), Int(v[2])]
+        }
+        let middle = try rgb(0.72)
+        for edge in [try rgb(0.015), try rgb(0.985)] {
+            XCTAssertLessThan(edge[0], 230, "The vertical edge must use page paint, not a white strip.")
+            XCTAssertLessThan(zip(middle, edge).map { pair in abs(pair.0 - pair.1) }.max() ?? 255, 44,
+                              "The page background should continue through the vertical safe area.")
+        }
+        XCTAssertGreaterThan(window.height, 200)
+        capture("Aligned top control and matching canvas at both edges")
+        web.swipeUp(velocity: .fast)
+        web.swipeDown(velocity: .fast)
+        for _ in 0..<3 where !top.isHittable { web.swipeDown(velocity: .fast) }
+        XCTAssertTrue(top.isHittable, "The web header must be reachable again after scrolling away and back.")
+        top.tap()
+        XCTAssertTrue(web.staticTexts["Top control works"].exists)
         app.buttons["Close"].firstMatch.tap()
         XCTAssertTrue(plugin.waitForExistence(timeout: 10))
         #else

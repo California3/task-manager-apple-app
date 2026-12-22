@@ -207,47 +207,55 @@ struct InternalPluginLinkRouter: ViewModifier {
     }
 }
 
-// Full-page browsers use the native navigation rail. When the system moves
-// it to a vertical edge (Duo), no horizontal bar needs a top/bottom gutter.
-// Ignore only vertical container insets: keep the native side rail, hinge,
-// and keyboard safe areas untouched. This also avoids UIKit applying the
-// same vertical inset a second time inside the WKWebView scroll view.
-private struct SideRailWebViewportKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var sideRailWebViewport: Bool {
-        get { self[SideRailWebViewportKey.self] }
-        set { self[SideRailWebViewportKey.self] = newValue }
-    }
-}
-
+// Keep the actual document inside its native safe area. Only the page's
+// canvas paint extends through the vertical insets, so a top fixed header or
+// control cannot end up behind the system bar, and there are no white bands.
 struct FullPageWebViewport: ViewModifier {
+    let canvas: UIColor
+
     func body(content: Content) -> some View {
-        if #available(iOS 27.1, *) {
-            VerticalToolbarWebViewport(content: content)
-        } else { content }
-    }
-}
-
-@available(iOS 27.1, *)
-private struct VerticalToolbarWebViewport<Content: View>: View {
-    @Environment(\.toolbarVerticalEdge) private var edge
-    let content: Content
-
-    private var sideRail: Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        if ProcessInfo.processInfo.environment["TM_UI_WEB_SIDE_RAIL"] == "1" { return true }
-        #endif
-        return UIDevice.current.userInterfaceIdiom == .phone && edge == .trailing
-    }
-
-    var body: some View {
         content
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ignoresSafeArea(.container, edges: sideRail ? [.top, .bottom] : [])
-            .environment(\.sideRailWebViewport, sideRail)
+            .background {
+                // iPad and Mac already use a correct native horizontal
+                // navigation layout. Only phones (including Duo) need paint.
+                if UIDevice.current.userInterfaceIdiom == .phone && !ProcessInfo.processInfo.isiOSAppOnMac {
+                    Color(uiColor: canvas)
+                        .ignoresSafeArea(.container, edges: [.top, .bottom])
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+// WebKit provides a live, KVO-compliant color derived from the HTML/body
+// background. Follow that color through light/dark and navigation changes
+// without injecting CSS, JavaScript, tokens or altering page layout.
+@MainActor final class FullPageWebCanvasObserver {
+    private var observation: NSKeyValueObservation?
+    private weak var webView: WKWebView?
+    private var onColor: ((UIColor) -> Void)?
+
+    func start(_ webView: WKWebView, onColor: @escaping (UIColor) -> Void) {
+        stop()
+        guard UIDevice.current.userInterfaceIdiom == .phone && !ProcessInfo.processInfo.isiOSAppOnMac else { return }
+        self.webView = webView
+        self.onColor = onColor
+        observation = webView.observe(\.underPageBackgroundColor, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, let webView = self.webView else { return }
+                let color = webView.underPageBackgroundColor ?? .systemBackground
+                self.onColor?(color.cgColor.alpha > 0 ? color : .systemBackground)
+            }
+        }
+    }
+
+    func stop() {
+        observation?.invalidate()
+        observation = nil
+        onColor = nil
+        webView = nil
     }
 }
 
@@ -256,6 +264,7 @@ struct PluginWebPage: View {
     let api: TaskManagerAPI
     @Environment(\.dismiss) private var dismiss
     @State private var reload = UUID()
+    @State private var canvas = UIColor.systemBackground
     @State private var loading = true
     @State private var error: String?
     @State private var outside: URL?
@@ -266,7 +275,7 @@ struct PluginWebPage: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                PluginWebContainer(route: route, api: api, loading: $loading, error: $error, outside: $outside).id(reload)
+                PluginWebContainer(route: route, api: api, loading: $loading, error: $error, outside: $outside, canvas: $canvas).id(reload)
                 if loading { ProgressView().controlSize(.large) }
                 if let error {
                     ContentUnavailableView { Label("Couldn’t open plugin", systemImage: "network.slash") } description: { Text(error) } actions: {
@@ -274,7 +283,7 @@ struct PluginWebPage: View {
                     }.background(Color(uiColor: .systemBackground))
                 }
             }
-            .modifier(FullPageWebViewport())
+            .modifier(FullPageWebViewport(canvas: canvas))
             .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
@@ -334,12 +343,12 @@ struct PluginWebPage: View {
 }
 
 private struct PluginWebContainer: UIViewRepresentable {
-    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
     let route: ScopedPluginRoute
     let api: TaskManagerAPI
     @Binding var loading: Bool
     @Binding var error: String?
     @Binding var outside: URL?
+    @Binding var canvas: UIColor
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -351,7 +360,8 @@ private struct PluginWebContainer: UIViewRepresentable {
         config.userContentController.addUserScript(WKUserScript(source: PluginWebBridge.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: .zero, configuration: config)
         web.accessibilityIdentifier = "plugin-web-view"
-        web.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
+        web.scrollView.contentInsetAdjustmentBehavior = .automatic
+        context.coordinator.observeCanvas(web)
         web.navigationDelegate = context.coordinator; web.uiDelegate = context.coordinator
         Task { @MainActor in
             do {
@@ -372,9 +382,9 @@ private struct PluginWebContainer: UIViewRepresentable {
     }
     func updateUIView(_ web: WKWebView, context: Context) {
         context.coordinator.parent = self
-        web.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
     }
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.canvasObserver.stop()
         coordinator.bridge.active = false
         web.stopLoading()
         for task in coordinator.bridge.fetchTasks.values { task.cancel() }; coordinator.bridge.fetchTasks.removeAll()
@@ -384,6 +394,13 @@ private struct PluginWebContainer: UIViewRepresentable {
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var parent: PluginWebContainer
         let bridge: PluginWebBridge
+        let canvasObserver = FullPageWebCanvasObserver()
+        func observeCanvas(_ web: WKWebView) {
+            canvasObserver.start(web) { [weak self] color in
+                guard let self, !self.parent.canvas.isEqual(color) else { return }
+                self.parent.canvas = color
+            }
+        }
         init(_ parent: PluginWebContainer) { self.parent = parent; bridge = PluginWebBridge(route: parent.route, api: parent.api) }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
