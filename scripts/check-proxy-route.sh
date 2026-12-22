@@ -12,6 +12,8 @@ trap cleanup EXIT
 compiler=(xcrun swiftc)
 src=(TaskManager/ServerRoute.swift TaskManager/ProxyTLSFramer.swift TaskManager/PlainTextTransport.swift)
 "${compiler[@]}" TaskManager/ServerRoute.swift ClientTests/ServerRouteCheck.swift -o "$w/route"
+"${compiler[@]}" TaskManager/ServerRoute.swift TaskManager/CloudServerProfiles.swift TaskManager/ServerCredential.swift ClientTests/CloudServerProfilesCheck.swift -o "$w/cloud-profiles"
+"$w/cloud-profiles"
 "$w/route"
 "${compiler[@]}" "${src[@]}" ClientTests/ServerProxyTransportCheck.swift -o "$w/transport"
 for mode in noauth auth; do

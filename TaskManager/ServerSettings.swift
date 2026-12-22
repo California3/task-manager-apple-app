@@ -2,63 +2,12 @@ import Foundation
 import Security
 import SwiftUI
 
-enum ServerCredential {
-    private static let service = Bundle.main.bundleIdentifier ?? "com.taskmanager.ios"
-
-    static func read(_ server: String) throws -> String {
-        var query = attributes(server)
-        query[kSecReturnData] = true
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return "" }
-        guard status == errSecSuccess, let data = result as? Data,
-              let secret = String(data: data, encoding: .utf8) else {
-            throw KeychainError()
-        }
-        return secret
-    }
-
-    static func save(_ token: String, for server: String) throws {
-        let query = attributes(server)
-        if token.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else {
-                throw KeychainError()
-            }
-            return
-        }
-
-        let data = Data(token.utf8)
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var item = query
-            item[kSecValueData] = data
-            item[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw KeychainError() }
-        } else if status != errSecSuccess {
-            throw KeychainError()
-        }
-    }
-
-    private static func attributes(_ server: String) -> [CFString: Any] {
-        [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: server
-        ]
-    }
-
-    private struct KeychainError: LocalizedError {
-        var errorDescription: String? { "The server token could not be accessed in Keychain." }
-    }
-}
-
 struct ServerSettings: View {
     let currentAddress: String
     let allowCancel: Bool
     let tailnet: EmbeddedTailnetController
     let initialError: String?
+    let profileSync: ServerProfileSync
     let onConnect: (TaskManagerAPI, ServerRoute) -> Void
     let onDemo: () -> Void
 
@@ -70,6 +19,14 @@ struct ServerSettings: View {
         if !currentAddress.isEmpty && !saved.contains(currentAddress) { saved.append(currentAddress) }
         return saved
     }
+    private var cloudProfiles: [CloudServerProfile] {
+        guard profileSync.enabled else { return [] }
+        let local = (try? ServerRouteBook.load()).map { book in
+            profiles.compactMap { CloudServerProfile.saved(address: $0, book: book) }
+        } ?? []
+        return CloudServerProfile.visibleCloud(profileSync.profiles, locals: local)
+    }
+    @State private var selectedCloudProfile: CloudServerProfile?
     @State private var address = ""
     @State private var route: ServerRoute = .direct
     @State private var routeReadable = true
@@ -107,12 +64,14 @@ struct ServerSettings: View {
         NavigationStack {
             Form {
                 Section {
-                    if !profiles.isEmpty {
+                    if !profiles.isEmpty || !cloudProfiles.isEmpty {
                         Menu {
                             ForEach(profiles, id: \.self) { server in
                                 Button {
                                     focusedField = nil
+                                    selectedCloudProfile = nil
                                     address = server
+                                    loadCredential(for: server)
                                     loadRoute(for: server, legacyDefault: true)
                                 } label: {
                                     if server == address {
@@ -122,6 +81,21 @@ struct ServerSettings: View {
                                     }
                                 }
                                 .accessibilityIdentifier("saved-server:" + server)
+                            }
+                            if !cloudProfiles.isEmpty {
+                                Section("iCloud") {
+                                    ForEach(cloudProfiles) { profile in
+                                        Button {
+                                            focusedField = nil
+                                            selectedCloudProfile = profile
+                                            address = profile.address
+                                            loadCloudProfile(profile)
+                                        } label: {
+                                            Label(profile.address + " · " + profile.route.title, systemImage: "icloud")
+                                        }
+                                        .accessibilityIdentifier("icloud-server:" + profile.address)
+                                    }
+                                }
                             }
                         } label: {
                             HStack {
@@ -145,6 +119,11 @@ struct ServerSettings: View {
                         .accessibilityLabel("Server URL")
                         .onChange(of: address) { _, newAddress in
                             // Only look up a credential for an exact saved server.
+                            if let selectedCloudProfile, selectedCloudProfile.address == newAddress {
+                                loadCloudProfile(selectedCloudProfile)
+                                return
+                            }
+                            selectedCloudProfile = nil
                             proxyPassword = ""
                             executorPassword = ""
                             gatewayToken = ""
@@ -263,6 +242,29 @@ struct ServerSettings: View {
                 }
 
                 Section {
+                    Toggle(isOn: Binding(get: { profileSync.enabled }, set: { profileSync.setEnabled($0) })) {
+                        Label("Sync Saved Servers", systemImage: "icloud")
+                    }
+                    .accessibilityIdentifier("server-icloud-sync")
+                    if profileSync.enabled {
+                        LabeledContent("iCloud servers", value: profileSync.profiles.count.formatted())
+                            .accessibilityIdentifier("server-icloud-count")
+                        Button("Refresh iCloud servers", systemImage: "arrow.clockwise") { profileSync.refresh() }
+                    }
+                    if let message = profileSync.message {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let message = profileSync.credentialMessage {
+                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("iCloud")
+                } footer: {
+                    Text("Sync saved servers and authentication across your Apple devices. Passwords and tokens use iCloud Keychain, not ordinary iCloud storage. Your current connection and Tailscale device identity stay local.")
+                }
+                .disabled(testing)
+
+                Section {
                     Button("Open Demo Workspace", action: onDemo)
                         .disabled(testing)
                 }
@@ -318,6 +320,8 @@ struct ServerSettings: View {
                 if !testing, error == nil { error = message }
             }
             .onAppear {
+                profileSync.refresh()
+                selectedCloudProfile = nil
                 address = currentAddress
                 loadCredential(for: currentAddress)
                 loadRoute(for: currentAddress, legacyDefault: true)
@@ -363,6 +367,23 @@ struct ServerSettings: View {
         }
     }
 
+    @MainActor private func loadCloudProfile(_ profile: CloudServerProfile) {
+        // The user explicitly selected an iCloud variant. Do not reuse a
+        // credential for a different route or proxy, even at the same URL.
+        error = nil
+        routeReadable = true
+        route = profile.route
+        proxyHost = profile.proxy?.host ?? ""
+        proxyPort = profile.proxy?.port ?? ""
+        proxyUsername = profile.proxy?.username ?? ""
+        proxyPassword = ""; executorPassword = ""; gatewayToken = ""; token = ""
+        authenticationExpanded = true
+        if let credentials = profileSync.credentials(for: profile) {
+            applySyncedCredentials(credentials)
+        }
+        if route == .tailscale && !tailnet.isAvailable { error = ServerRouteError.unavailable.localizedDescription }
+    }
+
     @MainActor private func loadRoute(for address: String, legacyDefault: Bool) {
         do {
             let book = try ServerRouteBook.load()
@@ -396,11 +417,24 @@ struct ServerSettings: View {
                 proxyHost = ""; proxyPort = ""; proxyUsername = ""; proxyPassword = ""
                 executorPassword = ""; gatewayToken = ""
             }
+            if profiles.contains(url.absoluteString),
+               let profile = CloudServerProfile.saved(address: url.absoluteString, book: book),
+               let credentials = profileSync.credentials(for: profile) {
+                applySyncedCredentials(credentials)
+            }
             if route == .tailscale, !tailnet.isAvailable { error = ServerRouteError.unavailable.localizedDescription }
         } catch {
             routeReadable = false
             self.error = error.localizedDescription
         }
+    }
+
+    @MainActor private func applySyncedCredentials(_ credentials: CloudServerCredentialSet) {
+        token = credentials.token
+        proxyPassword = credentials.proxyPassword
+        executorPassword = credentials.executorPassword
+        gatewayToken = credentials.gatewayToken
+        if !token.isEmpty || !gatewayToken.isEmpty { authenticationExpanded = true }
     }
 
     @MainActor private func loadCredential(for server: String) {
@@ -453,6 +487,11 @@ struct ServerSettings: View {
             let updated = [connected] + profiles.filter { $0 != connected }
             if updated != profiles || profileData.isEmpty {
                 profileData = try JSONEncoder().encode(updated)
+            }
+            if let cloudProfile = CloudServerProfile.saved(address: connected, book: book) {
+                profileSync.publish(cloudProfile, credentials: .init(token: cleanToken,
+                    proxyPassword: proxyPassword, executorPassword: executorPassword,
+                    gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines)))
             }
             submitted = true
             onConnect(client, selected)

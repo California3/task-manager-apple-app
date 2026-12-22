@@ -259,6 +259,42 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testCloudServerProfilesAreOptInAndKeepRoutesExplicit() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_CLOUD_PROFILES"] = "1"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let sync = app.switches["server-icloud-sync"]
+        if !sync.isHittable { app.swipeUp() }
+        XCTAssertTrue(sync.waitForExistence(timeout: 10))
+        XCTAssertEqual(sync.value as? String, "0")
+        sync.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("1", in: sync)
+        if !app.descendants(matching: .any)["server-icloud-count"].firstMatch.isHittable { app.swipeUp() }
+        XCTAssertTrue(app.descendants(matching: .any)["server-icloud-count"].firstMatch.waitForExistence(timeout: 8))
+        let menu = app.buttons["Saved servers"]
+        if !menu.isHittable { app.swipeDown() }
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        menu.tap()
+        let profile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "cloud-fixture.invalid:7729")).firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        profile.tap()
+        let address = app.textFields["Server URL"]
+        XCTAssertEqual(address.value as? String, "http://cloud-fixture.invalid:7729")
+        let host = app.textFields["proxy-host"]
+        XCTAssertTrue(host.waitForExistence(timeout: 8))
+        XCTAssertEqual(host.value as? String, "proxy-fixture.invalid")
+        XCTAssertEqual(app.textFields["proxy-port"].value as? String, "1080")
+        let token = app.secureTextFields["Optional access token"]
+        XCTAssertTrue(token.exists)
+        XCTAssertFalse((token.value as? String ?? "").isEmpty)
+        capture("iCloud saved server uses scoped proxy and synced Keychain credential")
+        #endif
+    }
+
+    @MainActor
     func testConnectionFormPreservesAddressAfterValidationError() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]

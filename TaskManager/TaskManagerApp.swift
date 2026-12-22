@@ -69,6 +69,7 @@ private struct AppWindow: View {
     @AppStorage("taskManagerDemo") private var savedDemo = false
     @State private var api: TaskManagerAPI?
     @State private var tailnet = EmbeddedTailnetController()
+    @State private var profileSync = ServerProfileSync()
     @State private var activeRoute: ServerRoute = .direct
     @State private var restoringTailnet = false
     @State private var restoringExecutorLock = false
@@ -151,7 +152,14 @@ private struct AppWindow: View {
             }
         }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
+        .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) {
+            profileSync.observed($0)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name.NSUbiquityIdentityDidChange)) { _ in
+            profileSync.refresh()
+        }
         .task {
+            profileSync.refresh()
             guard api == nil, !showingDemo else { return }
             #if DEBUG && targetEnvironment(simulator)
             let launchEnvironment = ProcessInfo.processInfo.environment
@@ -168,7 +176,10 @@ private struct AppWindow: View {
                 showingDemo = true
             } else if let url = try? TaskManagerAPI.serverURL(savedServer) {
                 do {
-                    let savedRoute = try ServerRouteBook.load().route(for: url)
+                    let book = try ServerRouteBook.load()
+                    let savedRoute = book.route(for: url)
+                    let syncedCredentials = CloudServerProfile.saved(address: url.absoluteString, book: book)
+                        .flatMap { profileSync.credentials(for: $0) }
                     activeRoute = savedRoute
                     if savedRoute == .tailscale {
                         guard tailnet.isAvailable else { throw ServerRouteError.unavailable }
@@ -180,9 +191,9 @@ private struct AppWindow: View {
                         restoringExecutorLock = true
                         defer { restoringExecutorLock = false }
                         let client = try await TaskManagerAPI.executorLocked(
-                            baseURL: url, password: ServerCredential.read("executor-lock:" + url.absoluteString),
-                            gatewayToken: ServerCredential.read("executor-gateway:" + url.absoluteString),
-                            targetToken: ServerCredential.read(url.absoluteString))
+                            baseURL: url, password: syncedCredentials?.executorPassword ?? ServerCredential.read("executor-lock:" + url.absoluteString),
+                            gatewayToken: syncedCredentials?.gatewayToken ?? ServerCredential.read("executor-gateway:" + url.absoluteString),
+                            targetToken: syncedCredentials?.token ?? ServerCredential.read(url.absoluteString))
                         try await client.checkConnection()
                         guard savedServer == url.absoluteString, activeRoute == .executorLock, api == nil else {
                             client.transport.invalidateAndCancel()
@@ -190,10 +201,10 @@ private struct AppWindow: View {
                         }
                         api = client
                     } else {
-                        let token = try ServerCredential.read(url.absoluteString)
+                        let token = try syncedCredentials?.token ?? ServerCredential.read(url.absoluteString)
                         if savedRoute.isProxy {
                             guard let proxy = try ServerRouteBook.load().proxy(for: url) else { throw ServerRouteError.invalidRouteData }
-                            let password = try ServerCredential.read("proxy:" + url.absoluteString)
+                            let password = try syncedCredentials?.proxyPassword ?? ServerCredential.read("proxy:" + url.absoluteString)
                             api = TaskManagerAPI(baseURL: url, token: token, appScopedProxy: try proxy.tunnel(route: savedRoute, password: password))
                         } else {
                             api = TaskManagerAPI(baseURL: url, token: token)
@@ -217,6 +228,7 @@ private struct AppWindow: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { tailnet.pauseStatusPolling() }
             if phase == .active {
+                profileSync.refresh()
                 if activeRoute == .executorLock, let client = api {
                     let id = workspaceID
                     Task {
@@ -258,7 +270,10 @@ private struct AppWindow: View {
         do {
             let url = try TaskManagerAPI.serverURL(savedServer)
             guard try ServerRouteBook.load().route(for: url) == .tailscale else { throw ServerRouteError.notReady }
-            let client = try await tailnet.client(for: url, token: ServerCredential.read(url.absoluteString))
+            let book = try ServerRouteBook.load()
+            let synced = CloudServerProfile.saved(address: url.absoluteString, book: book)
+                .flatMap { profileSync.credentials(for: $0) }
+            let client = try await tailnet.client(for: url, token: synced?.token ?? ServerCredential.read(url.absoluteString))
             try await client.checkConnection()
             guard activeRoute == .tailscale, api == nil, !showingDemo, tailnet.phase == .ready,
                   savedServer == url.absoluteString else {
@@ -322,7 +337,7 @@ private struct AppWindow: View {
 
     private func settings(allowCancel: Bool) -> some View {
         ServerSettings(currentAddress: savedServer, allowCancel: allowCancel, tailnet: tailnet,
-                       initialError: restoreMessage) { client, route in
+                       initialError: restoreMessage, profileSync: profileSync) { client, route in
             if activeRoute != .direct { api?.transport.invalidateAndCancel() }
             restoringTailnet = false
             restoreMessage = nil
