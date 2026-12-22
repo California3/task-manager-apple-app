@@ -21,7 +21,7 @@ Supported task notices render as native cards. Tool calls appear in order as col
 
 ## Client checks
 
-Run `scripts/check-client.sh` from a fresh checkout with Swift 6.2 or later on Linux or macOS. To choose a compiler set `SWIFTC` to its executable. The script parses the Apple source and compiles and executes the shared client tests. All test requests are intercepted in process. No server, secrets or third-party package installations are needed.
+Run `scripts/check-client.sh` from a fresh macOS checkout using the Xcode 27.3 Swift toolchain. To choose a compiler set `SWIFTC` to its executable. The script parses the Apple source and compiles and executes the shared client tests. All test requests are intercepted in process. No server, secrets or third-party package installations are needed.
 
 On Linux, `scripts/check-controls.sh` runs the Swift API client against two synthetic HTTPS profiles with overlapping session IDs. It uses Python 3, OpenSSL, curl and a private mount namespace (util-linux with unprivileged user namespaces and the Debian-style CA bundle path). Its short-lived CA is trusted only by that test process tree.
 

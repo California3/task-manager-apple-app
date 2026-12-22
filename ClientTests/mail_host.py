@@ -192,4 +192,3 @@ if __name__ == "__main__":
         context.load_cert_chain(*sys.argv[1:3])
         server.socket = context.wrap_socket(server.socket, server_side=True)
     server.serve_forever()
-
