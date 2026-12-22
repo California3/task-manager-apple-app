@@ -178,8 +178,9 @@ private struct AppWindow: View {
                 do {
                     let book = try ServerRouteBook.load()
                     let savedRoute = book.route(for: url)
-                    let syncedCredentials = CloudServerProfile.saved(address: url.absoluteString, book: book)
-                        .flatMap { profileSync.credentials(for: $0) }
+                    let profile = CloudServerProfile.saved(address: url.absoluteString, book: book)
+                    let syncedCredentials = profile.flatMap { profileSync.credentials(for: $0) }
+                    let privileges = restoredPrivileges(profile, synced: syncedCredentials)
                     activeRoute = savedRoute
                     if savedRoute == .tailscale {
                         guard tailnet.isAvailable else { throw ServerRouteError.unavailable }
@@ -199,15 +200,16 @@ private struct AppWindow: View {
                             client.transport.invalidateAndCancel()
                             return
                         }
-                        api = client
+                        api = client.withPrivilegedCredentials(privileges)
                     } else {
                         let token = try syncedCredentials?.token ?? ServerCredential.read(url.absoluteString)
                         if savedRoute.isProxy {
                             guard let proxy = try ServerRouteBook.load().proxy(for: url) else { throw ServerRouteError.invalidRouteData }
                             let password = try syncedCredentials?.proxyPassword ?? ServerCredential.read("proxy:" + url.absoluteString)
                             api = TaskManagerAPI(baseURL: url, token: token, appScopedProxy: try proxy.tunnel(route: savedRoute, password: password))
+                                .withPrivilegedCredentials(privileges)
                         } else {
-                            api = TaskManagerAPI(baseURL: url, token: token)
+                            api = TaskManagerAPI(baseURL: url, token: token).withPrivilegedCredentials(privileges)
                         }
                     }
                 } catch { restoreMessage = error.localizedDescription }
@@ -226,7 +228,10 @@ private struct AppWindow: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { tailnet.pauseStatusPolling() }
+            if phase == .background {
+                tailnet.pauseStatusPolling()
+                if let api { Task { await api.privilegeSession.reset() } }
+            }
             if phase == .active {
                 profileSync.refresh()
                 if activeRoute == .executorLock, let client = api {
@@ -257,6 +262,12 @@ private struct AppWindow: View {
         }
     }
 
+    private func restoredPrivileges(_ profile: CloudServerProfile?, synced: CloudServerCredentialSet?) -> ServerPrivilegedCredentials {
+        guard let profile else { return .init() }
+        return .init(adminKey: synced?.adminKey ?? ((try? ServerCredential.read(profile.adminCredentialKey)) ?? ""),
+                     executorsPassword: synced?.executorsAuth ?? ((try? ServerCredential.read(profile.executorsCredentialKey)) ?? ""))
+    }
+
     @MainActor private func detachTailnetServer(message: String) {
         api?.transport.invalidateAndCancel()
         api = nil
@@ -271,8 +282,8 @@ private struct AppWindow: View {
             let url = try TaskManagerAPI.serverURL(savedServer)
             guard try ServerRouteBook.load().route(for: url) == .tailscale else { throw ServerRouteError.notReady }
             let book = try ServerRouteBook.load()
-            let synced = CloudServerProfile.saved(address: url.absoluteString, book: book)
-                .flatMap { profileSync.credentials(for: $0) }
+            let profile = CloudServerProfile.saved(address: url.absoluteString, book: book)
+            let synced = profile.flatMap { profileSync.credentials(for: $0) }
             let client = try await tailnet.client(for: url, token: synced?.token ?? ServerCredential.read(url.absoluteString))
             try await client.checkConnection()
             guard activeRoute == .tailscale, api == nil, !showingDemo, tailnet.phase == .ready,
@@ -280,7 +291,7 @@ private struct AppWindow: View {
                 client.transport.invalidateAndCancel()
                 return
             }
-            api = client
+            api = client.withPrivilegedCredentials(restoredPrivileges(profile, synced: synced))
             restoreMessage = nil
         } catch {
             if api == nil { restoreMessage = error.localizedDescription }

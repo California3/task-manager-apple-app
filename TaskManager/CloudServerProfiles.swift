@@ -25,6 +25,9 @@ struct CloudServerProfile: Codable, Equatable, Identifiable {
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
+    var adminCredentialKey: String { "admin-auth:" + credentialScope }
+    var executorsCredentialKey: String { "executors-auth:" + credentialScope }
+
     var validated: Self? {
         guard address.utf8.count <= 4096,
               var parts = URLComponents(string: address),
@@ -84,15 +87,28 @@ struct CloudServerCredentialSet: Codable, Equatable {
     var proxyPassword = ""
     var executorPassword = ""
     var gatewayToken = ""
+    // Optional fields preserve the Build 99 wire format: a missing value
+    // is not a deletion, while an explicitly empty field is.
+    var adminKey: String? = nil
+    var executorsAuth: String? = nil
 
     var hasSecrets: Bool {
-        !token.isEmpty || !proxyPassword.isEmpty || !executorPassword.isEmpty || !gatewayToken.isEmpty
+        !token.isEmpty || !proxyPassword.isEmpty || !executorPassword.isEmpty || !gatewayToken.isEmpty ||
+            !(adminKey ?? "").isEmpty || !(executorsAuth ?? "").isEmpty
+    }
+
+    func preservingUnspecifiedPrivileges(from previous: Self?) -> Self {
+        var merged = self
+        if merged.adminKey == nil { merged.adminKey = previous?.adminKey }
+        if merged.executorsAuth == nil { merged.executorsAuth = previous?.executorsAuth }
+        return merged
     }
 
     func forRoute(_ route: ServerRoute) -> Self {
         Self(token: token, proxyPassword: route.isProxy ? proxyPassword : "",
              executorPassword: route == .executorLock ? executorPassword : "",
-             gatewayToken: route == .executorLock ? gatewayToken : "")
+             gatewayToken: route == .executorLock ? gatewayToken : "",
+             adminKey: adminKey, executorsAuth: executorsAuth)
     }
 }
 
@@ -296,6 +312,9 @@ final class ServerProfileSync {
             return
         }
         let locals = saved.compactMap { CloudServerProfile.saved(address: $0, book: book) }
+        for entry in locals {
+            if remote.contains(entry) { migrateNewPrivilegeFields(entry) }
+        }
         for entry in CloudServerProfile.missingLocal(locals, cloud: remote) {
             // A known cloud profile can still be awaiting its Keychain item.
             // Do not race a delayed download by uploading local old passwords.
@@ -315,7 +334,8 @@ final class ServerProfileSync {
         // Store credentials first; metadata may arrive before Keychain on
         // another device, but no secrets are ever written to the cloud document.
         do {
-            try writeCredentials(credentials.forRoute(checked.route), profile: checked)
+            let previous = try readCredentials(checked)
+            try writeCredentials(credentials.preservingUnspecifiedPrivileges(from: previous).forRoute(checked.route), profile: checked)
             credentialMessage = nil
         } catch { credentialMessage = error.localizedDescription }
         put(checked)
@@ -343,6 +363,25 @@ final class ServerProfileSync {
         try SyncedServerCredential.save(credentials, for: profile)
     }
 
+    private func migrateNewPrivilegeFields(_ profile: CloudServerProfile) {
+        #if DEBUG && targetEnvironment(simulator)
+        if mock != nil { return }
+        #endif
+        do {
+            guard var old = try readCredentials(profile) else { return }
+            let previous = old
+            if old.adminKey == nil {
+                let key = try ServerCredential.read(profile.adminCredentialKey)
+                if !key.isEmpty { old.adminKey = key }
+            }
+            if old.executorsAuth == nil {
+                let password = try ServerCredential.read(profile.executorsCredentialKey)
+                if !password.isEmpty { old.executorsAuth = password }
+            }
+            if old != previous { try writeCredentials(old, profile: profile) }
+        } catch { credentialMessage = "Some locally saved credentials couldn’t be synced through iCloud Keychain." }
+    }
+
     private func migrateLocalCredentials(_ profile: CloudServerProfile) {
         #if DEBUG && targetEnvironment(simulator)
         if mock != nil { return }
@@ -354,7 +393,9 @@ final class ServerProfileSync {
                 token: ServerCredential.read(address),
                 proxyPassword: profile.route.isProxy ? ServerCredential.read("proxy:" + address) : "",
                 executorPassword: profile.route == .executorLock ? ServerCredential.read("executor-lock:" + address) : "",
-                gatewayToken: profile.route == .executorLock ? ServerCredential.read("executor-gateway:" + address) : "")
+                gatewayToken: profile.route == .executorLock ? ServerCredential.read("executor-gateway:" + address) : "",
+                adminKey: ServerCredential.read(profile.adminCredentialKey),
+                executorsAuth: ServerCredential.read(profile.executorsCredentialKey))
             if bundle.hasSecrets { try writeCredentials(bundle, profile: profile) }
         } catch { credentialMessage = "Some locally saved credentials couldn’t be synced through iCloud Keychain." }
     }

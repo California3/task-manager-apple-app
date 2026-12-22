@@ -87,6 +87,57 @@ struct ScopedPluginRoute: Identifiable {
         return result.url
     }
 
+    /// The Web desktop uses the same short-lived settings token only for
+    /// these verified plugin admin surfaces. Unknown plugins cannot ask the
+    /// native bridge to authenticate their requests.
+    var supportsAdminAuthentication: Bool {
+        ["/easy-setup", "/plugins/ai-gateway", "/plugins/new-api", "/plugins/community",
+         "/plugins/codex-cli-runner", "/plugins/cursor-runner", "/plugins/omp-runner",
+         "/plugins/pi-runner"].contains(scope)
+    }
+
+    static let managedAdminMarker = "taskmanager-native-admin-session"
+
+    func allowsSettingsToken(_ local: URL, method: String) -> Bool {
+        guard supportsAdminAuthentication, let upstream = upstream(local, method: method),
+              let parts = URLComponents(url: upstream, resolvingAgainstBaseURL: false) else { return false }
+        let path = String(parts.percentEncodedPath.dropFirst(prefix.count))
+        let read = ["GET", "HEAD"].contains(method)
+        if scope == "/easy-setup" {
+            if path == "/api/easy-setup/probe-model" { return method == "POST" }
+            return ["/api/settings", "/api/settings/claude", "/api/settings/codex",
+                    "/api/settings/lock"].contains(path) && (read || method == "PUT")
+        }
+        let relative = String(path.dropFirst(scope.count))
+        switch scope {
+        case "/plugins/ai-gateway":
+            return relative != "/api/admin/bootstrap" && Self.beneath(relative, "/api/admin")
+        case "/plugins/new-api":
+            // Unlike AI Gateway, New API protects even bootstrap.
+            return Self.beneath(relative, "/api/admin")
+        case "/plugins/community":
+            return relative == "/api/self" && read ||
+                Self.beneath(relative, "/api/peers") || Self.beneath(relative, "/api/conversations")
+        case "/plugins/codex-cli-runner":
+            return relative == "/api/config" && (read || method == "PUT")
+        case "/plugins/cursor-runner", "/plugins/omp-runner":
+            return relative == "/api/config" && (read || method == "PUT") ||
+                relative == "/api/models" && read
+        case "/plugins/pi-runner":
+            return relative == "/api/config" && (read || method == "PUT") ||
+                relative == "/api/models" && read ||
+                relative == "/api/providers" && method == "PUT" ||
+                relative == "/api/providers/fetch-models" && method == "POST"
+        default: return false
+        }
+    }
+
+    /// Codex CLI's legacy GET helper cannot carry an admin header.
+    func needsNativeTokenWithoutMarker(_ local: URL, method: String) -> Bool {
+        scope == "/plugins/codex-cli-runner" && method == "GET" &&
+            allowsSettingsToken(local, method: method)
+    }
+
     func isExternal(_ url: URL) -> Bool {
         guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false), let b = URLComponents(url: base, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(c.scheme?.lowercased() ?? ""), let host = c.host,

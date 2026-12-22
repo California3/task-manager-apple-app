@@ -12,6 +12,16 @@ import Foundation
         precondition(sample.forRoute(.direct) == CloudServerCredentialSet(token: "token-sentinel"))
         precondition(sample.forRoute(.executorLock).proxyPassword.isEmpty)
         precondition(sample.forRoute(.socks5).executorPassword.isEmpty)
+        let older = try JSONDecoder().decode(CloudServerCredentialSet.self,
+            from: Data(#"{"token":"old-token","proxyPassword":"","executorPassword":"","gatewayToken":""}"#.utf8))
+        precondition(older.adminKey == nil && older.executorsAuth == nil && older.token == "old-token")
+        let newer = CloudServerCredentialSet(token:"old-token", adminKey:"admin-fixture", executorsAuth:"executors-fixture")
+        precondition(newer.forRoute(.direct).adminKey == "admin-fixture")
+        precondition(older.preservingUnspecifiedPrivileges(from: newer).adminKey == "admin-fixture")
+        precondition(CloudServerCredentialSet(adminKey: "").preservingUnspecifiedPrivileges(from: newer).adminKey == "")
+        precondition(newer.forRoute(.direct).executorsAuth == "executors-fixture")
+        precondition(direct.adminCredentialKey != variant.adminCredentialKey)
+        precondition(direct.adminCredentialKey != direct.executorsCredentialKey)
         let executor = CloudServerProfile(address: "http://example.test/api/proxy/12345678-1234-4321-8765-123456789abc/7729", route: .executorLock, proxy: nil)
         let tailscale = CloudServerProfile(address: "http://100.64.0.12:7729", route: .tailscale, proxy: nil)
         for item in [direct, variant, executor, tailscale] {

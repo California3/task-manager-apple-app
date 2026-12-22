@@ -82,6 +82,7 @@ struct NativeExecutorsView: View {
     @State private var locked = false
     @State private var loading = true
     @State private var unlocking = false
+    @State private var attemptedAutomaticUnlock = false
     @State private var error: String?
     @State private var search = ""
     @State private var onlineOnly = false
@@ -223,7 +224,18 @@ struct NativeExecutorsView: View {
     @MainActor private func load() async {
         defer { loading = false }
         do {
-            if token.isEmpty, try await api.adminExecutorLock().locked { relock(); return }
+            if token.isEmpty, try await api.adminExecutorLock().locked {
+                relock()
+                if !attemptedAutomaticUnlock, !api.privilegedCredentials.executorsPassword.isEmpty {
+                    attemptedAutomaticUnlock = true
+                    if api.executorProxy != nil {
+                        error = "This connection uses an Executor Lock gateway. A second nested Executors lock is not supported by the gateway."
+                    } else {
+                        await unlock(using: api.privilegedCredentials.executorsPassword)
+                    }
+                }
+                return
+            }
             executors = try await api.nativeExecutors(tabToken: token).executors
             locked = false
             error = nil
@@ -236,13 +248,25 @@ struct NativeExecutorsView: View {
     }
 
     @MainActor private func unlock() async {
-        guard !unlocking, !password.isEmpty else { return }
         let input = password
         password = ""
+        await unlock(using: input)
+    }
+
+    @MainActor private func unlock(using input: String) async {
+        guard !unlocking, !input.isEmpty else { return }
+        guard api.executorProxy == nil else {
+            error = "This gateway cannot pass a second Executors access token."
+            return
+        }
         unlocking = true
         defer { unlocking = false }
         do {
-            token = try await api.unlockNativeExecutors(input).token
+            let access = try await api.unlockNativeExecutors(input).token
+            guard !access.isEmpty, !access.contains("\n"), !access.contains("\r") else {
+                throw TaskManagerAPI.Failure.invalidResponse
+            }
+            token = access
             await load()
         } catch TaskManagerAPI.Failure.http(401) {
             error = "The Executors password did not match."

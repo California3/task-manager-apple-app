@@ -439,6 +439,30 @@ class Handler(BaseHTTPRequestHandler):
         if self.executor_lock_route():
             return
         request = urlsplit(self.path)
+        if request.path.startswith("/admin-auth-test-") and "/plugins/pi-runner/" in request.path:
+            if request.path.endswith("/plugins/pi-runner/"):
+                content = b"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<h1>Managed admin fixture</h1><output id="result">Waiting</output><output id="scope"></output>
+<script>(async()=>{
+try {
+  const marker=localStorage.getItem('tm-settings-admin-tok');
+  const headers={'X-Settings-Token':marker || 'missing'};
+  const r=await fetch('api/config',{headers});
+  document.querySelector('#result').textContent=r.ok && marker==='taskmanager-native-admin-session'?'Native admin authenticated':'Admin not available';
+  const other=await fetch('api/status',{headers});
+  document.querySelector('#scope').textContent=other.ok?'Non-admin endpoint stayed isolated':'Scope violation';
+} catch(e) { document.querySelector('#result').textContent='Admin fixture failed'; }
+})();</script>"""
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(content))); self.end_headers(); self.wfile.write(content)
+                return
+            if request.path.endswith("/plugins/pi-runner/api/config"):
+                if self.headers.get("X-Settings-Token") != "fixture-admin-session":
+                    return self.reply(401, {"detail": "admin token required"})
+                return self.reply(200, {"ok": True})
+            if request.path.endswith("/plugins/pi-runner/api/status"):
+                return self.reply(403 if self.headers.get("X-Settings-Token") else 200, {})
+            return self.reply(404, {})
         if request.path.startswith("/executor-lock-test-") and "/plugins/notebook/" in request.path:
             if self.headers.get("Authorization") != "Bearer simulator-only":
                 return self.reply(403, {})
@@ -527,6 +551,23 @@ document.querySelector('#write').onclick=async()=>{
             if path == ["skills"] and instance.endswith("-000000000088"):
                 time.sleep(3)  # Give the center-of-pane UI regression a visible initial state.
             return self.local_catalog(path, query, instance)
+        if instance.startswith("/admin-auth-test-"):
+            if path == ["settings", "lock"]:
+                return self.reply(200, {"locked": True, "pid": 123, "boot_time": 100.0})
+            if path == ["settings"]:
+                if self.headers.get("X-Settings-Token") != "fixture-admin-session":
+                    return self.reply(401, {})
+                return self.reply(200, {"items": [{"name":"TM_PORT","group":"Server","type":"int","value":"7729","default":"7729","source":"file","set":True}]})
+            if path == ["executors", "lock"]:
+                return self.reply(200, {"locked": True})
+            if path == ["executors"]:
+                if self.headers.get("X-Tab-Token") != "fixture-executors-session" or self.headers.get("X-Settings-Token"):
+                    return self.reply(401, {})
+                return self.reply(200, {"executors": [{"id":"fixture-automatic-executor","name":"Automatic fixture executor","kind":"local","online":True}]})
+            if path == ["plugins"]:
+                return self.reply(200, {"plugins":[{"id":"pi-runner","label":"Pi Runner","running":True,"has_http":True,"configured":True}]})
+            if self.headers.get("X-Settings-Token") or self.headers.get("X-Tab-Token"):
+                return self.reply(403, {"detail": "unexpected privileged header"})
         if path == ["plugins"] and instance.startswith("/executor-lock-test-"):
             return self.reply(200, {"plugins": [{"id": "notebook", "label": "Notebook", "running": True, "has_http": True, "configured": True}]})
         if path == ["plugins", "artifacts"]:
@@ -986,6 +1027,12 @@ document.querySelector('#write').onclick=async()=>{
         )
         if authorization != "Bearer " + token and not optional_profile_message:
             return self.reply(403, {})
+        if instance.startswith("/admin-auth-test-") and path in (["settings", "unlock"], ["executors", "unlock"]):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            expected = "fixture-saved-admin" if path[0] == "settings" else "fixture-saved-executors"
+            if payload != {"password": expected} or self.headers.get("X-Settings-Token") or self.headers.get("X-Tab-Token"):
+                return self.reply(401, {})
+            return self.reply(200, {"token": "fixture-admin-session" if path[0] == "settings" else "fixture-executors-session"})
         if path[:1] == ["kv"]:
             return self.local_catalog(path, {}, instance)
         if path == ["todos", "settings"] and self.command == "PUT":

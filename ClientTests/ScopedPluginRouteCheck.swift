@@ -21,6 +21,23 @@ import Foundation
         precondition(recognized.upstream(recognized.entry,method:"GET")?.absoluteString == base.absoluteString+"/plugins/notebook/path?a=1")
         precondition(ScopedPluginRoute.recognize(URL(string:"http://example.invalid:7729/plugins/notebook/")!,base:base) == nil)
         precondition(ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/api/settings")!,base:base) == nil)
+        let pi = ScopedPluginRoute(base:base,title:"Pi",pluginID:"pi-runner")!
+        func piURL(_ path: String) -> URL { URL(string: path, relativeTo: pi.entry)!.absoluteURL }
+        precondition(pi.supportsAdminAuthentication && pi.allowsSettingsToken(piURL("api/config"), method: "GET"))
+        precondition(pi.allowsSettingsToken(piURL("api/providers/fetch-models"), method: "POST"))
+        precondition(!pi.allowsSettingsToken(piURL("api/status"), method: "GET"))
+        precondition(!pi.allowsSettingsToken(piURL("/api/settings"), method: "GET"))
+        precondition(!r.supportsAdminAuthentication && !r.allowsSettingsToken(local("api/config"),method:"PUT"))
+        let gateway = ScopedPluginRoute(base:base,title:"AI Gateway",pluginID:"ai-gateway")!
+        precondition(gateway.allowsSettingsToken(URL(string:"api/admin/providers",relativeTo:gateway.entry)!.absoluteURL,method:"GET"))
+        precondition(!gateway.allowsSettingsToken(URL(string:"api/admin/bootstrap",relativeTo:gateway.entry)!.absoluteURL,method:"GET"))
+        let newAPI = ScopedPluginRoute(base:base,title:"New API",pluginID:"new-api")!
+        precondition(newAPI.allowsSettingsToken(URL(string:"api/admin/bootstrap",relativeTo:newAPI.entry)!.absoluteURL,method:"GET"))
+        let codex = ScopedPluginRoute(base:base,title:"Codex CLI",pluginID:"codex-cli-runner")!
+        precondition(codex.needsNativeTokenWithoutMarker(URL(string:"api/config",relativeTo:codex.entry)!.absoluteURL,method:"GET"))
+        let setup = ScopedPluginRoute(base:base,title:"Easy Setup",builtinURL:"./easy-setup")!
+        precondition(setup.allowsSettingsToken(URL(string:"/api/settings/claude",relativeTo:setup.entry)!.absoluteURL,method:"PUT"))
+        precondition(!setup.allowsSettingsToken(URL(string:"/api/settings/unlock",relativeTo:setup.entry)!.absoluteURL,method:"POST"))
         print("Scoped plugin route checks passed")
     }
 }

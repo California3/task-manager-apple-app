@@ -194,9 +194,68 @@ struct ExecutorProxyAuthorization {
     }
 }
 
+/// Elevated authentication is distinct from Panel bearer authentication
+/// and the connection's Executor Lock gateway password. Never add it to
+/// ordinary API requests or URLs.
+struct ServerPrivilegedCredentials: Equatable {
+    var adminKey = ""
+    var executorsPassword = ""
+}
+
+actor ServerPrivilegeSession {
+    private var settingsToken: String?
+    private var attempt: Task<String, Error>?
+    private var attempted = false
+    private var generation = UUID()
+
+    func settings(using key: String, unlock: @escaping @Sendable (String) async throws -> String) async throws -> String? {
+        if let settingsToken { return settingsToken }
+        if let attempt {
+            let current = generation
+            let token = try await attempt.value
+            guard current == generation else { throw CancellationError() }
+            return token
+        }
+        guard !key.isEmpty, !attempted else { return nil }
+        attempted = true
+        let current = generation
+        let task = Task { try await unlock(key) }
+        attempt = task
+        defer { if current == generation { attempt = nil } }
+        let token = try await task.value
+        guard current == generation else { throw CancellationError() }
+        settingsToken = token
+        return token
+    }
+
+    func hasSettingsToken() -> Bool { settingsToken != nil }
+
+    func reset() {
+        generation = UUID()
+        attempt?.cancel()
+        attempt = nil
+        attempted = false
+        settingsToken = nil
+    }
+
+    func installSettingsToken(_ token: String) {
+        guard !token.isEmpty else { return }
+        reset()
+        settingsToken = token
+    }
+
+    func forgetSettingsToken(_ token: String) {
+        guard token == settingsToken else { return }
+        settingsToken = nil
+        attempted = false // Re-authorize on the next explicit operation, never replay a write.
+    }
+}
+
 struct TaskManagerAPI {
     let baseURL: URL
     let token: String
+    private(set) var privilegedCredentials = ServerPrivilegedCredentials()
+    private(set) var privilegeSession = ServerPrivilegeSession()
     let transport: URLSession
     let executorProxy: ExecutorProxyAuthorization?
     /// True for real app traffic, including app-scoped proxies; URLProtocol
@@ -243,6 +302,13 @@ struct TaskManagerAPI {
         #if canImport(Network)
         self.scopedProxy = nil
         #endif
+    }
+
+    func withPrivilegedCredentials(_ credentials: ServerPrivilegedCredentials) -> Self {
+        var client = self
+        client.privilegedCredentials = credentials
+        client.privilegeSession = ServerPrivilegeSession()
+        return client
     }
 
     /// Unlock only the gateway, using its own optional access token, then

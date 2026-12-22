@@ -115,8 +115,14 @@ extension TaskManagerAPI {
     func nativeSettingsUnlock(_ password: String) async throws -> String {
         let result: SettingsUnlockReceipt = try await request(["api", "settings", "unlock"], method: "POST",
                                                               body: JSONEncoder().encode(["password": password]))
-        guard !result.token.isEmpty else { throw Failure.invalidResponse }
+        guard !result.token.isEmpty, !result.token.contains("\r"), !result.token.contains("\n") else { throw Failure.invalidResponse }
         return result.token
+    }
+
+    func automaticSettingsToken() async throws -> String? {
+        try await privilegeSession.settings(using: privilegedCredentials.adminKey) { key in
+            try await self.nativeSettingsUnlock(key)
+        }
     }
 
     func nativeWorkspaceSettingsLock() async throws -> NativeWorkspaceSettingsLock {
@@ -141,6 +147,7 @@ import SwiftUI
 struct NativeWorkspaceSettingsView: View {
     let api: TaskManagerAPI
     @State private var adminKey = ""
+    @State private var attemptedAutomaticUnlock = false
     @State private var token: String?
     @State private var metadata: NativeWorkspaceSettingsLock?
     @State private var configuration: [String: NativeSettingsSnapshot.Item] = [:]
@@ -244,6 +251,10 @@ struct NativeWorkspaceSettingsView: View {
         .task {
             do {
                 metadata = try await api.nativeWorkspaceSettingsLock()
+                if metadata?.locked == true, !attemptedAutomaticUnlock, !api.privilegedCredentials.adminKey.isEmpty {
+                    attemptedAutomaticUnlock = true
+                    await unlockAutomatically()
+                }
             } catch {
                 if !Task.isCancelled { serverError = "Couldn’t load server status." }
             }
@@ -354,7 +365,9 @@ struct NativeWorkspaceSettingsView: View {
                     }
                 }
             }
-            if token == nil {
+            if token == nil && busy {
+                Section { ProgressView("Unlocking server settings…").accessibilityIdentifier("server-admin-unlocking") }
+            } else if token == nil {
                 Section {
                     SecureField("Server admin key", text: $adminKey)
                         .focused($focusedKey, equals: "unlock")
@@ -501,6 +514,7 @@ struct NativeWorkspaceSettingsView: View {
             settingOrder = response.items.map(\.id).filter { used.insert($0).inserted }
             if settingOrder.isEmpty { configurationNotice = "The server returned no settings." }
         } catch TaskManagerAPI.Failure.http(401) {
+            await api.privilegeSession.forgetSettingsToken(access)
             if expected == operation {
                 clearSession()
                 error = "The unlock expired. Unlock again to continue."
@@ -513,6 +527,7 @@ struct NativeWorkspaceSettingsView: View {
     }
 
     private func clearSession() {
+        Task { await api.privilegeSession.reset() }
         operation = UUID()
         busy = false
         notice = nil
@@ -528,6 +543,24 @@ struct NativeWorkspaceSettingsView: View {
         edits = [:]
     }
 
+    @MainActor private func unlockAutomatically() async {
+        guard !busy else { return }
+        busy = true
+        let current = operation
+        defer { if operation == current { busy = false } }
+        do {
+            guard let access = try await api.automaticSettingsToken(), operation == current else { return }
+            token = access
+            await loadConfiguration(access, operation: current)
+        } catch TaskManagerAPI.Failure.http(401) {
+            if operation == current { error = "Saved Admin key was rejected. Unlock manually or update Servers." }
+        } catch TaskManagerAPI.Failure.http(429) {
+            if operation == current { error = "Too many attempts. Try again later." }
+        } catch {
+            if operation == current { self.error = "Automatic admin authentication failed. Unlock manually." }
+        }
+    }
+
     @MainActor private func unlock() async {
         guard !busy, !adminKey.isEmpty else { return }
         focusedKey = nil
@@ -541,6 +574,7 @@ struct NativeWorkspaceSettingsView: View {
         do {
             let access = try await api.nativeSettingsUnlock(suppliedKey)
             guard operation == current else { return }
+            await api.privilegeSession.installSettingsToken(access)
             token = access
             await loadConfiguration(access, operation: current)
         } catch TaskManagerAPI.Failure.http(401) {
@@ -576,8 +610,6 @@ struct NativeWorkspaceSettingsView: View {
         }
     }
 }
-#endif
-
 private struct ServerSettingsFormMargins: ViewModifier {
     let split: Bool
 
@@ -589,3 +621,4 @@ private struct ServerSettingsFormMargins: ViewModifier {
         }
     }
 }
+#endif

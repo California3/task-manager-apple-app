@@ -65,7 +65,7 @@ final class WorkspaceFlowTests: XCTestCase {
         if includeSyntheticToken {
             let token = app.secureTextFields["Optional access token"]
             if !token.exists {
-                let auth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Authentication")).firstMatch
+                let auth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Panel Authentication")).firstMatch
                 if !auth.isHittable { app.swipeUp() }
                 XCTAssertTrue(auth.waitForExistence(timeout: 8))
                 auth.tap()
@@ -207,7 +207,7 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(password.waitForExistence(timeout: 8), "Proxy URL selects the Executor Lock connection method.")
         password.tap()
         password.typeText("fixture-lock-password")
-        let auth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Authentication")).firstMatch
+        let auth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Panel Authentication")).firstMatch
         if !auth.isHittable { app.swipeUp() }
         XCTAssertTrue(auth.waitForExistence(timeout: 8))
         auth.tap()
@@ -255,6 +255,87 @@ final class WorkspaceFlowTests: XCTestCase {
         capture("Full-page scoped plugin through Executor Lock")
         app.buttons["Close"].firstMatch.tap()
         XCTAssertTrue(notebook.waitForExistence(timeout: 10))
+        #endif
+    }
+
+    @MainActor
+    func testSavedPanelAdminAndExecutorsAuthentication() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        let address = "http://127.0.0.1:18443/admin-auth-test-" + UUID().uuidString.lowercased()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        let url = app.textFields["Server URL"]
+        XCTAssertTrue(url.waitForExistence(timeout: 10))
+        url.tap()
+        url.typeText(address)
+        func expand(_ name: String) {
+            let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+            for _ in 0..<4 where !row.isHittable { app.swipeUp() }
+            XCTAssertTrue(row.waitForExistence(timeout: 8))
+            row.tap()
+        }
+        expand("Panel Authentication")
+        let panel = app.secureTextFields["Optional access token"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 8))
+        panel.tap(); panel.typeText("simulator-only")
+        expand("Admin Authentication")
+        let admin = app.secureTextFields["server-admin-key"]
+        XCTAssertTrue(admin.waitForExistence(timeout: 8))
+        if !admin.isHittable { app.swipeUp() }
+        admin.tap(); admin.typeText("fixture-saved-admin")
+        expand("Executors Authentication")
+        let executorsAuth = app.secureTextFields["server-executors-auth"]
+        XCTAssertTrue(executorsAuth.waitForExistence(timeout: 8))
+        if !executorsAuth.isHittable { app.swipeUp() }
+        executorsAuth.tap(); executorsAuth.typeText("fixture-saved-executors")
+        capture("Three independent optional server authentication fields")
+        let connect = app.buttons["Connect"]
+        if !connect.isHittable { app.swipeUp() }
+        connect.tap()
+        enterChat("sample", in: app)
+        app.terminate()
+        app.launchArguments = []
+        app.launch()
+        enterChat("sample", in: app)
+        func openModule(_ id: String) {
+            let side = app.buttons["workspace-side-tab-more"]
+            if side.exists { side.tap() }
+            else { app.tabBars.buttons["More"].tap() }
+            let tile = app.buttons["more-module-" + id].firstMatch
+            for _ in 0..<3 where !tile.isHittable { app.swipeUp() }
+            XCTAssertTrue(tile.waitForExistence(timeout: 10))
+            tile.tap()
+        }
+        func returnToMore() {
+            let back = app.navigationBars.buttons.matching(NSPredicate(format: "label CONTAINS %@", "More")).firstMatch
+            if back.exists && back.isHittable { back.tap() }
+            else if app.buttons["BackButton"].exists { app.buttons["BackButton"].tap() }
+            else { app.navigationBars.buttons.firstMatch.tap() }
+        }
+        openModule("settings")
+        let config = app.textFields["workspace-setting-TM_PORT"].firstMatch
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            app.buttons["workspace-settings-page-Server"].firstMatch.tap()
+        }
+        XCTAssertTrue(config.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(app.secureTextFields["Server admin key"].exists)
+        capture("Server Settings automatically authenticated")
+        returnToMore()
+        openModule("executors")
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Automatic fixture executor")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(app.secureTextFields["executors-password"].exists)
+        capture("Executors automatically authenticated")
+        returnToMore()
+        openModule("plugins")
+        let plugin = app.descendants(matching: .any)["plugin-launch-pi-runner"].firstMatch
+        XCTAssertTrue(plugin.waitForExistence(timeout: 12))
+        plugin.tap()
+        XCTAssertTrue(app.staticTexts["Native admin authenticated"].firstMatch.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Non-admin endpoint stayed isolated"].firstMatch.waitForExistence(timeout: 10))
+        capture("Plugin automatic admin with native scoped token")
         #endif
     }
 

@@ -38,8 +38,15 @@ private enum NativeSettingsUpdatesRequests {
             }
         }
         expect("POST", "settings/unlock", #"{"token":"fixture-settings"}"#)
-        let adminToken = try await api.nativeSettingsUnlock("fixture-admin-key")
+        let elevated = api.withPrivilegedCredentials(.init(adminKey: "fixture-admin-key", executorsPassword: "fixture-executor"))
+        let adminToken = try await elevated.automaticSettingsToken()
         precondition(adminToken == "fixture-settings")
+        let again = try await elevated.automaticSettingsToken()
+        precondition(again == adminToken)
+        let missing = try await api.automaticSettingsToken()
+        precondition(missing == nil)
+        let settingsToken = adminToken!
+
         expect("GET", "settings/lock", #"{"locked":true,"pid":42,"boot_time":12.5,"default_in_use":false}"#)
         let lock = try await api.nativeWorkspaceSettingsLock()
         precondition(lock.locked && lock.pid == 42 && lock.defaultInUse == false)
@@ -53,7 +60,7 @@ private enum NativeSettingsUpdatesRequests {
         ]}
         """#
         expect("GET", "settings", sessionToken: true, wire)
-        let snapshot = try await api.nativeSettingsSnapshot(token: adminToken)
+        let snapshot = try await api.nativeSettingsSnapshot(token: settingsToken)
         let schema = Dictionary(uniqueKeysWithValues: snapshot.items.map { ($0.id, $0) })
         let field = schema["TM_WIKI_INJECT_MAX_PAGES"]!
         precondition(field.effectiveValue == "8" && field.source == "env")
@@ -64,13 +71,13 @@ private enum NativeSettingsUpdatesRequests {
             precondition(schema[name]?.isSensitive == true)
             precondition(schema[name]?.value == nil && schema[name]?.defaultValue == nil)
             do {
-                try await api.saveNativeWorkspaceSettings([name: "blocked"], token: adminToken, configuration: schema)
+                try await api.saveNativeWorkspaceSettings([name: "blocked"], token: settingsToken, configuration: schema)
                 preconditionFailure("Sensitive setting escaped")
             } catch TaskManagerAPI.Failure.invalidResponse {}
         }
         SettingsUpdateInterceptor.callbacks.append { req in
             precondition(req.httpMethod == "PUT" && req.url?.path == "/work/api/settings")
-            precondition(req.value(forHTTPHeaderField: "X-Settings-Token") == adminToken)
+            precondition(req.value(forHTTPHeaderField: "X-Settings-Token") == settingsToken)
             precondition(req.value(forHTTPHeaderField: "Cache-Control") == "no-store")
             var bytes = req.httpBody ?? Data()
             if bytes.isEmpty, let stream = req.httpBodyStream {
@@ -87,7 +94,7 @@ private enum NativeSettingsUpdatesRequests {
             precondition(body == ["settings": ["TM_WIKI_INJECT_MAX_PAGES": "4"]])
             return (200, #"{"ok":true}"#)
         }
-        try await api.saveNativeWorkspaceSettings(["TM_WIKI_INJECT_MAX_PAGES": "4"], token: adminToken, configuration: schema)
+        try await api.saveNativeWorkspaceSettings(["TM_WIKI_INJECT_MAX_PAGES": "4"], token: settingsToken, configuration: schema)
         let httpRoot = try TaskManagerAPI.serverURL("http://example.invalid:7729/work/")
         let http = TaskManagerAPI(baseURL: httpRoot, token: "fixture-tab", transport: transport)
         expect("POST", "settings/unlock", scheme: "http", #"{"token":"fixture-settings"}"#)

@@ -13,8 +13,32 @@ extension TaskManagerAPI {
         for key in ["Accept", "Content-Type", "Range", "If-None-Match", "If-Modified-Since"] {
             request.setValue(incoming.value(forHTTPHeaderField: key), forHTTPHeaderField: key)
         }
-        if route.builtin, route.scope == "/easy-setup", let settingsToken = incoming.value(forHTTPHeaderField: "X-Settings-Token") {
-            request.setValue(settingsToken, forHTTPHeaderField: "X-Settings-Token")
+        var nativeAdminToken: String?
+        var offeredSettingsToken = incoming.value(forHTTPHeaderField: "X-Settings-Token")
+        if offeredSettingsToken == nil, route.needsNativeTokenWithoutMarker(local, method: method) {
+            let hasToken = await privilegeSession.hasSettingsToken()
+            if hasToken || !privilegedCredentials.adminKey.isEmpty {
+                offeredSettingsToken = ScopedPluginRoute.managedAdminMarker
+            }
+        }
+        if route.allowsSettingsToken(local, method: method), let supplied = offeredSettingsToken {
+            if supplied == ScopedPluginRoute.managedAdminMarker {
+                do {
+                    let settings = try await automaticSettingsToken()
+                    guard let settings else {
+                        return .init(status: 401, headers: ["content-type": "application/json"],
+                                     body: Data("{\"detail\":\"Unlock Admin Authentication manually.\"}".utf8))
+                    }
+                    nativeAdminToken = settings
+                    request.setValue(settings, forHTTPHeaderField: "X-Settings-Token")
+                } catch {
+                    return .init(status: 401, headers: ["content-type": "application/json"],
+                                 body: Data("{\"detail\":\"Saved Admin authentication was not accepted.\"}".utf8))
+                }
+            } else {
+                // User-entered short-lived token preserves legacy manual flow.
+                request.setValue(supplied, forHTTPHeaderField: "X-Settings-Token")
+            }
         }
         if let executorProxy {
             guard executorProxy.authorize(&request, targetToken: token, streaming: false) else { throw URLError(.userAuthenticationRequired) }
@@ -34,6 +58,10 @@ extension TaskManagerAPI {
             for (key, value) in http.allHeaderFields { headers[String(describing: key).lowercased()] = String(describing: value) }
             response = .init(status: http.statusCode, headers: headers, body: data)
         }
+        if response.status == 401, let token = nativeAdminToken {
+            await privilegeSession.forgetSettingsToken(token)
+        }
+        // Do not replay a failed mutation after authentication. The user may retry.
         // Do not follow or surface arbitrary Location headers to WebKit.
         guard !(300..<400).contains(response.status) || response.status == 304 else { throw URLError(.redirectToNonExistentLocation) }
         return response
@@ -128,6 +156,31 @@ private final class PluginWebBridge: NSObject, WKURLSchemeHandler, WKScriptMessa
       };
     })();
     """
+    static let managedAdminScript = """
+    (() => {
+      const marker = 'taskmanager-native-admin-session';
+      try { localStorage.setItem('tm-settings-admin-tok', marker); }
+      catch (_) {
+        // Some WebKit versions give custom schemes opaque storage origins.
+        // Provide a page-local Storage lookalike only for this known page.
+        try {
+          const values = new Map([['tm-settings-admin-tok', marker]]);
+          Object.defineProperty(window, 'localStorage', {value: {
+            get length(){return values.size;}, key(i){return [...values.keys()][i] ?? null;},
+            getItem(k){return values.get(String(k)) ?? null;},
+            setItem(k,v){values.set(String(k),String(v));},
+            removeItem(k){values.delete(String(k));}, clear(){values.clear();}
+          }, configurable:false});
+        } catch (_) {}
+      }
+      // The Codex CLI plugin exposes a short-lived token input. Use only
+      // the inert native sentinel in that field, never the real token/key.
+      document.addEventListener('DOMContentLoaded', () => {
+        const input = document.getElementById('cfg-token');
+        if (input && !input.value) input.value = marker;
+      }, {once:true});
+    })();
+    """
     static let isolationScript = """
     (() => {
       for (const name of ['WebSocket','EventSource','RTCPeerConnection','webkitRTCPeerConnection','WebTransport']) {
@@ -162,6 +215,10 @@ struct PluginWebPage: View {
     @State private var loading = true
     @State private var error: String?
     @State private var outside: URL?
+    @State private var showAdminUnlock = false
+    @State private var manualAdminKey = ""
+    @State private var adminUnlockError: String?
+    @State private var unlockingAdmin = false
     var body: some View {
         NavigationStack {
             ZStack {
@@ -176,7 +233,35 @@ struct PluginWebPage: View {
             .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    if route.supportsAdminAuthentication {
+                        Button("Admin Authentication", systemImage: "lock.shield") { showAdminUnlock = true }
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) { Button("Reload", systemImage: "arrow.clockwise") { refresh() } }
+            }
+            .sheet(isPresented: $showAdminUnlock, onDismiss: { manualAdminKey = ""; adminUnlockError = nil }) {
+                NavigationStack {
+                    Form {
+                        Section {
+                            SecureField("Admin key", text: $manualAdminKey)
+                                .textContentType(.password).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .accessibilityIdentifier("plugin-manual-admin-key")
+                            if api.baseURL.scheme == "http" {
+                                Text("HTTP is not encrypted. Use only a trusted network.").font(.footnote).foregroundStyle(.orange)
+                            }
+                            if let adminUnlockError { Text(adminUnlockError).foregroundStyle(.secondary) }
+                        } footer: { Text("The key is sent only to the configured Task Manager server. The plugin receives no raw key.") }
+                    }
+                    .navigationTitle("Admin Authentication").navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showAdminUnlock = false }.disabled(unlockingAdmin) }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Unlock") { Task { await manualUnlock() } }
+                                .disabled(manualAdminKey.isEmpty || unlockingAdmin)
+                        }
+                    }
+                }
             }
             .alert("Open external website?", isPresented: Binding(get: { outside != nil }, set: { if !$0 { outside = nil } })) {
                 Button("Open in Browser") { if let url = outside { UIApplication.shared.open(url) }; outside = nil }
@@ -185,6 +270,22 @@ struct PluginWebPage: View {
         }
     }
     private func refresh() { error = nil; loading = true; reload = UUID() }
+
+    @MainActor private func manualUnlock() async {
+        guard !unlockingAdmin, !manualAdminKey.isEmpty else { return }
+        let key = manualAdminKey
+        manualAdminKey = ""
+        unlockingAdmin = true
+        defer { unlockingAdmin = false }
+        do {
+            let token = try await api.nativeSettingsUnlock(key)
+            await api.privilegeSession.installSettingsToken(token)
+            showAdminUnlock = false
+            refresh()
+        } catch TaskManagerAPI.Failure.http(401) { adminUnlockError = "Admin key was not accepted." }
+        catch TaskManagerAPI.Failure.http(429) { adminUnlockError = "Too many attempts. Try again later." }
+        catch { adminUnlockError = "Couldn’t authenticate with the configured server." }
+    }
 }
 
 private struct PluginWebContainer: UIViewRepresentable {
@@ -209,6 +310,14 @@ private struct PluginWebContainer: UIViewRepresentable {
             do {
                 let rules = try await ScopedArtifactSchemeHandler.networkBlockList()
                 config.userContentController.add(rules)
+                if route.supportsAdminAuthentication {
+                    let hasToken = await api.privilegeSession.hasSettingsToken()
+                    if hasToken || !api.privilegedCredentials.adminKey.isEmpty {
+                        config.userContentController.addUserScript(WKUserScript(
+                            source: PluginWebBridge.managedAdminScript,
+                            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+                    }
+                }
                 web.load(URLRequest(url: route.entry))
             } catch { loading = false; self.error = "Could not establish an isolated browser connection." }
         }

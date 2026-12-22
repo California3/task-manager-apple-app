@@ -37,7 +37,14 @@ struct ServerSettings: View {
     @State private var executorPassword = ""
     @State private var gatewayToken = ""
     @State private var token = ""
+    @State private var adminKey = ""
+    @State private var executorsAuth = ""
+    @State private var loadedPrivilegeScope: String?
+    @State private var hadAdminField = false
+    @State private var hadExecutorsField = false
     @State private var authenticationExpanded = false
+    @State private var adminExpanded = false
+    @State private var executorsExpanded = false
     @State private var testing = false
     @State private var provisionalTailnet = false
     @State private var showLicenses = false
@@ -45,9 +52,14 @@ struct ServerSettings: View {
     @State private var error: String?
     @FocusState private var focusedField: Field?
 
-    private enum Field: Hashable { case address, token, proxyHost, proxyPort, proxyUser, proxyPassword, executorPassword, gatewayToken }
+    private enum Field: Hashable { case address, token, proxyHost, proxyPort, proxyUser, proxyPassword, executorPassword, gatewayToken, adminKey, executorsAuth }
     private var proxySettings: ServerProxySettings {
         .init(host: proxyHost, port: proxyPort, username: proxyUsername)
+    }
+    private var credentialProfile: CloudServerProfile? {
+        guard let url = try? TaskManagerAPI.serverURL(address) else { return nil }
+        return CloudServerProfile(address: url.absoluteString, route: route,
+                                  proxy: route.isProxy ? proxySettings : nil).validated
     }
     private var canConnect: Bool {
         guard !testing, routeReadable, !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
@@ -73,6 +85,7 @@ struct ServerSettings: View {
                                     address = server
                                     loadCredential(for: server)
                                     loadRoute(for: server, legacyDefault: true)
+                                    loadPrivileges()
                                 } label: {
                                     if server == address {
                                         Label(server, systemImage: "checkmark")
@@ -227,8 +240,40 @@ struct ServerSettings: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } label: {
-                        Label("Authentication", systemImage: "lock")
+                        Label("Panel Authentication", systemImage: "lock")
                             .accessibilityIdentifier("server-authentication")
+                    }
+                }
+                .disabled(testing)
+
+                Section {
+                    DisclosureGroup(isExpanded: $adminExpanded) {
+                        SecureField("Optional Admin key", text: $adminKey)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .adminKey)
+                            .accessibilityIdentifier("server-admin-key")
+                        Text("Unlock Server Settings and supported admin-protected plugin operations automatically. Leave empty to unlock manually.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } label: {
+                        Label("Admin Authentication", systemImage: "lock.shield")
+                    }
+                }
+                .disabled(testing)
+
+                Section {
+                    DisclosureGroup(isExpanded: $executorsExpanded) {
+                        SecureField("Optional Executors password", text: $executorsAuth)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .executorsAuth)
+                            .accessibilityIdentifier("server-executors-auth")
+                        Text("Unlock this server’s Executors tab automatically. This is separate from an Executor Lock gateway password.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } label: {
+                        Label("Executors Authentication", systemImage: "lock.rectangle")
                     }
                 }
                 .disabled(testing)
@@ -316,6 +361,9 @@ struct ServerSettings: View {
             .onDisappear {
                 if provisionalTailnet && !submitted { Task { await tailnet.disconnect() } }
             }
+            .onChange(of: credentialProfile?.credentialScope) { _, scope in
+                if scope != loadedPrivilegeScope { loadPrivileges() }
+            }
             .onChange(of: initialError) { _, message in
                 if !testing, error == nil { error = message }
             }
@@ -325,6 +373,7 @@ struct ServerSettings: View {
                 address = currentAddress
                 loadCredential(for: currentAddress)
                 loadRoute(for: currentAddress, legacyDefault: true)
+                loadPrivileges()
                 if error == nil { error = initialError }
             }
         }
@@ -381,6 +430,7 @@ struct ServerSettings: View {
         if let credentials = profileSync.credentials(for: profile) {
             applySyncedCredentials(credentials)
         }
+        loadPrivileges()
         if route == .tailscale && !tailnet.isAvailable { error = ServerRouteError.unavailable.localizedDescription }
     }
 
@@ -427,6 +477,22 @@ struct ServerSettings: View {
             routeReadable = false
             self.error = error.localizedDescription
         }
+    }
+
+    @MainActor private func loadPrivileges() {
+        let profile = credentialProfile
+        loadedPrivilegeScope = profile?.credentialScope
+        adminKey = ""; executorsAuth = ""
+        hadAdminField = false; hadExecutorsField = false
+        guard let profile else { return }
+        let cloud = profileSync.credentials(for: profile)
+        // Only exact stored transport fingerprints are eligible for automatic use.
+        adminKey = cloud?.adminKey ?? ((try? ServerCredential.read(profile.adminCredentialKey)) ?? "")
+        executorsAuth = cloud?.executorsAuth ?? ((try? ServerCredential.read(profile.executorsCredentialKey)) ?? "")
+        hadAdminField = cloud?.adminKey != nil || !adminKey.isEmpty
+        hadExecutorsField = cloud?.executorsAuth != nil || !executorsAuth.isEmpty
+        if !adminKey.isEmpty { adminExpanded = true }
+        if !executorsAuth.isEmpty { executorsExpanded = true }
     }
 
     @MainActor private func applySyncedCredentials(_ credentials: CloudServerCredentialSet) {
@@ -488,13 +554,18 @@ struct ServerSettings: View {
             if updated != profiles || profileData.isEmpty {
                 profileData = try JSONEncoder().encode(updated)
             }
+            let privileges = ServerPrivilegedCredentials(adminKey: adminKey, executorsPassword: executorsAuth)
             if let cloudProfile = CloudServerProfile.saved(address: connected, book: book) {
+                try ServerCredential.save(privileges.adminKey, for: cloudProfile.adminCredentialKey)
+                try ServerCredential.save(privileges.executorsPassword, for: cloudProfile.executorsCredentialKey)
                 profileSync.publish(cloudProfile, credentials: .init(token: cleanToken,
                     proxyPassword: proxyPassword, executorPassword: executorPassword,
-                    gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                    adminKey: privileges.adminKey.isEmpty && !hadAdminField ? nil : privileges.adminKey,
+                    executorsAuth: privileges.executorsPassword.isEmpty && !hadExecutorsField ? nil : privileges.executorsPassword))
             }
             submitted = true
-            onConnect(client, selected)
+            onConnect(client.withPrivilegedCredentials(privileges), selected)
         } catch {
             self.error = error.localizedDescription
         }
