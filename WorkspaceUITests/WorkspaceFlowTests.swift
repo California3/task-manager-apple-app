@@ -3726,6 +3726,7 @@ final class WorkspaceFlowTests: XCTestCase {
                 + "rest [\(restingKeyboardState)] shown [\(openKeyboardState)] "
                 + "hidden [\(hiddenKeyboardState)] app tap [\(appDismiss)]"
             XCTAssertEqual(actualGap, restingGap, accuracy: 2, summary)
+            XCTAssertTrue(hiddenKeyboardState.contains("focus=false"), summary)
             XCTAssertEqual(finalEditor.minY, initialEditor.minY, accuracy: 2, summary)
             XCTAssertEqual(finalHistory.maxY, initialHistory.maxY, accuracy: 2, summary)
             XCTAssertTrue(sideRail.isHittable, "Closing the keyboard preserves access to the side rail.")
