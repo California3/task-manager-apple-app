@@ -3685,13 +3685,34 @@ final class WorkspaceFlowTests: XCTestCase {
         for pass in 1...2 {
             editor.tap()
             XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
-            XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 2)
-            XCTAssertLessThan(send.frame.maxY, window.frame.maxY - restingGap - 60,
-                              "The composer moves up with the system keyboard and its accessory row.")
             let hide = keyboard.buttons["Hide keyboard"].firstMatch
-            XCTAssertTrue(hide.waitForExistence(timeout: 8))
-            let openKeyboard = keyboard.frame
-            let openSend = send.frame
+            // UIKit can expose the keyboard in accessibility before SwiftUI
+            // finishes applying its inset. Sample one coherent, settled pair
+            // of frames instead of comparing independently changing frames.
+            let firstKeyboard = keyboard.frame
+            let firstSend = send.frame
+            let openDeadline = Date.now.addingTimeInterval(8)
+            var openKeyboard = firstKeyboard
+            var openSend = firstSend
+            var stableOpenSamples = 0
+            repeat {
+                let nextKeyboard = keyboard.frame
+                let nextSend = send.frame
+                let aboveKeyboard = nextSend.maxY <= nextKeyboard.minY + 2
+                let movedUp = nextSend.maxY < window.frame.maxY - restingGap - 60
+                let steady = abs(nextKeyboard.minY - openKeyboard.minY) <= 0.5
+                    && abs(nextSend.maxY - openSend.maxY) <= 0.5
+                stableOpenSamples = aboveKeyboard && movedUp && steady && hide.isHittable ? stableOpenSamples + 1 : 0
+                openKeyboard = nextKeyboard
+                openSend = nextSend
+                if stableOpenSamples >= 2 { break }
+                RunLoop.current.run(until: Date.now.addingTimeInterval(0.15))
+            } while Date.now < openDeadline
+            let openingReport = "Opening (pass \(pass)): keyboard \(firstKeyboard) → \(openKeyboard); "
+                + "send \(firstSend) → \(openSend); samples \(stableOpenSamples); \(keyboardState())"
+            XCTAssertLessThanOrEqual(openSend.maxY, openKeyboard.minY + 2, openingReport)
+            XCTAssertLessThan(openSend.maxY, window.frame.maxY - restingGap - 60, openingReport)
+            XCTAssertGreaterThanOrEqual(stableOpenSamples, 2, openingReport)
             let openKeyboardState = keyboardState()
             hide.tap()
             XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
