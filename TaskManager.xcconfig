@@ -1,7 +1,7 @@
 PRODUCT_NAME = TaskManager
 PRODUCT_BUNDLE_IDENTIFIER = com.california3.taskmanager
 MARKETING_VERSION = 1.0.2
-CURRENT_PROJECT_VERSION = 93
+CURRENT_PROJECT_VERSION = 94
 SDKROOT = iphoneos
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
 IPHONEOS_DEPLOYMENT_TARGET = 18.0
@@ -17,5 +17,7 @@ INFOPLIST_KEY_NSLocalNetworkUsageDescription = Task Manager connects to your ser
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 ALWAYS_SEARCH_USER_PATHS = NO
+// Dyld must be able to resolve the embedded TailscaleKit on physical iOS devices.
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
 
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon

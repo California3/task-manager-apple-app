@@ -96,6 +96,7 @@
 				A10000000000000000000008 /* Frameworks */,
 				A10000000000000000000009 /* Resources */,
                 C11000000000000000000004 /* Embed Frameworks */,
+                C11000000000000000000005 /* Validate Embedded Frameworks */,
 			);
 			buildRules = (
 			);
@@ -165,6 +166,21 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+        C11000000000000000000005 /* Validate Embedded Frameworks */ = {
+            isa = PBXShellScriptBuildPhase;
+            alwaysOutOfDate = 1;
+            buildActionMask = 2147483647;
+            files = ();
+            inputPaths = ("$(SRCROOT)/scripts/check-embedded-frameworks.sh", "$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)", "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/TailscaleKit.framework/TailscaleKit", );
+            name = "Validate Embedded Frameworks";
+            outputPaths = ();
+            runOnlyForDeploymentPostprocessing = 0;
+            shellPath = /bin/bash;
+            shellScript = "if [[ \"$PLATFORM_NAME\" == iphoneos ]]; then /bin/bash \"$SRCROOT/scripts/check-embedded-frameworks.sh\" \"$TARGET_BUILD_DIR/$WRAPPER_NAME\"; fi";
+        };
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		A10000000000000000000007 /* Sources */ = {
