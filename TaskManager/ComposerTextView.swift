@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -25,6 +26,38 @@ final class CompletionTextView: UITextView {
     private let inspectSelection = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000006"
     private let inspectKeyboard = ProcessInfo.processInfo.environment["TM_UI_KEYBOARD_GEOMETRY"] == "1"
 
+    private var keyboardEvents: [String] = []
+    private var keyboardObservers: [AnyCancellable] = []
+    func startKeyboardEventProbe() {
+        guard inspectKeyboard, keyboardObservers.isEmpty else { return }
+        let events: [(String, Notification.Name)] = [
+            ("willShow", UIResponder.keyboardWillShowNotification),
+            ("didShow", UIResponder.keyboardDidShowNotification),
+            ("willHide", UIResponder.keyboardWillHideNotification),
+            ("didHide", UIResponder.keyboardDidHideNotification),
+            ("willFrame", UIResponder.keyboardWillChangeFrameNotification),
+            ("didFrame", UIResponder.keyboardDidChangeFrameNotification)
+        ]
+        keyboardObservers = events.map { tag, name in
+            NotificationCenter.default.publisher(for: name)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] note in
+                    guard let self, let window = self.window else { return }
+                    let begin = note.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect
+                    let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+                    let local = note.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool
+                    let screen = (note.object as? UIScreen) ?? window.windowScene?.screen
+                    func dimensions(_ rect: CGRect?) -> String {
+                        guard let rect, let screen else { return "-" }
+                        let frame = window.convert(rect, from: screen.coordinateSpace)
+                        return "\(Int(frame.minY.rounded()))/\(Int(frame.width.rounded()))x\(Int(frame.height.rounded()))"
+                    }
+                    self.keyboardEvents.append("\(tag):\(dimensions(begin))>\(dimensions(end));local=\(local.map { $0 ? "1" : "0" } ?? "-");focus=\(self.isFirstResponder);active=\(window.windowScene?.activationState == .foregroundActive)")
+                    if self.keyboardEvents.count > 12 { self.keyboardEvents.removeFirst() }
+                }
+        }
+    }
+
     override var accessibilityValue: String? {
         get {
             if inspectKeyboard, let window {
@@ -37,7 +70,7 @@ final class CompletionTextView: UITextView {
                 let frame = window.bounds
                 return "focus=\(isFirstResponder) windowBottom=\(window.safeAreaInsets.bottom) "
                     + "hostBottom=\(hostBottom) guideHeight=\(guide.height) guideY=\(guide.minY) "
-                    + "windowHeight=\(frame.height)"
+                    + "windowHeight=\(frame.height) events={\(keyboardEvents.joined(separator: "|"))}"
             }
             return inspectSelection ? "\(text ?? "") [\(selectedRange.location),\(selectedRange.length)]" : super.accessibilityValue
         }
@@ -145,6 +178,9 @@ struct ComposerTextView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> CompletionTextView {
         let view = CompletionTextView()
+        #if DEBUG && targetEnvironment(simulator)
+        if accessibilityID == "chat-composer" { view.startKeyboardEventProbe() }
+        #endif
         view.delegate = context.coordinator
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
