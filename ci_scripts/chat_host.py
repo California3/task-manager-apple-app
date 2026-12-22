@@ -439,10 +439,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.executor_lock_route():
             return
         request = urlsplit(self.path)
-        if request.path.startswith("/admin-auth-test-") and "/plugins/pi-runner/" in request.path:
+        if (request.path.startswith("/admin-auth-test-") or request.path.startswith("/test-00000000-0000-0000-0000-000000000101/")) and "/plugins/pi-runner/" in request.path:
             if request.path.endswith("/plugins/pi-runner/"):
                 content = b"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<h1>Managed admin fixture</h1><output id="result">Waiting</output><output id="scope"></output>
+<style>html,body{background:#dbe8ef;min-height:100%;margin:0} h1,output{margin:12px}</style><h1>Managed admin fixture</h1><output id="result">Waiting</output><output id="scope"></output>
 <script>(async()=>{
 try {
   const marker=localStorage.getItem('tm-settings-admin-tok');
@@ -551,6 +551,8 @@ document.querySelector('#write').onclick=async()=>{
             if path == ["skills"] and instance.endswith("-000000000088"):
                 time.sleep(3)  # Give the center-of-pane UI regression a visible initial state.
             return self.local_catalog(path, query, instance)
+        if instance == "/test-00000000-0000-0000-0000-000000000101" and path == ["plugins"]:
+            return self.reply(200, {"plugins":[{"id":"pi-runner","label":"Pi Runner","running":True,"has_http":True,"configured":True}]})
         if instance.startswith("/admin-auth-test-"):
             if path == ["settings", "lock"]:
                 return self.reply(200, {"locked": True, "pid": 123, "boot_time": 100.0})

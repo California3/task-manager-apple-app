@@ -64,6 +64,7 @@ struct ArtifactFullPage: View {
     var body: some View {
         NavigationStack {
             ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID)
+                .modifier(FullPageWebViewport())
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -124,6 +125,7 @@ struct ArtifactWebView: View {
 }
 
 private struct ArtifactBrowser: UIViewRepresentable {
+    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
     let url: URL
     let proxy: ServerProxyTunnel?
     let executorAPI: TaskManagerAPI?
@@ -177,6 +179,7 @@ private struct ArtifactBrowser: UIViewRepresentable {
         ))
         let browser = WKWebView(frame: .zero, configuration: config)
         browser.navigationDelegate = context.coordinator
+        browser.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
         browser.isOpaque = false
         browser.backgroundColor = .clear
         if proxy == nil && executorAPI == nil {
@@ -205,6 +208,7 @@ private struct ArtifactBrowser: UIViewRepresentable {
 
     func updateUIView(_ browser: WKWebView, context: Context) {
         context.coordinator.owner = self
+        browser.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
     }
 
     static func dismantleUIView(_ browser: WKWebView, coordinator: Coordinator) {

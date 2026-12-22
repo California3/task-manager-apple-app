@@ -207,6 +207,50 @@ struct InternalPluginLinkRouter: ViewModifier {
     }
 }
 
+// Full-page browsers use the native navigation rail. When the system moves
+// it to a vertical edge (Duo), no horizontal bar needs a top/bottom gutter.
+// Ignore only vertical container insets: keep the native side rail, hinge,
+// and keyboard safe areas untouched. This also avoids UIKit applying the
+// same vertical inset a second time inside the WKWebView scroll view.
+private struct SideRailWebViewportKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var sideRailWebViewport: Bool {
+        get { self[SideRailWebViewportKey.self] }
+        set { self[SideRailWebViewportKey.self] = newValue }
+    }
+}
+
+struct FullPageWebViewport: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *) {
+            VerticalToolbarWebViewport(content: content)
+        } else { content }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct VerticalToolbarWebViewport<Content: View>: View {
+    @Environment(\.toolbarVerticalEdge) private var edge
+    let content: Content
+
+    private var sideRail: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["TM_UI_WEB_SIDE_RAIL"] == "1" { return true }
+        #endif
+        return UIDevice.current.userInterfaceIdiom == .phone && edge == .trailing
+    }
+
+    var body: some View {
+        content
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea(.container, edges: sideRail ? [.top, .bottom] : [])
+            .environment(\.sideRailWebViewport, sideRail)
+    }
+}
+
 struct PluginWebPage: View {
     let route: ScopedPluginRoute
     let api: TaskManagerAPI
@@ -230,6 +274,7 @@ struct PluginWebPage: View {
                     }.background(Color(uiColor: .systemBackground))
                 }
             }
+            .modifier(FullPageWebViewport())
             .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
@@ -289,6 +334,7 @@ struct PluginWebPage: View {
 }
 
 private struct PluginWebContainer: UIViewRepresentable {
+    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
     let route: ScopedPluginRoute
     let api: TaskManagerAPI
     @Binding var loading: Bool
@@ -305,6 +351,7 @@ private struct PluginWebContainer: UIViewRepresentable {
         config.userContentController.addUserScript(WKUserScript(source: PluginWebBridge.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let web = WKWebView(frame: .zero, configuration: config)
         web.accessibilityIdentifier = "plugin-web-view"
+        web.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
         web.navigationDelegate = context.coordinator; web.uiDelegate = context.coordinator
         Task { @MainActor in
             do {
@@ -323,7 +370,10 @@ private struct PluginWebContainer: UIViewRepresentable {
         }
         return web
     }
-    func updateUIView(_ web: WKWebView, context: Context) { context.coordinator.parent = self }
+    func updateUIView(_ web: WKWebView, context: Context) {
+        context.coordinator.parent = self
+        web.scrollView.contentInsetAdjustmentBehavior = sideRailWebViewport ? .never : .automatic
+    }
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
         coordinator.bridge.active = false
         web.stopLoading()

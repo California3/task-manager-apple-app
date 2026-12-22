@@ -259,6 +259,46 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testFullPageSideRailWebViewport() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_WEB_SIDE_RAIL"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-0000-0000-000000000101"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let more = app.tabBars.buttons["More"]
+        XCTAssertTrue(more.waitForExistence(timeout: 15)); more.tap()
+        let plugins = app.descendants(matching: .any)["more-module-plugins"].firstMatch
+        for _ in 0..<3 where !plugins.isHittable { app.scrollViews["more-modules-grid"].swipeUp() }
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
+        let plugin = app.descendants(matching: .any)["plugin-launch-pi-runner"].firstMatch
+        XCTAssertTrue(plugin.waitForExistence(timeout: 12)); plugin.tap()
+        let web = app.webViews["plugin-web-view"]
+        XCTAssertTrue(web.staticTexts["Managed admin fixture"].firstMatch.waitForExistence(timeout: 20), app.debugDescription)
+        XCUIDevice.shared.orientation = .landscapeLeft
+        waitUntil("Landscape window") { app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height }
+        // The More grid changes its navigation presentation at this width.
+        // Reopen the same fixture if rotation returns to its native directory.
+        if !web.waitForExistence(timeout: 3) {
+            XCTAssertTrue(plugin.waitForExistence(timeout: 8)); plugin.tap()
+        }
+        XCTAssertTrue(web.staticTexts["Managed admin fixture"].firstMatch.waitForExistence(timeout: 20), app.debugDescription)
+        let window = app.windows.firstMatch.frame
+        XCTAssertEqual(web.frame.minY, window.minY, accuracy: 2, "Full page consumes the top container inset in side-rail mode.")
+        XCTAssertEqual(web.frame.maxY, window.maxY, accuracy: 2, "Full page consumes the bottom container inset in side-rail mode.")
+        XCTAssertTrue(app.buttons["Close"].firstMatch.isHittable)
+        XCTAssertTrue(app.buttons["Reload"].firstMatch.isHittable)
+        capture("Synthetic vertical-rail viewport fills both edges")
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(plugin.waitForExistence(timeout: 10))
+        #else
+        throw XCTSkip("Requires a synthetic server and side-rail viewport fixture.")
+        #endif
+    }
+
+    @MainActor
     func testSavedPanelAdminAndExecutorsAuthentication() throws {
         #if targetEnvironment(simulator)
         let app = XCUIApplication()
