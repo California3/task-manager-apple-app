@@ -324,6 +324,22 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.instances[instance]["sample"].test_workers[41] = {
                         "id": 41, "parent_sid": "sample", "worker_sid": child.sid,
                         "title": "Paginated worker", "status": "done", "runner": "sdk"}
+                if instance.endswith("-000000000197"):
+                    import base64
+                    child = Chat("fixture-rich-worker")
+                    child.turns = [
+                        dict(child.turn("assistant", [
+                            {"type": "tool_use", "id": "rich-tool", "name": "Bash", "input": {"command": "echo sample"}},
+                            {"type": "text", "text": "## Worker results\n\n**Verified**"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                "data": base64.b64encode(CHAT_PHOTO_FIXTURE).decode("ascii")}},
+                        ]), uuid="worker-rich-mixed"),
+                        dict(child.turn("assistant", "Long worker report.\n" * 140), uuid="worker-rich-long"),
+                    ]
+                    self.server.instances[instance][child.sid] = child
+                    self.server.instances[instance]["sample"].test_workers[197] = {
+                        "id": 197, "parent_sid": "sample", "worker_sid": child.sid,
+                        "title": "Rich worker", "status": "done", "runner": "sdk"}
                 if instance.endswith("-000000000040"):
                     self.server.instances[instance]["working"].announce_ready = False
                 if instance.endswith("-000000000005"):

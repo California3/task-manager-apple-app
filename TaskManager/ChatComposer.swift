@@ -551,6 +551,10 @@ struct ChatComposer: View {
                 .buttonStyle(.plain)
                 .popover(isPresented: $choosingMode, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 0) {
+                        if let reading = displayedContext {
+                            ComposerContextSummary(reading: reading)
+                            Divider().padding(.horizontal, 10)
+                        }
                         ForEach(ComposerMode.allCases) { option in
                             Button {
                                 mode = option
@@ -629,20 +633,22 @@ struct ChatComposer: View {
         }
         .padding(.horizontal, compact ? 6 : 10)
         .frame(minWidth: 34, minHeight: 29)
-        return capsuleGlass(label, tint: tint)
-            .overlay {
-                Group {
-                    if let context {
-                        ComposerContextRing(reading: context)
-                    } else {
+        // Include the meter in the foreground content of the glass view,
+        // not in a separate layer composited behind the glass rim.
+        return Group {
+            if let context {
+                capsuleGlass(label.overlay { ComposerContextRing(reading: context) }, tint: tint)
+            } else {
+                capsuleGlass(label, tint: tint)
+                    .overlay {
                         Capsule().strokeBorder(tint.opacity(tint == .secondary ? 0.10 : 0.20))
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
             }
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+        }
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
     }
 
     @MainActor private func pollContext(_ source: ContextMeterSource?, debounce: Bool) async {
@@ -655,8 +661,8 @@ struct ChatComposer: View {
                     try Task.checkCancellation()
                     guard source == contextSource else { return }
                     // The server's temporary no-data response is not a new reading.
-                    if let context {
-                        contextReading = ComposerContextReading(context).map { (source, $0) }
+                    if let context, let reading = ComposerContextReading(context) {
+                        contextReading = (source, reading)
                     }
                 } catch TaskManagerAPI.Failure.http(let code) where code == 404 || code == 409 {
                     guard !Task.isCancelled, source == contextSource else { return }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private enum ActivityRows<Item> {
     case loading, ready([Item]), unsupported, failed(String)
@@ -179,6 +180,7 @@ struct MessageForkView: View {
     let route: MessageForkRoute
     let hingeClosed: Bool?
     let onReturnToActivity: (() -> Void)?
+    let onSurfaceChange: (Bool) -> Void
     let onSpawn: () -> Void
     @State private var worker: SessionWorker?
     @State private var prompt = ""
@@ -194,6 +196,13 @@ struct MessageForkView: View {
     @State private var nearBottom = true
     @State private var scrollRequest: ScrollRequest?
     @State private var historyScope: String?
+    @State private var workerEditorFocused = false
+    @State private var workerEditorComposing = false
+    @State private var workerSelection = NSRange(location: 0, length: 0)
+    @State private var workerReplacement: ComposerReplacement?
+    @State private var selectedMessage: SelectableChatMessage?
+    @State private var selectedArtifact: ChatArtifactReference.Item?
+    @State private var useLazyWorkerTranscript = false
 
     private struct ScrollRequest: Equatable {
         let id: String
@@ -213,12 +222,14 @@ struct MessageForkView: View {
     }
 
     init(api: TaskManagerAPI, parent: Conversation, route: MessageForkRoute,
-         hingeClosed: Bool?, onReturnToActivity: (() -> Void)? = nil, onSpawn: @escaping () -> Void) {
+         hingeClosed: Bool?, onReturnToActivity: (() -> Void)? = nil,
+         onSurfaceChange: @escaping (Bool) -> Void = { _ in }, onSpawn: @escaping () -> Void) {
         self.api = api
         self.parent = parent
         self.route = route
         self.hingeClosed = hingeClosed
         self.onReturnToActivity = onReturnToActivity
+        self.onSurfaceChange = onSurfaceChange
         self.onSpawn = onSpawn
         _worker = State(initialValue: route.existingWorker)
         _needsLocalExecutor = State(initialValue: route.existingWorker == nil && !(parent.subagentExecutorPref ?? "").isEmpty)
@@ -234,7 +245,11 @@ struct MessageForkView: View {
             if let worker { workerWorkspace(worker) }
             else { forkSetup }
         }
-        .workspacePaneCanvas(palette.grouped)
+        .workspacePaneCanvas(worker != nil && selectedTab == .chat ? palette.detail : palette.grouped)
+        .onChange(of: worker == nil || selectedTab != .chat, initial: true) { _, grouped in
+            onSurfaceChange(grouped)
+        }
+        .onDisappear { onSurfaceChange(false) }
         .navigationTitle(worker == nil ? route.title : "Subagent")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(onReturnToActivity != nil)
@@ -248,6 +263,18 @@ struct MessageForkView: View {
             }
         }
         .toolbar(.hidden, for: .tabBar)
+        .navigationDestination(item: $selectedMessage) { message in
+            ChatMessageSelectionView(text: message.text, fullMessage: message.fullMessage)
+        }
+        .sheet(item: $selectedArtifact) { artifact in
+            if let sid = localTranscriptSID(for: worker) {
+                NavigationStack {
+                    ArtifactWebView(api: api, sessionID: sid, artifactID: artifact.id)
+                        .navigationTitle(artifact.label)
+                        .toolbar { Button("Done") { selectedArtifact = nil } }
+                }
+            }
+        }
         .confirmationDialog("Terminate this subagent?", isPresented: $confirmsInterruption, titleVisibility: .visible) {
             Button("Terminate", role: .destructive) { Task { await manage(.interrupt) } }
         }
@@ -331,7 +358,10 @@ struct MessageForkView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if selectedTab == .chat { workerComposer(worker) }
         }
-        .onChange(of: selectedTab) { _, _ in composing = false }
+        .onChange(of: selectedTab) { _, _ in
+            composing = false
+            workerEditorFocused = false
+        }
         .refreshable { await refresh(workerID: worker.id) }
     }
 
@@ -458,42 +488,37 @@ struct MessageForkView: View {
     }
 
     private func workerTranscript(_ worker: SessionWorker) -> some View {
-        List {
-            if turns.isEmpty, let preview = worker.promptPreview, !preview.isEmpty {
-                Section("Prompt preview") { ChatMarkdown(source: preview).equatable() }
+        ScrollView {
+            Group {
+                if useLazyWorkerTranscript {
+                    LazyVStack(alignment: .leading, spacing: 0) { workerTranscriptContents(worker) }
+                        .scrollTargetLayout()
+                } else {
+                    VStack(alignment: .leading, spacing: 0) { workerTranscriptContents(worker) }
+                        .scrollTargetLayout()
+                }
             }
-            if turns.isEmpty, let summary = worker.finalSummary, !summary.isEmpty {
-                Section("Result") { ChatMarkdown(source: summary).equatable() }
-            }
-            if let workerError { Text(workerError).font(.footnote).foregroundStyle(.secondary) }
-            if turns.isEmpty, let error = worker.error, !error.isEmpty {
-                Section("Worker error") { Text(error).foregroundStyle(.secondary) }
-            }
-            if history.before != nil {
-                Button("Load earlier messages", systemImage: "arrow.up") { Task { await loadOlder() } }
-                    .accessibilityIdentifier("worker-load-older")
-                    .disabled(fetchingOlder)
-            }
-            ForEach(turns) { turn in
-                workerTranscriptRow(turn)
-                    .id(turn.id)
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
-            Color.clear.frame(height: 1)
-                .id(Self.transcriptEnd)
-                .accessibilityHidden(true)
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets())
-                .listRowBackground(Color.clear)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: 760)
+            .frame(maxWidth: .infinity)
         }
+        .accessibilityIdentifier("worker-chat-history")
+        .modifier(ChatScrollEdgeEffect(showsBottomGlass: false))
+        .scrollBounceBehavior(history.before == nil ? .basedOnSize : .always)
         .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.visibleRect.maxY >= geometry.contentSize.height - 32
+            let end = max(-geometry.contentInsets.top,
+                          geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height)
+            return end - geometry.contentOffset.y <= 24
         } action: { _, isNearBottom in
             nearBottom = isNearBottom
         }
+        .onScrollPhaseChange { _, phase, _ in
+            // Switch to lazy only at rest and when following the tail.
+            if phase == .idle, nearBottom { updateWorkerTranscriptLayout() }
+        }
+        .simultaneousGesture(TapGesture().onEnded { workerEditorFocused = false })
         .overlay(alignment: .bottomTrailing) {
-            if worker != nil, !turns.isEmpty, !nearBottom {
+            if !turns.isEmpty, !nearBottom {
                 Button("Jump to latest", systemImage: "arrow.down") { scrollToLatest() }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.borderless)
@@ -506,8 +531,57 @@ struct MessageForkView: View {
             }
         }
         .scrollDismissesKeyboard(.interactively)
-        .widePageRail(.reading)
-        .workspacePaneCanvas(palette.grouped)
+    }
+
+    @ViewBuilder private func workerTranscriptContents(_ worker: SessionWorker) -> some View {
+        if turns.isEmpty, let preview = worker.promptPreview, !preview.isEmpty {
+            ChatBubble(turn: ChatEvent(id: "worker-prompt", uuid: nil, timestamp: "", role: "user", text: preview),
+                       pinned: false, highlighted: false)
+                .padding(.top, 16)
+        }
+        if turns.isEmpty, let summary = worker.finalSummary, !summary.isEmpty {
+            ChatBubble(turn: ChatEvent(id: "worker-result", uuid: nil, timestamp: "", role: "assistant", text: summary),
+                       pinned: false, highlighted: false,
+                       openFullMessage: { openWorkerMessage("worker-result", source: $0) })
+                .padding(.top, 16)
+        }
+        if let workerError {
+            WorkspaceStatusNotice(workerError, icon: "exclamationmark.circle").padding(.top, 12)
+        }
+        if turns.isEmpty, let error = worker.error, !error.isEmpty {
+            WorkspaceStatusNotice(error, icon: "exclamationmark.circle").padding(.top, 12)
+        }
+        if history.before != nil {
+            Button("Load earlier messages", systemImage: "arrow.up") { Task { await loadOlder() } }
+                .buttonStyle(.borderless)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .accessibilityIdentifier("worker-load-older")
+                .disabled(fetchingOlder)
+        }
+        ForEach(turns) { turn in
+            workerTranscriptRow(turn)
+                .padding(.top, ChatTranscriptMessage<EmptyView>.spacing(before: turn,
+                                    preceding: history.precedingTurn(before: turn.id)))
+                .id(turn.id)
+        }
+        Color.clear.frame(height: 17)
+            .id(Self.transcriptEnd)
+            .accessibilityHidden(true)
+    }
+
+    private func updateWorkerTranscriptLayout() {
+        guard !useLazyWorkerTranscript else { return }
+        var budget = 96_000
+        var parts = 240
+        if turns.count > 120 || turns.contains(where: { turn in
+            budget -= turn.text.utf8.count
+            parts -= turn.assistantParts.count
+            return budget < 0 || parts < 0 || !turn.photos.isEmpty || turn.text.contains("./uploads/")
+        }) {
+            useLazyWorkerTranscript = true
+            scrollToLatest()
+        }
     }
 
     @ViewBuilder private func workerComposer(_ worker: SessionWorker) -> some View {
@@ -515,80 +589,95 @@ struct MessageForkView: View {
         if worker.acceptsFollowUp || canRedirect || messageError != nil {
             VStack(alignment: .leading, spacing: 6) {
                 if let messageError {
-                    Label(messageError, systemImage: "exclamationmark.circle")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                    WorkspaceStatusNotice(messageError, icon: "exclamationmark.circle")
                 }
                 if worker.acceptsFollowUp || canRedirect {
-                    HStack(alignment: .bottom, spacing: 4) {
-                        TextField(worker.acceptsFollowUp ? "Message this subagent" : "Draft a redirect",
-                                  text: $prompt, axis: .vertical)
-                            .lineLimit(1...4)
-                            .focused($composing)
-                            .frame(minHeight: 44, alignment: .center)
-                            .padding(.leading, 14)
-                            .accessibilityIdentifier("message-fork-prompt")
-                        if posting {
-                            ProgressView()
-                                .frame(width: 44, height: 44)
-                                .accessibilityLabel("Sending")
-                        } else if worker.acceptsFollowUp {
-                            Button {
-                                Task { await sendPrompt() }
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(readyToSend ? Color.white : Color.secondary)
-                                    .frame(width: 31, height: 31)
-                                    .background(readyToSend ? Color.accentColor : Color.secondary.opacity(0.10), in: Circle())
-                                    .frame(width: 44, height: 44)
-                                    .contentShape(Rectangle())
+                    VStack(alignment: .leading, spacing: 2) {
+                        ComposerTextView(text: $prompt, selection: $workerSelection,
+                                         focused: $workerEditorFocused, composing: $workerEditorComposing,
+                                         replacement: workerReplacement, confirmedSend: nil, choices: false,
+                                         accessibilityTitle: worker.acceptsFollowUp ? "Message this subagent" : "Draft a redirect",
+                                         accessibilityID: "message-fork-prompt",
+                                         hardwareSubmit: {
+                                             guard readyToSend, !workerEditorComposing else { return }
+                                             Task { await sendPrompt() }
+                                         }, handle: { _ in })
+                            .overlay(alignment: .topLeading) {
+                                if prompt.isEmpty {
+                                    Text(worker.acceptsFollowUp ? "Message this subagent…" : "Draft a redirect…")
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .padding(.top, 10)
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Send follow-up")
-                            .accessibilityIdentifier("message-fork-send")
-                            .disabled(!readyToSend)
+                            .padding(.horizontal, 12)
+                        HStack(spacing: 1) {
+                            if !worker.acceptsFollowUp && canRedirect {
+                                Text("Use Info → Redirect using draft")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.leading, 8)
+                            }
+                            Spacer(minLength: 4)
+                            if posting {
+                                ProgressView().frame(width: 44, height: 44)
+                                    .accessibilityLabel("Sending")
+                            } else if worker.acceptsFollowUp {
+                                Button {
+                                    Task { await sendPrompt() }
+                                } label: {
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(readyToSend ? Color.white : Color.secondary)
+                                        .frame(width: 31, height: 31)
+                                        .background(readyToSend ? Color.accentColor : Color.secondary.opacity(0.10), in: Circle())
+                                        .frame(width: 44, height: 44)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Send follow-up")
+                                .accessibilityIdentifier("message-fork-send")
+                                .disabled(!readyToSend || workerEditorComposing)
+                            }
                         }
+                        .padding(.horizontal, 4)
                     }
-                    .padding(4)
+                    .padding(.vertical, 2)
                     .background { ChatComposerSurface() }
-                    if !worker.acceptsFollowUp && canRedirect {
-                        Text("Use Info → Redirect using draft to steer this running subagent.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 8)
-                    }
                 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
-            .padding(.bottom, composing && !ProcessInfo.processInfo.isiOSAppOnMac ? 6 : 12)
+            .padding(.bottom, workerEditorFocused && !ProcessInfo.processInfo.isiOSAppOnMac ? 8 : 12)
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity)
         }
     }
 
-    @ViewBuilder private func workerTranscriptRow(_ turn: ChatEvent) -> some View {
-        if turn.hasToolCalls || turn.hasThinking {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(turn.assistantParts.enumerated()), id: \.offset) { _, part in
-                    switch part {
-                    case .tool(let call):
-                        workerTool(call)
-                    case .thinking(let text):
-                        ChatThinkingRecord(text: text)
-                    case .text(let text):
-                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            ChatBubble(turn: ChatEvent(id: turn.id, uuid: turn.uuid, timestamp: turn.timestamp,
-                                                       role: turn.role, text: text, model: turn.model),
-                                       pinned: false, highlighted: false)
-                        }
+    private func openWorkerMessage(_ id: String, source: String) {
+        workerEditorFocused = false
+        selectedMessage = SelectableChatMessage(id: id, text: source, fullMessage: true)
+    }
+
+    private func workerTranscriptRow(_ turn: ChatEvent) -> some View {
+        let sid = localTranscriptSID(for: worker)
+        return ChatTranscriptMessage(turn: turn, pinned: false, highlighted: false,
+                                     artifactSessionID: sid, openArtifact: { selectedArtifact = $0 },
+                                     openFullMessage: { openWorkerMessage(turn.id, source: $0) },
+                                     imageAPI: api, imageSessionID: sid, tool: workerTool)
+            .contextMenu {
+                let text = turn.messageActionText
+                if !text.isEmpty {
+                    Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+                    Button("Select text", systemImage: "text.cursor") {
+                        workerEditorFocused = false
+                        selectedMessage = SelectableChatMessage(id: turn.id, text: text)
                     }
                 }
             }
-        } else {
-            ChatBubble(turn: turn, pinned: false, highlighted: false)
-        }
+            .accessibilityIdentifier("worker-transcript-turn-" + turn.id)
     }
 
     @ViewBuilder private func workerTool(_ call: ChatToolCall) -> some View {
@@ -625,6 +714,7 @@ struct MessageForkView: View {
         mutation = UUID()
         posting = true
         composing = false
+        workerEditorFocused = false
         messageError = nil
         defer { posting = false }
         do {
@@ -635,7 +725,11 @@ struct MessageForkView: View {
                 worker = try await api.spawnMessageFork(parent.id, through: route.messageID, prompt: text, ask: route.mode == .ask)
                 onSpawn()
             }
-            if prompt.trimmingCharacters(in: .whitespacesAndNewlines) == text { prompt = "" }
+            if prompt.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                prompt = ""
+                workerSelection = NSRange(location: 0, length: 0)
+                workerReplacement = ComposerReplacement(text: "", selection: workerSelection)
+            }
             scrollToLatest()
         } catch TaskManagerAPI.Failure.messageForkRequiresLocalExecutor {
             needsLocalExecutor = true
@@ -667,6 +761,8 @@ struct MessageForkView: View {
                                                      text: action == .redirect ? text : nil)
             if action == .redirect && prompt.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                 prompt = ""
+                workerSelection = NSRange(location: 0, length: 0)
+                workerReplacement = ComposerReplacement(text: "", selection: workerSelection)
             }
             onSpawn()
         } catch { messageError = error.localizedDescription }
@@ -720,6 +816,7 @@ struct MessageForkView: View {
                 if historyScope != sid {
                     historyScope = sid
                     history = ConversationHistory()
+                    useLazyWorkerTranscript = false
                 }
                 let first = try await api.history(sid)
                 let page = history.loaded ? first : try await first.throughVisibleRow { try await api.history(sid, before: $0) }
@@ -730,6 +827,7 @@ struct MessageForkView: View {
                 let oldTail = history.turns.last
                 let wasFollowing = nearBottom && !fetchingOlder
                 history.receiveLatest(page)
+                if initial { updateWorkerTranscriptLayout() }
                 if !history.turns.isEmpty, initial || (wasFollowing && history.turns.last != oldTail) {
                     scrollToLatest()
                 }

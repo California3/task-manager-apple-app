@@ -717,7 +717,8 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testInspectSessionActivity() throws {
-        let app = try openChat(fixture: "00000000-0000-4000-8000-000000000096", needsLive: false)
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000096", needsLive: false)
         let workers = app.buttons["composer-workers"]
         waitUntil("Older servers can derive Native and Background counts from the activity endpoints.") {
             workers.exists && badgeCount(of: workers) == 2
@@ -756,6 +757,9 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(app.windows.firstMatch.frame.maxY - send.frame.maxY, 12)
         XCTAssertEqual(send.frame.width, 44, accuracy: 1)
         capture("Subagent composer with matching surface")
+        XCTAssertTrue(app.scrollViews["worker-chat-history"].exists)
+        prompt.tap()
+        prompt.typeText("Unsent worker draft")
         tabs.buttons["Model"].tap()
         XCTAssertTrue(app.descendants(matching: .any)["worker-current-model"].firstMatch.waitForExistence(timeout: 12))
         XCTAssertFalse(send.exists)
@@ -763,6 +767,8 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Worker"].waitForExistence(timeout: 8))
         tabs.buttons["Chat"].tap()
         XCTAssertTrue(app.staticTexts["Two notes reviewed"].waitForExistence(timeout: 8))
+        waitForValue("Unsent worker draft", in: prompt)
+        XCTAssertTrue(send.isEnabled)
         backToActivity()
         openRow("Index sample notes")
         let log = app.staticTexts["Indexed two notes"]
@@ -1247,6 +1253,9 @@ final class WorkspaceFlowTests: XCTestCase {
         capture("Context progress on the native Agent pill")
         mode.tap()
         XCTAssertTrue(app.buttons["Plan"].firstMatch.waitForExistence(timeout: 8), "The mode picker remains usable.")
+        let context = app.descendants(matching: .any)["composer-context-summary"].firstMatch
+        XCTAssertTrue(context.waitForExistence(timeout: 5), "Context details are available directly in the mode picker.")
+        capture("Context token usage and mode picker")
     }
 
     @MainActor
@@ -1516,6 +1525,30 @@ final class WorkspaceFlowTests: XCTestCase {
         let (data, _) = try await URLSession.shared.data(for: request)
         let state = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         XCTAssertEqual(state?["count"] as? Int, 0, "Opening or scrolling the child must not start its stream.")
+    }
+
+    @MainActor
+    func testSubagentChatUsesMainRichMessageRenderer() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000197", needsLive: false)
+        let workers = app.buttons["composer-workers"]
+        XCTAssertTrue(workers.waitForExistence(timeout: 10))
+        workers.tap()
+        let worker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Rich worker")).firstMatch
+        XCTAssertTrue(worker.waitForExistence(timeout: 10))
+        worker.tap()
+        let read = app.buttons["chat-read-full-message"].firstMatch
+        XCTAssertTrue(read.waitForExistence(timeout: 12))
+        read.tap()
+        XCTAssertTrue(app.navigationBars["Full message"].waitForExistence(timeout: 8))
+        let back = app.navigationBars["Full message"].buttons.firstMatch
+        back.tap()
+        XCTAssertTrue(app.buttons["chat-read-full-message"].waitForExistence(timeout: 8))
+        let photo = app.buttons["chat-photo"].firstMatch
+        for _ in 0..<6 where !photo.isHittable { app.scrollViews["worker-chat-history"].swipeDown(velocity: .slow) }
+        XCTAssertTrue(photo.isHittable, "Mixed tool/text/image turns retain their image.")
+        XCTAssertTrue(app.staticTexts["Worker results"].exists)
+        capture("Subagent shared rich transcript")
     }
 
     @MainActor

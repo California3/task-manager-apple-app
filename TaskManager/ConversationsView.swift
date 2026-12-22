@@ -1381,7 +1381,7 @@ private struct BottomAnchoredChatLayout: Layout {
     }
 }
 
-private struct ChatScrollEdgeEffect: ViewModifier {
+struct ChatScrollEdgeEffect: ViewModifier {
     let showsBottomGlass: Bool
 
     func body(content: Content) -> some View {
@@ -1835,10 +1835,7 @@ private struct TranscriptView: View {
     }
 
     private func transcriptSpacing(before turn: ChatEvent) -> CGFloat {
-        guard turn.hasToolCalls, !turn.hasText,
-              let preceding = history.precedingTurn(before: turn.id),
-              preceding.hasToolCalls, !preceding.hasText else { return 16 }
-        return 4
+        ChatTranscriptMessage<EmptyView>.spacing(before: turn, preceding: history.precedingTurn(before: turn.id))
     }
 
     private var orphanedChatPermissions: [ChatPermissionRequest] {
@@ -2015,60 +2012,30 @@ private struct TranscriptView: View {
             let turn = row.turn
             // Each server turn occupies exactly one layout slot,
             // even when its tool/thinking/text presentation changes.
-            VStack(alignment: .leading, spacing: 0) {
-                if turn.hasToolCalls || turn.hasThinking {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(turn.assistantParts.enumerated()), id: \.offset) { _, part in
-                            switch part {
-                            case .tool(let call):
-                                permissionOrTool(call)
-                            case .thinking(let text):
-                                ChatThinkingRecord(text: text)
-                            case .text(let text):
-                                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    ChatBubble(
-                                        turn: ChatEvent(id: turn.id, uuid: turn.uuid,
-                                                        timestamp: turn.timestamp, role: turn.role, text: text,
-                                                        model: turn.model),
-                                        pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
-                                        openFullMessage: { source in readFullMessage(turn.id, source: source) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    ChatBubble(
-                        turn: turn, pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
-                        streaming: row.streaming, keepMetadataHeight: row.id != turn.id,
-                        retry: {
-                            guard turn.isLocalEcho, let clientID = turn.clientID else { return }
-                            Task { await retrySend(clientID: clientID, text: turn.text) }
-                        },
-                        editInComposer: {
-                            guard turn.isLocalEcho, let clientID = turn.clientID else { return }
-                            history.removeLocal(clientID)
-                            let recovered = ComposerMode.decode(turn.text)
-                            if draft.isEmpty && draftFiles.isEmpty && canChooseMode { composerMode = recovered.mode }
-                            restoreDraft(draft.isEmpty ? recovered.text : recovered.text + "\n\n" + draft)
-                            composerFocused = true
-                        },
-                        artifactSessionID: conversation.id,
-                        openArtifact: { artifact in
-                            inlineArtifactReference = artifact
-                            showConversationPanel(.artifactReference)
-                        },
-                        openFullMessage: { source in readFullMessage(turn.id, source: source) },
-                        imageAPI: api, imageSessionID: conversation.id
-                    )
-                }
-                if (turn.hasToolCalls || turn.hasThinking), !turn.photos.isEmpty {
-                    ChatBubble(turn: ChatEvent(id: turn.id, uuid: turn.uuid, timestamp: turn.timestamp,
-                                               role: turn.role, text: "", model: turn.model, photos: turn.photos),
-                               pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
-                               imageAPI: api, imageSessionID: conversation.id)
-                }
-            }
+            ChatTranscriptMessage(
+                turn: turn, pinned: pins.ids.contains(turn.id), highlighted: focusedMessage == turn.id,
+                streaming: row.streaming, keepMetadataHeight: row.id != turn.id,
+                retry: {
+                    guard turn.isLocalEcho, let clientID = turn.clientID else { return }
+                    Task { await retrySend(clientID: clientID, text: turn.text) }
+                },
+                editInComposer: {
+                    guard turn.isLocalEcho, let clientID = turn.clientID else { return }
+                    history.removeLocal(clientID)
+                    let recovered = ComposerMode.decode(turn.text)
+                    if draft.isEmpty && draftFiles.isEmpty && canChooseMode { composerMode = recovered.mode }
+                    restoreDraft(draft.isEmpty ? recovered.text : recovered.text + "\n\n" + draft)
+                    composerFocused = true
+                },
+                artifactSessionID: conversation.id,
+                openArtifact: { artifact in
+                    inlineArtifactReference = artifact
+                    showConversationPanel(.artifactReference)
+                },
+                openFullMessage: { source in readFullMessage(turn.id, source: source) },
+                imageAPI: api, imageSessionID: conversation.id,
+                tool: permissionOrTool
+            )
             .contextMenu {
                 if let uuid = turn.uuid, !uuid.isEmpty, !turn.isLocalEcho {
                     messageActions(turn, uuid: uuid)
@@ -2607,7 +2574,8 @@ private struct TranscriptView: View {
         }
         .navigationDestination(item: $messageFork) { route in
             MessageForkView(api: api, parent: conversation, route: route, hingeClosed: duoHingeClosed,
-                            onReturnToActivity: route.existingWorker == nil ? nil : returnToSessionActivity) {
+                            onReturnToActivity: route.existingWorker == nil ? nil : returnToSessionActivity,
+                            onSurfaceChange: onDetailSurface) {
                 Task { await refreshComposerCapsules() }
             }
         }

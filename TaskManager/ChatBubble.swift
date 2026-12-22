@@ -2,6 +2,66 @@ import SwiftUI
 import UIKit
 import ImageIO
 
+/// The same turn renderer is used by the main session and the subagent page.
+/// The caller owns all mutations and the tool permission policy.
+struct ChatTranscriptMessage<Tool: View>: View {
+    let turn: ChatEvent
+    let pinned: Bool
+    let highlighted: Bool
+    var streaming = false
+    var keepMetadataHeight = false
+    var retry: (() -> Void)? = nil
+    var editInComposer: (() -> Void)? = nil
+    var artifactSessionID: String? = nil
+    var openArtifact: ((ChatArtifactReference.Item) -> Void)? = nil
+    var openFullMessage: ((String) -> Void)? = nil
+    var imageAPI: TaskManagerAPI? = nil
+    var imageSessionID: String? = nil
+    let tool: (ChatToolCall) -> Tool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if turn.hasToolCalls || turn.hasThinking {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(turn.assistantParts.enumerated()), id: \.offset) { _, part in
+                        switch part {
+                        case .tool(let call): tool(call)
+                        case .thinking(let text): ChatThinkingRecord(text: text)
+                        case .text(let text):
+                            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                ChatBubble(turn: ChatEvent(id: turn.id, uuid: turn.uuid, timestamp: turn.timestamp,
+                                                           role: turn.role, text: text, model: turn.model),
+                                           pinned: pinned, highlighted: highlighted,
+                                           openFullMessage: openFullMessage,
+                                           imageAPI: imageAPI, imageSessionID: imageSessionID)
+                            }
+                        }
+                    }
+                }
+                if !turn.photos.isEmpty {
+                    ChatBubble(turn: ChatEvent(id: turn.id, uuid: turn.uuid, timestamp: turn.timestamp,
+                                               role: turn.role, text: "", model: turn.model, photos: turn.photos),
+                               pinned: pinned, highlighted: highlighted,
+                               imageAPI: imageAPI, imageSessionID: imageSessionID)
+                }
+            } else {
+                ChatBubble(turn: turn, pinned: pinned, highlighted: highlighted,
+                           streaming: streaming, keepMetadataHeight: keepMetadataHeight,
+                           retry: retry, editInComposer: editInComposer,
+                           artifactSessionID: artifactSessionID, openArtifact: openArtifact,
+                           openFullMessage: openFullMessage, imageAPI: imageAPI,
+                           imageSessionID: imageSessionID)
+            }
+        }
+    }
+
+    static func spacing(before turn: ChatEvent, preceding: ChatEvent?) -> CGFloat {
+        guard turn.hasToolCalls, !turn.hasText,
+              let preceding, preceding.hasToolCalls, !preceding.hasText else { return 16 }
+        return 4
+    }
+}
+
 struct ChatBubble: View {
     let turn: ChatEvent
     let pinned: Bool
