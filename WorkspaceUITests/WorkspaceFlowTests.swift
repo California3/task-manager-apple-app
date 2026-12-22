@@ -3671,6 +3671,11 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(restingGap, 14,
                                     "The resting input hugs neither the iPad window edge nor the home indicator.")
+        let initialWindow = window.frame
+        let initialSend = send.frame
+        let initialEditor = editor.frame
+        let history = app.scrollViews["chat-history"]
+        let initialHistory = history.frame
         capture("iPad landscape composer with bottom gutter")
         for pass in 1...2 {
             editor.tap()
@@ -3680,13 +3685,27 @@ final class WorkspaceFlowTests: XCTestCase {
                               "The composer moves up with the system keyboard and its accessory row.")
             let hide = keyboard.buttons["Hide keyboard"].firstMatch
             XCTAssertTrue(hide.waitForExistence(timeout: 8))
+            let openKeyboard = keyboard.frame
+            let openSend = send.frame
             hide.tap()
             XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
-            waitUntil("Dismissing the keyboard restores the resting bottom margin (pass \(pass)).") {
-                abs(bottomGap() - restingGap) <= 2
+
+            // This remains the original 2 pt / 12 second gate. Report the
+            // measured frames in the first assertion so Cloud's issue view
+            // is useful even if the XCResult attachment cannot be opened.
+            let deadline = Date.now.addingTimeInterval(12)
+            while abs(bottomGap() - restingGap) > 2, Date.now < deadline {
+                RunLoop.current.run(until: Date.now.addingTimeInterval(0.15))
             }
-            XCTAssertEqual(bottomGap(), restingGap, accuracy: 2,
-                           "Pass \(pass): window \(window.frame), send button \(send.frame)")
+            let finalWindow = window.frame
+            let finalSend = send.frame
+            let finalEditor = editor.frame
+            let finalHistory = history.frame
+            let actualGap = finalWindow.maxY - finalSend.maxY
+            let summary = "Gutter: \(restingGap) → \(actualGap) pt (pass \(pass)); "
+                + "window \(initialWindow) → \(finalWindow); send \(initialSend) → \(openSend) → \(finalSend); "
+                + "editor \(initialEditor) → \(finalEditor); history \(initialHistory) → \(finalHistory); keyboard \(openKeyboard)"
+            XCTAssertEqual(actualGap, restingGap, accuracy: 2, summary)
         }
     }
 
