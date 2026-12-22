@@ -26,7 +26,8 @@ final class WorkspaceFlowTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         if !login { app.launchEnvironment["TM_UI_FIXTURE"] = fixture }
-        if let port = fixturePort ?? ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init) {
+        let resolvedPort = fixturePort ?? ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init)
+        if let port = resolvedPort {
             app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
         }
         if !login, ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
@@ -60,9 +61,17 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(address.waitForExistence(timeout: 8))
         address.tap()
         let fixturePath = includeSyntheticToken ? "test-relaunch-" : "test-relaunch-no-token-"
-        address.typeText("https://127.0.0.1:18443/" + fixturePath + UUID().uuidString.prefix(8).lowercased())
+        address.typeText("https://127.0.0.1:\(resolvedPort ?? 18443)/" + fixturePath + UUID().uuidString.prefix(8).lowercased())
         if includeSyntheticToken {
             let token = app.secureTextFields["Optional access token"]
+            if !token.exists {
+                let auth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Authentication")).firstMatch
+                if !auth.isHittable { app.swipeUp() }
+                XCTAssertTrue(auth.waitForExistence(timeout: 8))
+                auth.tap()
+            }
+            XCTAssertTrue(token.waitForExistence(timeout: 8))
+            if !token.isHittable { app.swipeUp() }
             token.tap()
             token.typeText("simulator-only")
         }
@@ -142,6 +151,63 @@ final class WorkspaceFlowTests: XCTestCase {
         let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", expected), object: element)
         XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 12), .completed,
                        "Expected \(expected), read \(String(describing: element.value))", file: file, line: line)
+    }
+
+    @MainActor
+    func testConnectionFormRestoresSavedHTTPSAddress() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires a local simulator fixture.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launch()
+        let address = app.textFields["Server URL"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        let connect = app.buttons["Connect"]
+        let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] ?? "18443"
+        let fixture = "https://127.0.0.1:\(port)/test-relaunch-no-token-" + UUID().uuidString.prefix(8).lowercased()
+        address.tap()
+        address.typeText(fixture)
+        waitForValue(fixture, in: address)
+        if !connect.isHittable { app.swipeUp() }
+        connect.tap()
+        XCTAssertTrue(address.waitForNonExistence(timeout: 12), "A successful health check must open the workspace.")
+        app.terminate()
+        app.launch()
+        let saved = app.buttons["Saved servers"]
+        XCTAssertTrue(saved.waitForExistence(timeout: 8))
+        // SwiftUI's Form exposes both the row and its nested native Menu.
+        saved.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.5)).tap()
+        let profile = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ OR label CONTAINS %@", "saved-server:" + fixture, fixture
+        )).firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        profile.tap()
+        waitForValue(fixture, in: address)
+        XCTAssertFalse(app.secureTextFields["Optional access token"].exists)
+        capture("Saved HTTPS server selected")
+        #endif
+    }
+
+    @MainActor
+    func testConnectionFormPreservesAddressAfterValidationError() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launch()
+        let address = app.textFields["Server URL"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        let connect = app.buttons["Connect"]
+        XCTAssertFalse(connect.isEnabled)
+        XCTAssertFalse(app.secureTextFields["Optional access token"].exists)
+        address.tap()
+        let invalid = "ftp://127.0.0.1"
+        address.typeText(invalid)
+        if !connect.isHittable { app.swipeUp() }
+        connect.tap()
+        let error = app.descendants(matching: .any)["server-connection-error"].firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout: 8))
+        waitForValue(invalid, in: address)
+        XCTAssertTrue(connect.isEnabled)
     }
 
     @MainActor

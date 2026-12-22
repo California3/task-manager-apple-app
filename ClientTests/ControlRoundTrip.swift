@@ -14,6 +14,18 @@ struct ControlRoundTrip {
         let blue = TaskManagerAPI(baseURL: root.appendingPathComponent("blue"), token: "simulator-blue")
         try await red.checkConnection()
         try await blue.checkConnection()
+        // /bounce answers every GET with 302. The client must surface the status
+        // instead of following so the Authorization header never leaves the typed origin.
+        let bounce = TaskManagerAPI(baseURL: root.appendingPathComponent("bounce"), token: "simulator-only")
+        do {
+            try await bounce.checkConnection()
+            throw TestFailure.mismatch("redirect was followed")
+        } catch TaskManagerAPI.Failure.http(let status) {
+            try require((300..<400).contains(status), "bounce status \(status)")
+        }
+        try require(TaskManagerAPI.Failure.http(302).errorDescription?.contains("Redirects are not followed") == true,
+                    "redirect surface explains no-follow")
+        print("PASS redirect surface: 302 raised instead of followed")
         let sid = "sample"
         func trigger(_ text: String) throws -> SlashTrigger {
             guard let match = SlashTrigger(text, selection: NSRange(location: text.utf16.count, length: 0)) else {

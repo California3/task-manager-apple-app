@@ -4,7 +4,20 @@ A native SwiftUI client for talking to agents on a Task Manager server. On iPhon
 
 In a chat, open **Conversation actions → Session information** to choose a model, select a supported 1M context window, inspect token and cost breakdowns, or request compact. Controls follow the selected runner’s advertised capabilities.
 
-Open `TaskManager.xcodeproj` on a Mac in Xcode 27.1 and select the **TaskManager** scheme. The build uses the iOS 27.1 SDK and supports deployment to iOS 18 or later. Use a reachable HTTPS backend such as `https://example.invalid` (replace this placeholder). Credentials are stored in Keychain per server. **Open Demo Workspace** opens an in-memory task and todo demo.
+Open `TaskManager.xcodeproj` on a Mac in Xcode 27.3 and select the **TaskManager** scheme. The build uses the iOS 27.3 SDK and supports deployment to iOS 18 or later. Enter a reachable backend address in Settings — `http://` and `https://` (IP or hostname) are both accepted. Plaintext HTTP shows a non-blocking warning. HTTPS certificate chain and hostname are always verified by the app (`SecTrustEvaluateWithError`), redirects are never followed, and the credential is attached only to the exact same origin (scheme + host + port) you typed — never downgraded to HTTP or forwarded to another host. Credentials are stored in Keychain per server. **Open Demo Workspace** opens an in-memory task and todo demo.
+
+**Transport policy.** The app ships **no App Transport Security relaxation** — no `NSAllowsArbitraryLoads`. The two schemes take deliberately different transports:
+
+- **`https://`** goes through URLSession under the full system ATS policy, plus explicit `SecTrustEvaluateWithError` trust evaluation in the session delegate (chain + hostname), refused redirects, and same-origin credential scoping in `makeRequest`. This is not a claim that ATS is "equivalent" — system ATS remains fully in force and the app adds checks on top of it.
+- **`http://`** goes through a dedicated raw-TCP HTTP/1.1 engine (`PlainTextTransport` on Network.framework) that never touches URLSession, so ATS never applies and does not need to be relaxed. Requests are built by the same `makeRequest` URLComponents path as everything else, so the typed **path prefix is preserved** and the credential only ever goes to the typed origin. The engine follows no redirects (a 3xx surfaces as an error), bounds every connect/send/receive with a timeout, treats EOF before a complete body as an error rather than a partial result, and de-frames HTTP bodies (Content-Length, chunked, read-until-EOF) before handing out complete UTF-8 lines — multibyte text split across TCP segments is reassembled, never truncated. It is the only path with no transport security, which is exactly what the Settings warning tells the user before they connect. Local `http://127.0.0.1` fixtures additionally work under `NSAllowsLocalNetworking` (loopback only, also no arbitrary-host relaxation).
+
+See [device and API acceptance](ACCEPTANCE.md) for the evidence checklist.
+
+A send shows your own bubble immediately, streams partial replies as a transient preview in the same conversation, and keeps exactly one row per turn when the formal message lands. A dropped live feed reconnects on its own (2/4/8/16/30 s backoff) and catches the history up; a failed send offers Retry and Edit. The synthetic latency fixtures behind these checks live in `ClientTests/chat_host.py` (`latency-echo`, `latency-fail-once`, `latency-fail-always`, `latency-drop`, `/bounce`); `python3 ClientTests/test_chat_host_latency.py` self-checks them without a Swift toolchain.
+
+Chat titles stay visible while you scroll. Loading earlier messages preserves the visible reading position; live replies only follow automatically when you are already following the end. Within the current group or filter, the conversation list uses the desktop categories Attending, Working, Watching, Finished, Idle, and Ended. The open chat updates from its live feed, and the foreground list refreshes in the background. Finished means completed work not yet seen, and is remembered locally per backend.
+
+Supported task notices render as native cards. Tool calls appear in order as collapsed read-only records, with results matched by call ID. Open a record to inspect the input and textual output; it never executes the recorded command. Queued messages appear under the queue badge, send in order when the server is ready, and can be recovered from the end of the queue for editing or cleared with confirmation.
 
 ## Client checks
 
@@ -12,7 +25,7 @@ Run `scripts/check-client.sh` from a fresh checkout with Swift 6.2 or later on L
 
 On Linux, `scripts/check-controls.sh` runs the Swift API client against two synthetic HTTPS profiles with overlapping session IDs. It uses Python 3, OpenSSL, curl and a private mount namespace (util-linux with unprivileged user namespaces and the Debian-style CA bundle path). Its short-lived CA is trusted only by that test process tree.
 
-On a Mac with Xcode 27.1 selected, install compatible simulator runtimes for a standard iPhone 17 and iPhone Duo. Run `scripts/check-iphone.sh` to compile the unsigned device target and exercise the HTTPS chat, session controls and task/todo flows on both simulators. The optional GitHub Actions workflow runs only on explicit manual dispatch. It uses a standard GitHub macOS runner and requires Xcode 27.1 on that image. See [device acceptance](ACCEPTANCE.md) for the interactive checks.
+On a Mac with Xcode 27.3 selected, install compatible simulator runtimes for a standard iPhone 17 and iPhone Duo. Run `scripts/check-iphone.sh` to compile the unsigned device target and exercise the HTTPS chat, session controls and task/todo flows on both simulators. The optional GitHub Actions workflow runs only on explicit manual dispatch. It uses a standard GitHub macOS runner and requires Xcode 27.3 on that image. See [device acceptance](ACCEPTANCE.md) for the interactive checks.
 
 ## Install on your iPhone
 

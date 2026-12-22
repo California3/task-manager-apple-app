@@ -46,6 +46,17 @@ struct SessionRequests {
     }
 
     static func main() async throws {
+        let recorded = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"assistant","timestamp":"2026-12-16T08:14:00.000Z","model":"fallback","message":{"model":"test/claude-opus-4-5-20251101","content":"Original"}} "#.utf8))
+        precondition(recorded.displayModel == "claude-opus-4-5")
+        precondition(recorded.messageDate == Date(timeIntervalSince1970: 1797408840))
+        let unrecorded = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"assistant","timestamp":1797408840000,"message":{"model":"<synthetic>","content":"Legacy"}} "#.utf8))
+        precondition(unrecorded.displayModel == nil && unrecorded.messageDate == recorded.messageDate)
+        let outgoing = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"user","model":"must-not-display","message":{"content":"User text"}} "#.utf8))
+        precondition(outgoing.displayModel == nil && outgoing.messageDate == nil)
+        print("PASS transcript uses recorded models and accepts ISO and epoch timestamps")
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Interceptor.self]
         let transport = URLSession(configuration: config)
@@ -53,13 +64,145 @@ struct SessionRequests {
         let root = try TaskManagerAPI.serverURL("https://example.invalid/work/")
         let secret = UUID().uuidString
         let api = TaskManagerAPI(baseURL: root, token: secret, transport: transport)
+        Interceptor.pending.append { req in
+            let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            try check(req.url?.path == "/work/api/claudes/search" && req.httpMethod == "GET" &&
+                      query.contains(URLQueryItem(name: "q", value: "检查 & notes")) &&
+                      query.contains(URLQueryItem(name: "limit", value: "50")) &&
+                      req.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret,
+                      "Native search reuses the authenticated read-only Web endpoint")
+            return (200, Data(#"{"results":[{"sid":"paused","event_uuid":"history-1","snippet":"检查 & notes","role":"assistant"},{"sid":"paused","event_uuid":"history-1"},{"sid":"paused","event_uuid":null}],"session_results":[]}"#.utf8))
+        }
+        let searchHits = try await api.searchMessages("  检查 & notes  ")
+        try check(searchHits.count == 1 && searchHits.first?.id.eventID == "history-1" &&
+                  searchHits.first?.sessionID == "paused" && searchHits.first?.snippet == "检查 & notes",
+                  "Search preserves stable message identity and discards duplicate/non-navigable hits")
+        let tooShort = try await api.searchMessages("a ")
+        try check(tooShort.isEmpty && Interceptor.pending.isEmpty, "Short queries stay local")
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET" && req.url?.path == "/work/api/todos/settings", "Read Todo concurrency")
+            return (200, Data(#"{"max_concurrent":2,"timer_enabled":true}"#.utf8))
+        }
+        let limitBefore = try await api.todoConcurrency()
+        let inlinePhoto = Data(#"{"type":"assistant","message":{"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}"#.utf8)
+        let photoEvent = try JSONDecoder().decode(ChatEvent.self, from: inlinePhoto)
+        try check(photoEvent.visible && !photoEvent.hasText && photoEvent.photos == [.inline("AA==")],
+                  "Image-only transcript events remain visible")
+        let referenceLines = ["caption", "`./uploads/picture.png`", "`./uploads/file.txt`",
+                              "```", "`./uploads/example.png`", "```"]
+        let photoRefs = ChatPhoto.attachments(in: referenceLines.joined(separator: "\n"))
+        try check(photoRefs.photos == [.workspace("./uploads/picture.png")] &&
+                  photoRefs.text.contains("file.txt") && photoRefs.text.contains("example.png"),
+                  "Only standalone upload image references outside code blocks become photo tiles")
+
+        try check(limitBefore == 2, "Read effective server limit")
+        Interceptor.pending.append { req in
+            let body = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: Int]
+            try check(req.httpMethod == "PUT" && req.url?.path == "/work/api/todos/settings" &&
+                      body == ["max_concurrent": 3], "Save only concurrency, leaving all other defaults untouched")
+            return (200, Data(#"{"max_concurrent":3,"default_budget_usd":5}"#.utf8))
+        }
+        let limitSaved = try await api.saveTodoConcurrency(3)
+        try check(limitSaved == 3 && !TaskManagerAPI.todoConcurrencyRange.contains(21), "Read back applied concurrency")
+        let fixtureTodo = WorkItem.ID(kind: .todos, value: "todo-waiting")
+        Interceptor.pending.append { req in
+            let body = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: String]
+            try check(req.httpMethod == "PATCH" && req.url?.path == "/work/api/todos/todo-waiting" &&
+                      body == ["title": "Revised todo"], "Todo edit is sparse and does not resume the worker")
+            return (200, Data(#"{"id":"todo-waiting","title":"Revised todo","status":"waiting_user","updated_at":1797408000}"#.utf8))
+        }
+        let edited = try await api.editTodo(fixtureTodo,
+            changes: TodoPatch(previous: TodoDraft(title: "Waiting"), draft: TodoDraft(title: "Revised todo")))
+        try check(edited.title == "Revised todo" && edited.status == "waiting_user", "Todo keeps server status after edit")
+        Interceptor.pending.append { req in
+            let body = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: String]
+            try check(req.httpMethod == "POST" && req.url?.path == "/work/api/todos/todo-waiting/questions" &&
+                      body == ["question": "Next step?"], "Todo question writes the explicit text to its own discussion")
+            return (200, Data(#"{"id":11,"todo_id":"todo-waiting","question":"Next step?","status":"pending","created_at":1797408000}"#.utf8))
+        }
+        let queuedQuestion = try await api.askTodoQuestion(" Next step? ", in: fixtureTodo)
+        try check(queuedQuestion.id == 11 && queuedQuestion.pending, "Asking queues without inventing an answer")
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET" && req.url?.path == "/work/api/todos/todo-waiting/questions", "Discussion polls read-only")
+            return (200, Data(#"{"questions":[{"id":11,"todo_id":"todo-waiting","question":"Next step?","answer":"Confirmed","status":"answered","created_at":1797408000},{"id":12,"todo_id":"other","question":"Not authorized for this detail","status":"pending","created_at":1797408000}]}"#.utf8))
+        }
+        let discussion = try await api.todoQuestions(fixtureTodo)
+        try check(discussion.count == 1 && discussion.first?.answer == "Confirmed", "Render only responses for the selected todo")
+        let fixtureJob = WorkItem.ID(kind: .tasks, value: "job-working")
+        Interceptor.pending.append { req in
+            let body = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: Any]
+            try check(req.httpMethod == "POST" && req.url?.path == "/work/api/tasks/job-working/feedbacks" &&
+                      body?["action"] as? String == "note" && body?["note"] as? String == "Check the latest run" &&
+                      (body?["payload"] as? [String: Any])?.isEmpty == true, "Task feedback writes only a request")
+            return (200, Data(#"{"id":7,"task_id":"job-working","action":"note","note":"Check the latest run","created_at":1797408000,"acked_at":null}"#.utf8))
+        }
+        let queuedFeedback = try await api.submitTaskFeedback(.note, note: "Check the latest run", to: fixtureJob)
+        try check(queuedFeedback.id == 7 && queuedFeedback.ackedAt == nil, "Server acceptance is not acknowledgment")
+        Interceptor.pending.append { req in
+            let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            try check(req.httpMethod == "GET" && req.url?.path == "/work/api/tasks/job-working/feedbacks" &&
+                      query.contains(URLQueryItem(name: "unacked", value: "true")), "Task feedback read supports pending filter")
+            return (200, Data(#"{"feedbacks":[{"id":8,"task_id":"other","action":"cancel","created_at":1797408000}]}"#.utf8))
+        }
+        let mismatchedFeedback = try await api.taskFeedback(fixtureJob, unacknowledgedOnly: true)
+        try check(mismatchedFeedback.isEmpty, "Other jobs' feedback is not shown")
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET", "ACK appears via GET; user app does not acknowledge commands")
+            return (200, Data(#"{"feedbacks":[{"id":7,"task_id":"job-working","action":"note","created_at":1797408000,"acked_at":1797408005}]}"#.utf8))
+        }
+        let acknowledged = try await api.taskFeedback(fixtureJob)
+        try check(acknowledged.first?.ackedAt != nil && TaskFeedbackAction.pause.isAvailable(for: "running") &&
+                  !TaskFeedbackAction.cancel.isAvailable(for: "completed"), "Task ACK decode and status guards")
+
+        Interceptor.pending.append { req in
+            let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            try check(req.url?.path == "/work/api/wiki/search" && req.httpMethod == "GET" &&
+                      query.contains(URLQueryItem(name: "q", value: "native")) &&
+                      query.contains(URLQueryItem(name: "tag", value: "swift")), "wiki FTS wire")
+            return (200, Data(#"{"rows":[{"page":{"id":"ios","title":"Native iOS"}}]}"#.utf8))
+        }
+        let wikiMatches = try await api.wikiPages(query: " native ", tag: "swift")
+        try check(wikiMatches.rows.first?.id == "ios", "wiki nested FTS result")
+        let originalWiki = WikiPage(id: "ios", title: "Native iOS", content: "First", summary: nil, tags: nil, updatedAt: 1)
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET" && req.url?.path == "/work/api/wiki/pages/ios", "edit preflight")
+            return (200, Data(#"{"page":{"id":"ios","title":"Native iOS","content":"Other edit","updated_at":2}}"#.utf8))
+        }
+        do {
+            _ = try await api.saveWikiPage(title: "Native iOS", content: "Draft", initial: originalWiki)
+            throw Check.failed("stale wiki edit should not POST")
+        } catch WikiIssue.changed {}
+        Interceptor.pending.append { req in
+            let body = try JSONDecoder().decode([String: String].self, from: try payload(of: req).unwrap())
+            try check(req.httpMethod == "POST" && req.url?.path == "/work/api/wiki/pages" &&
+                      body == ["title": "Native iOS", "content": "Draft", "mode": "create_only"], "safe create payload")
+            return (409, Data("{}".utf8))
+        }
+        do {
+            _ = try await api.saveWikiPage(title: "Native iOS", content: "Draft", initial: nil)
+            throw Check.failed("wiki collision should remain a conflict")
+        } catch WikiIssue.titleCollision {}
+        let originalConfig = WikiConfiguration(config: ["dream_enabled": "0", "search_strategy": "multi"])
+        Interceptor.pending.append { _ in
+            (200, Data(#"{"config":{"dream_enabled":"0","search_strategy":"phrase"}}"#.utf8))
+        }
+        Interceptor.pending.append { req in
+            let body = try JSONDecoder().decode([String: String].self, from: try payload(of: req).unwrap())
+            try check(req.httpMethod == "PATCH" && req.url?.path == "/work/api/wiki/config" &&
+                      body == ["dream_enabled": "1"], "only edited Wiki setting is submitted")
+            return (200, Data(#"{"config":{"dream_enabled":"1","search_strategy":"phrase"}}"#.utf8))
+        }
+        let savedConfig = try await api.saveWikiConfiguration(["dream_enabled": "1"], initial: originalConfig)
+        try check(savedConfig.config["search_strategy"] == "phrase", "preserve another author's config change")
+        print("PASS Wiki full-text search, stale edit protection, create collision and sparse configuration patch")
         let sid = "session-1"
         let row = #"{"id":"session-1","title":"Example","runner":"sdk","starred":false}"#
         func expect(_ verb: String, _ path: String, body: [String: AnyHashable]? = nil,
-                    query: [String: String] = [:], status: Int = 200, reply: String) {
+                    query: [String: String] = [:], status: Int = 200,
+                    basePath: String = "/work/api/claudes", reply: String) {
             Interceptor.pending.append { request in
                 let url = try URLComponents(url: request.url!, resolvingAgainstBaseURL: false).unwrap()
-                try check(url.host == "example.invalid" && url.percentEncodedPath == "/work/api/claudes" + path, "URL scope")
+                try check(url.host == "example.invalid" && url.percentEncodedPath == basePath + path, "URL scope")
                 try check(url.queryItems?.count ?? 0 == query.count, "query count")
                 for item in url.queryItems ?? [] { try check(query[item.name] == item.value, "query value") }
                 try check(request.httpMethod == verb, "HTTP verb")
@@ -73,6 +216,30 @@ struct SessionRequests {
                 return (status, Data(reply.utf8))
             }
         }
+        let pendingPlan = try JSONDecoder().decode(ChatPermissionRequest.self, from: Data(
+            #"{"type":"sdk_permission_request","tool_use_id":"plan-1","tool":"ExitPlanMode","input":{"plan":"Review plan"}}"#.utf8))
+        try check(pendingPlan.call.input?.text(for: "plan") == "Review plan", "pending plan input")
+        expect("POST", "/session-1/sdk/answer", body: ["tool_use_id":pendingPlan.id, "behavior":"allow", "mode":"default"], reply: #"{"ok":true}"#)
+        try await api.answerChatPermission(in: sid, toolUseID: pendingPlan.id, allow: true, mode: "default")
+        expect("POST", "/session-1/sdk/answer", body: ["tool_use_id":"changed-plan", "behavior":"deny", "content":"Revise phase two"], reply: #"{"ok":true}"#)
+        try await api.answerChatPermission(in: sid, toolUseID: "changed-plan", allow: false, content: "Revise phase two")
+        expect("POST", "/session-1/sdk/answer", body: ["tool_use_id":"permission-1", "behavior":"allow"], reply: #"{"ok":false,"needs_resume":true}"#)
+        do {
+            try await api.answerChatPermission(in: sid, toolUseID: "permission-1", allow: true)
+            throw Check.failed("a negative reply must not be reported as an approval")
+        } catch ChatPermissionIssue.noLongerConfirmed {}
+        print("PASS explicit plan and permission decisions use a scoped SDK answer")
+        expect("POST", "/session-1/sdk/answer", body: ["tool_use_id":"aq-1", "behavior":"deny", "content":"Format: JSON, TSV"], reply: #"{"ok":true}"#)
+        try await api.answerChatPermission(in: sid, toolUseID: "aq-1", allow: false, content: "Format: JSON, TSV")
+        let runnerQuestion = try JSONDecoder().decode(RunnerQuestion.self, from: Data(
+            #"{"type":"runner_ui_request","id":"pi-confirm","method":"confirm","title":"Confirm the choice"}"#.utf8))
+        expect("POST", "/session-1/runner/ui-answer", body: ["id":"pi-confirm", "confirmed":false], reply: #"{"ok":true}"#)
+        try await api.answerRunnerQuestion(in: sid, request: runnerQuestion, choice: .confirmed(false))
+        do {
+            try await api.answerRunnerQuestion(in: sid, request: runnerQuestion, choice: .value("invalid for confirm"))
+            throw Check.failed("invalid Pi choice was posted")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
+        print("PASS AskUserQuestion and Pi confirm use the corresponding authenticated answer endpoint")
         expect("POST", "", body: ["title":"Example", "runner":"sdk"], status: 201, reply: row)
         try check(try await api.newConversation(title: "Example").id == sid, "create")
         expect("PATCH", "/session-1", body: ["title":"Edited"], reply: row.replacingOccurrences(of: "Example", with: "Edited"))
@@ -81,6 +248,158 @@ struct SessionRequests {
         try check(try await api.setStarred(true, for: sid), "star")
         expect("DELETE", "/session-1/pins/turn%2F1", reply: #"{"ok":true}"#)
         try await api.unpin("turn/1", in: sid)
+        expect("POST", "/session-1/queue", body: ["message": "next"], reply: #"{"count":1,"queue":["next"]}"#)
+        let queued = try await api.enqueue("next", in: sid)
+        try check(queued.count == 1 && queued.queue == ["next"], "queue append")
+        expect("DELETE", "/session-1/queue/last", reply: #"{"ok":true,"count":0,"message":"next"}"#)
+        let recovered = try await api.popQueuedMessage(in: sid)
+        try check(recovered.count == 0 && recovered.message == "next", "queue edit returns server message")
+        expect("DELETE", "/session-1/queue", reply: #"{"ok":true,"count":0}"#)
+        try await api.clearComposerQueue(sid)
+        expect("DELETE", "/session-1/queue/last", status: 404, reply: #"{"detail":"queue is empty"}"#)
+        do {
+            _ = try await api.popQueuedMessage(in: sid)
+            throw Check.failed("emptied queue should not fabricate a recovered draft")
+        } catch TaskManagerAPI.Failure.http(404) {}
+
+        let reasoningState = #"{"id":"session-1","runner":"sdk","model":"orbit","running":true,"replying":false,"locked":false,"sdk_effort":"low","sdk_max_thinking":"16000"}"#
+        let reasoningFeatures = #"{"id":"sdk","transport":"headless-ndjson","features":{"effort_set":{"status":"native"},"thinking_set":{"status":"native"}}}"#
+        expect("GET", "/session-1", reply: reasoningState)
+        let reasoningSnapshot = try await api.sessionState(sid, runner: "sdk")
+        try check(reasoningSnapshot.reasoningEffort == "low" && reasoningSnapshot.thinkingBudget == 16000, "read reasoning overrides")
+        expect("GET", "/runners/sdk", reply: reasoningFeatures)
+        expect("GET", "/session-1", reply: reasoningState)
+        expect("POST", "/session-1/sdk/set-effort", body: ["effort": "high"], reply: #"{"ok":true,"effort":"high"}"#)
+        try await api.setReasoningEffort("high", from: reasoningSnapshot)
+        expect("GET", "/runners/sdk", reply: reasoningFeatures)
+        expect("GET", "/session-1", reply: reasoningState)
+        expect("POST", "/session-1/sdk/set-thinking", body: ["max_thinking_tokens": 0], reply: #"{"ok":true,"max_thinking_tokens":0}"#)
+        try await api.setThinkingBudget(0, from: reasoningSnapshot)
+        expect("GET", "/runners/sdk", reply: reasoningFeatures)
+        expect("GET", "/session-1", reply: reasoningState)
+        expect("POST", "/session-1/sdk/set-thinking", body: ["max_thinking_tokens": AnyHashable(NSNull())], reply: #"{"ok":true,"max_thinking_tokens":null}"#)
+        try await api.setThinkingBudget(nil, from: reasoningSnapshot)
+        expect("GET", "/runners/sdk", reply: reasoningFeatures)
+        expect("GET", "/session-1", reply: reasoningState.replacingOccurrences(of: #""replying":false"#, with: #""replying":true"#))
+        do { try await api.setReasoningEffort("high", from: reasoningSnapshot); throw Check.failed("reasoning changed during reply") }
+        catch SessionControlError.busy {}
+        expect("GET", "/session-1/files", query: ["q": "review", "limit": "200"],
+               reply: #"{"files":[{"path":"./docs/review notes.md","name":"review notes.md","size":42}],"truncated":false}"#)
+        let pickedFiles = try await api.workspaceFiles(sid, matching: "review")
+        let path = try pickedFiles.files.first.unwrap().path
+        let downloadRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: downloadRoot, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: downloadRoot) }
+        let savedFile = downloadRoot.appendingPathComponent("review notes.md")
+        expect("GET", "/session-1/file", query: ["path": path], reply: "File snapshot 中文")
+        try await api.downloadWorkspaceFile(sid, path: path, to: savedFile)
+        try check(try Data(contentsOf: savedFile) == Data("File snapshot 中文".utf8), "save raw bytes")
+        let deniedFile = downloadRoot.appendingPathComponent("denied.md")
+        expect("GET", "/session-1/file", query: ["path": path], status: 403, reply: "not file bytes")
+        do {
+            try await api.downloadWorkspaceFile(sid, path: path, to: deniedFile)
+            throw Check.failed("downloaded denied response")
+        } catch TaskManagerAPI.Failure.http(403) {}
+        do {
+            try await api.downloadWorkspaceFile(sid, path: "./docs/../private", to: deniedFile)
+            throw Check.failed("sent unsafe path")
+        } catch ChatAttachment.Failure.invalidReference {}
+        try check(try FileManager.default.contentsOfDirectory(atPath: downloadRoot.path) == ["review notes.md"],
+                  "failed and unsafe downloads leave no partial files")
+        print("PASS workspace download path, raw bytes, denial and local cleanup")
+        try check(try ChatAttachment.workspaceReference(path) == "`./docs/review notes.md`", "quote existing Workspace path without uploading")
+        try check(try ChatAttachment.workspaceReference("./docs/a`b.md") == "`` ./docs/a`b.md ``", "quote literal backticks in Workspace path")
+        for unsafe in ["../private", "./docs/../private", "./docs//oops", "./docs/a\nb"] {
+            do { _ = try ChatAttachment.workspaceReference(unsafe); throw Check.failed("malformed Workspace path") }
+            catch ChatAttachment.Failure.invalidReference {}
+        }
+
+        let retryWire = #"{"type":"sdk_retry","retry":{"active":true,"source":"codex","state":"retrying","http_status":429,"attempt":2,"max_attempts":10,"retry_in_ms":5000}}"#
+        let retryFrame = try JSONDecoder().decode(ChatFrame.self, from: Data(retryWire.utf8))
+        let retry = try retryFrame.retry.unwrap()
+        let start = Date(timeIntervalSince1970: 1000)
+        let retryUI = ChatRetryPresentation(retry, now: start)
+        try check(retry.isActive && retryUI.title(at: start.addingTimeInterval(2)) == "Retrying (429) · 2/10 · next in 3s", "runner retry countdown")
+        let apiError = #"{"type":"jsonl","events":[{"type":"system","subtype":"api_error","error":{"status":503},"retryAttempt":3,"maxRetries":4,"retryInMs":2000}]}"#
+        try check(RunnerRetryStatus.gateway(in: Data(apiError.utf8))?.title == "Retrying (503) · 3/4", "native API error retry event")
+        try check(TaskManagerAPI.sendResultIsUncertain(URLError(.timedOut)), "timeout is not a definite rejection")
+        try check(TaskManagerAPI.sendResultIsUncertain(TaskManagerAPI.Failure.http(503)), "gateway failure is not a definite rejection")
+        try check(!TaskManagerAPI.sendResultIsUncertain(ChatFailure.resume), "explicit runner rejection is definite")
+
+        let thinking = #"{"type":"assistant","uuid":"public-think","message":{"content":[{"type":"thinking","thinking":"A public fixture summary."},{"type":"redacted_thinking","thinking":"Must not render","data":"opaque"},{"type":"text","text":"Final answer"}]}}"#
+        let thought = try JSONDecoder().decode(ChatEvent.self, from: Data(thinking.utf8))
+        try check(thought.assistantParts == [.thinking("A public fixture summary."), .text("Final answer")],
+                  "render only ordinary visible thinking blocks, in order")
+        try check(thought.text == "Final answer", "thinking does not leak into copied or previewed reply text")
+        let onlyThinking = #"{"type":"assistant","uuid":"only-think","message":{"content":[{"type":"thinking","thinking":"A pending public summary."}]}}"#
+        let visibleThought = try JSONDecoder().decode(ChatEvent.self, from: Data(onlyThinking.utf8))
+        try check(visibleThought.visible && !visibleThought.hasText, "thinking-only transcript event has its own row")
+
+        let message = ChatEvent(id: "turn-1", uuid: "turn-1", timestamp: "", role: "user", text: "[mode:plan] First line\nSecond line\nThird line")
+        try check(message.messageActionText == "First line\nSecond line\nThird line", "message copy strips internal mode")
+        try check(message.messageQuote == "> First line\n> Second line…", "quote captures two lines")
+        let link = try api.messageLink(in: "session&private", messageID: "turn#1").unwrap()
+        try check(link.absoluteString == "https://example.invalid/work/#tab=claudes&claude=session%26private&event=turn%231", "Web message deep link encodes isolated fragment values")
+        let source = try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"session-1","title":"Example","notes":"Earlier notes"}"#.utf8))
+        let notesPath = "/work/plugins/notebook/api/notes"
+        expect("POST", "/ensure-session", body: ["sid":"session-1","title":"Example","fallback_content":"Earlier notes"],
+               basePath: notesPath, reply: #"{"note":{"id":"session-1","title":"Example"}}"#)
+        expect("POST", "/session-1/inject", body: ["text":"Quoted note","position":"start"],
+               basePath: notesPath, reply: #"{"id":"session-1","content":"Quoted note"}"#)
+        try await api.prependMessageToSessionNotes("Quoted note", in: source)
+        expect("POST", "", body: ["title":"Note heading","content":"## Note heading\nBody"],
+               basePath: notesPath, reply: #"{"id":"new-note","title":"Note heading"}"#)
+        try check(try await api.createNotebookNote(from: "## Note heading\nBody").id == "new-note", "create distinct notebook note")
+        let worker = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"running"}"#
+        expect("POST", "/session-1/spawn-subagent", body: [
+            "fork_from_sid":"session-1", "fork_up_to_message_id":"turn-1", "prompt":"[mode:ask] Why?", "title":"Ask: Why?", "inject_result":false
+        ], status: 202, reply: worker)
+        try check(try await api.spawnMessageFork(sid, through: "turn-1", prompt: "Why?", ask: true).workerSid == "worker-31", "private Ask while preserving exact fork point")
+        expect("POST", "/session-1/spawn-subagent", body: [
+            "fork_from_sid":"session-1", "fork_up_to_message_id":"turn-1", "prompt":"Summarize", "title":"Summarize", "inject_result":true
+        ], status: 202, reply: worker)
+        _ = try await api.spawnMessageFork(sid, through: "turn-1", prompt: "Summarize", ask: false)
+        expect("POST", "/session-1/subagents/31/send", body: ["text":"Follow up"], reply: worker)
+        _ = try await api.sendToMessageFork("Follow up", in: sid, workerID: 31)
+        expect("POST", "/session-1/subagents/31/redirect", body: ["text":"Revise the scope"], status: 202, reply: worker)
+        _ = try await api.manageWorker(.redirect, in: sid, workerID: 31, text: "Revise the scope")
+        expect("POST", "/session-1/subagents/31/take-control", body: [:], reply:
+               #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"controlled","type":"instant"}"#)
+        let controlledWorker = try await api.manageWorker(.takeControl, in: sid, workerID: 31)
+        try check(controlledWorker.acceptsFollowUp && controlledWorker.supportsLiveIntervention, "controlled local worker")
+        expect("POST", "/session-1/subagents/31/return", body: [:], reply: worker)
+        _ = try await api.manageWorker(.returnControl, in: sid, workerID: 31)
+        expect("POST", "/session-1/subagents/31/interrupt", body: [:], reply: worker)
+        _ = try await api.manageWorker(.interrupt, in: sid, workerID: 31)
+        expect("POST", "/session-1/kill", query: ["sig":"TERM"], reply: #"{"killed":true,"signal":"SIGTERM"}"#)
+        try await api.stopSession(sid)
+        expect("DELETE", "/session-1", status: 204, reply: "")
+        try await api.deleteSession(sid)
+
+        expect("GET", "/session-1/memory", reply: #"{"exists":true,"shared":true,"files":[{"filename":"one.md","index_label":"Reference","referenced":true}]}"#)
+        let noteIndex = try await api.sessionMemory(sid)
+        try check(noteIndex.shared == true && noteIndex.files.first?.label == "Reference", "memory index labels and project share")
+        expect("GET", "/session-1/memory/one%2Emd", reply: ###"{"exists":true,"content":"# Readable"}"###)
+        let noteBody = try await api.sessionMemoryFile(sid, filename: "one.md")
+        try check(noteBody.content == "# Readable", "memory detail request")
+        expect("GET", "/session-1/timeline", reply: ###"{"exists":true,"markdown":"## 2026-12-15 16:20 — Review\n\n- Keep **this**"}"###)
+        let timeline = try await api.sessionTimeline(sid)
+        let timelineEntries = SessionTimelineEntry.parse(timeline.markdown)
+        try check(timelineEntries.first?.title == "Review" && timelineEntries.first?.markdown == "- Keep **this**", "timeline entry retains Markdown")
+        let utc = try TimeZone(secondsFromGMT: 0).unwrap()
+        let target = try timelineEntries.first.unwrap().jumpDate(timezone: utc).unwrap()
+        let early = ChatEvent(id: "round-prompt", uuid: "round-prompt", timestamp: "2026-12-15T16:20:20.100Z", role: "user", text: "Prior prompt")
+        let next = ChatEvent(id: "next-prompt", uuid: "next-prompt", timestamp: "2026-12-15T16:21:00Z", role: "user", text: "Later prompt")
+        let resolver = SessionTimelineAnchor(timezone: utc)
+        try check(resolver.choose([early, next], near: target) == early.id, "timeline does not overshoot into the next minute")
+
+        expect("GET", "/session-1/reports", reply: #"{"dates":[{"date":"2026-12-15","exists":true,"entry_count":2}]}"#)
+        let reportDates = try await api.sessionReportDates(sid)
+        try check(reportDates.first?.entryCount == 2, "report date list")
+        expect("GET", "/session-1/reports/2026-12-15", reply: #"{"exists":false,"is_today":true,"markdown":""}"#)
+        let report = try await api.sessionReport(sid, day: "2026-12-15")
+        try check(!report.exists && report.isToday == true, "missing report is not a network failure")
+
         expect("GET", "", query: ["light":"true"], reply: #"{"sessions":[{"id":"old","title":""}]}"#)
         let legacy = try await api.conversations()
         try check(legacy.first?.displayTitle == "old" && legacy.first?.starred == nil, "legacy row")
@@ -119,6 +438,11 @@ struct SessionRequests {
         expect("GET", "/runner-models/sdk", query: ["sid":sid], reply: #"{"providers":[{"models":[{"model":"orbit","label":"Orbit"},{"model":"orbit[1m]","label":"Orbit [1m]"}]}],"supports_1m":true}"#)
         let catalog = try await api.modelCatalog(for: original)
         try check(catalog.supports1M == true && catalog.choices.map(\.id) == ["orbit"], "session catalog")
+        expect("GET", "/runner-models/sdk", query: ["sid": sid, "refresh": "1"], reply:
+            #"{"providers":[{"id":"small","name":"Small","models":[{"model":"same","label":"Same"}]},{"id":"main","name":"Main","models":[{"model":"same[1m]","label":"Same [1m]"},{"model":"extra","label":"Extra"}]}],"supports_1m":true,"configured_default":"same","default_source":"Fixture config","default_group":"main"}"#)
+        let refreshed = try await api.modelCatalog(for: original, refresh: true)
+        try check(refreshed.groups.map(\.name) == ["Main"] && refreshed.choices.map(\.id) == ["same", "extra"], "grouped, prioritized, de-duplicated catalog")
+        try check(refreshed.defaultSource == "Fixture config" && refreshed.displayName(for: .init("same[1m]")) == "Same · 1M", "model catalog presentation")
         var choice = SessionModelChoice("orbit[1M]")
         try check(choice.base == "orbit" && choice.value == "orbit[1m]", "extended selection")
         choice.base = ""
@@ -186,8 +510,17 @@ struct SessionRequests {
         expect("POST", "/session-1/sdk/message", body: ["text":"/compact"], status: 403, reply: "{}")
         do { try await api.compact(original); throw Check.failed("unauthorized compact") }
         catch TaskManagerAPI.Failure.http(403) {}
-        print("PASS compact request, locked, busy, stopped, unsupported and denied cases")
+        expect("PATCH", "/session-1", body: ["title":"Edited"], status: 302, reply: "{}")
+        do {
+            _ = try await api.rename(sid, to: "Edited")
+            throw Check.failed("redirect rename accepted")
+        } catch TaskManagerAPI.Failure.http(302) {}
+        try check(TaskManagerAPI.Failure.http(302).errorDescription?.contains("Redirects are not followed") == true,
+                  "redirect surface explains no-follow")
+        print("PASS compact request, locked, busy, stopped, unsupported, denied and redirect cases")
         try check(Interceptor.pending.isEmpty, "all expected requests consumed")
+        try verifyDelivery()
+        try verifyNavigation()
         try await verifyTranscript()
         print("PASS create, rename, star, unpin, legacy list, pagination, full and message-bound forks, response identity and denied writes")
     }
@@ -201,6 +534,37 @@ private extension Optional {
 }
 
 extension SessionRequests {
+    private static func verifyNavigation() throws {
+        var state = TranscriptNavigation()
+        state.updateDrag(nearBottom: false)
+        try check(state.tracksBottom, "keyboard resize or delta alone cannot detach the tail")
+        state.beginDrag()
+        try check(!state.tracksBottom, "no automatic scroll during a drag")
+        state.updateDrag(nearBottom: false, ended: true)
+        state.updateDrag(nearBottom: true)
+        try check(!state.tracksBottom, "expanding the window does not discard the reading anchor")
+        state.locate(.pin("old"))
+        state.cancelLookup()
+        try check(!state.followsLatest, "cancel preserves prior reading intent")
+        state.beginDrag()
+        state.updateDrag(nearBottom: true, ended: true)
+        try check(state.tracksBottom, "scrolling back to the tail resumes following")
+        state.locate(.timeline(Date(timeIntervalSince1970: 100)))
+        state.cancelLookup()
+        try check(state.tracksBottom, "failed timeline lookup cannot detach a following reader")
+        state.locate(.restore("old"))
+        state.jumpToLatest()
+        state.updateDrag(nearBottom: false, ended: true)
+        try check(state.tracksBottom && state.target == nil, "send supersedes a slow restore and stale idle event")
+        state.locate(.pin("archived"))
+        state.beginDrag()
+        try check(state.target == nil, "a real drag takes precedence over a pending pin")
+        state.jumpToLatest()
+        state.updateDrag(nearBottom: false, ended: true)
+        try check(state.tracksBottom, "deceleration ending after a send cannot steal the viewport")
+        print("PASS transcript navigation, resize, drag, cancelled lookup and send precedence")
+    }
+
     private static func verifyTranscript() async throws {
         func event(_ id: Int, _ content: String? = nil) throws -> ChatEvent {
             let payload: [String: Any] = ["uuid": String(id), "type": "assistant",
@@ -235,5 +599,305 @@ extension SessionRequests {
             throw Check.failed("repeated cursor accepted")
         } catch TaskManagerAPI.Failure.invalidResponse {}
         print("PASS history overlap, replay, updated turns, reconnect gap and repeated cursor")
+
+        let legacy = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"assistant","timestamp":12,"message":{"content":"legacy"}}"#.utf8))
+        let result = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"output"}]}}"#.utf8))
+        let hidden = ChatPage(messages: [result], hasMore: true, oldestTs: "1")
+        var fresh = ConversationHistory()
+        fresh.appendPending("sent during load", clientID: "local")
+        var requests = 0
+        let initial = try await fresh.catchUpPages(latest: hidden) { cursor in
+            requests += 1
+            try check(cursor == String(requests) && requests <= 20, "stop at first readable page")
+            if requests == 20 { return try page(5...6) }
+            return ChatPage(messages: [], hasMore: true, oldestTs: String(requests + 1))
+        }
+        for batch in initial { fresh.receiveLatest(batch) }
+        try check(requests == 20 && fresh.before == "5" && fresh.turns.map(\.id) == ["5", "6", "local-local"]
+                  && fresh.toolResults["t"]?.text == "output", "skip hidden pages under a pending echo")
+        var boundedRequests = 0
+        let bounded = try await hidden.throughVisibleRow(pageLimit: 2) { _ in
+            boundedRequests += 1
+            return ChatPage(messages: [], hasMore: true, oldestTs: String(boundedRequests + 1))
+        }
+        try check(boundedRequests == 2 && bounded.hasMore && bounded.oldestTs == "3",
+                  "initial history work stays bounded and preserves its continuation cursor")
+        var incomplete = ConversationHistory()
+        incomplete.receiveLatest(bounded)
+        let retry = try await incomplete.catchUpPages(latest: hidden) { _ in
+            throw Check.failed("refresh restarted the initial scan")
+        }
+        for batch in retry { incomplete.receiveLatest(batch) }
+        try check(incomplete.loaded && incomplete.before == "3", "SSE refresh keeps the continuation")
+        let mixed = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"assistant","message":{"content":[42,{"type":"unknown"},{"type":"text","text":"still readable"},null]}}"#.utf8))
+        try check(mixed.visible && mixed.text == "still readable", "unknown blocks do not swallow known content")
+        let archived = ChatPage(messages: [legacy], hasMore: false, oldestTs: nil)
+        let reveal = try await fresh.pagesToReveal(legacy.id) { _ in archived }
+        try check(reveal.map(\.cursor) == ["5"], "restore using the same fallback ID as the transcript")
+        var restorationRequests = 0
+        do {
+            _ = try await fresh.pagesToReveal("obsolete-reading-anchor", pageLimit: 2) { cursor in
+                restorationRequests += 1
+                return ChatPage(messages: [], hasMore: true, oldestTs: cursor + "x")
+            }
+            throw Check.failed("missing anchor")
+        } catch PinLocationError.missing {}
+        try check(restorationRequests == 2, "automatic restore stops without discarding loaded latest history")
+        let overlap = try await page(5...5).throughVisibleRow(before: "6", excluding: ["5"]) { _ in archived }
+        try check(overlap.messages == [legacy] && !overlap.hasMore, "pull crosses an overlap-only page")
+        do {
+            _ = try await hidden.throughVisibleRow { _ in hidden }
+            throw Check.failed("cyclic hidden page cursor")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
+        let empty = try await hidden.throughVisibleRow { _ in ChatPage(messages: [], hasMore: false, oldestTs: nil) }
+        try check(!empty.hasMore && !empty.messages.contains(where: \.visible), "real empty history terminates")
+        print("PASS hidden pages, optimistic send during load, fallback IDs, overlap-only pull and empty history")
+    }
+
+    /// Gate 1 (URL acceptance) and Gate 2 (optimistic delivery + stream preview)
+    /// pure-logic checks. No transport involved — `check-client.sh` runs these
+    /// alongside the intercepted request cases.
+    private static func verifyDelivery() throws {
+        func event(_ uuid: String, _ role: String, _ text: String) throws -> ChatEvent {
+            let payload: [String: Any] = ["uuid": uuid, "type": role,
+                "message": ["content": [["type": "text", "text": text]]]]
+            return try JSONDecoder().decode(ChatEvent.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+
+        // Gate 1 — http and https are both accepted; only junk forms are rejected.
+        try check(TaskManagerAPI.serverURL("https://Example.INVALID:443/work/").absoluteString
+                  == "https://example.invalid/work", "https normalization")
+        try check(TaskManagerAPI.serverURL("http://192.168.1.10:7729").absoluteString
+                  == "http://192.168.1.10:7729", "http with explicit port preserved")
+        try check(TaskManagerAPI.serverURL("http://HOST.invalid:80").absoluteString
+                  == "http://host.invalid", "default http port dropped")
+        try check(TaskManagerAPI.serverURL("https://host.invalid:80").absoluteString
+                  == "https://host.invalid:80", "non-default https port kept")
+        try check(TaskManagerAPI.isPlaintextHTTP("http://host.invalid"), "http flagged as plaintext")
+        try check(!TaskManagerAPI.isPlaintextHTTP("https://host.invalid"), "https not flagged")
+        for bad in ["example.invalid", "ftp://host.invalid", "http://user@host.invalid",
+                    "http://host.invalid?q=1", "http://host.invalid#frag", ""] {
+            do {
+                _ = try TaskManagerAPI.serverURL(bad)
+                throw Check.failed("accepted invalid URL " + bad)
+            } catch TaskManagerAPI.Failure.invalidURL {}
+        }
+
+        // Credential scoping: the Authorization header may only go to the
+        // exact origin the user typed (scheme + host + effective port).
+        func origin(_ s: String) -> URL { URL(string: s)! }
+        try check(TaskManagerAPI.sameOrigin(origin("https://a.invalid/x"),
+                                            origin("https://A.invalid:443")),
+                  "sameOrigin ignores case and default port")
+        try check(TaskManagerAPI.sameOrigin(origin("http://192.168.1.10:7729/api"),
+                                            origin("http://192.168.1.10:7729")),
+                  "sameOrigin keeps explicit non-default port")
+        try check(!TaskManagerAPI.sameOrigin(origin("https://a.invalid"),
+                                             origin("http://a.invalid")),
+                  "sameOrigin rejects scheme downgrade")
+        try check(!TaskManagerAPI.sameOrigin(origin("https://a.invalid"),
+                                             origin("https://b.invalid")),
+                  "sameOrigin rejects host change")
+        try check(!TaskManagerAPI.sameOrigin(origin("https://a.invalid:8443"),
+                                             origin("https://a.invalid")),
+                  "sameOrigin rejects port change")
+
+        // Gate 2 — the canonical user event claims the optimistic echo; one row remains.
+        var history = ConversationHistory()
+        history.appendPending("hello", clientID: "c1")
+        try check(history.turns.count == 1 && history.turns[0].id == "local-c1"
+                  && history.turns[0].delivery == .sending, "pending echo row")
+        history.append([try event("u1", "user", "hello")])
+        try check(history.turns.map(\.id) == ["u1"] && history.turns[0].delivery == .canonical,
+                  "canonical claims echo, one row remains")
+
+        // Two in-flight echoes resolve against their own canonical turns.
+        history = ConversationHistory()
+        history.appendPending("first", clientID: "cA")
+        history.appendPending("second", clientID: "cB")
+        history.append([try event("uA", "user", "first"), try event("aA", "assistant", "reply 1"),
+                        try event("uB", "user", "second"), try event("aB", "assistant", "reply 2")])
+        try check(history.turns.map(\.id) == ["uA", "aA", "uB", "aB"], "interleaved echoes resolve in order")
+
+        // Two identical sends resolve oldest-first instead of stealing rows.
+        history = ConversationHistory()
+        history.appendPending("same", clientID: "c1")
+        history.appendPending("same", clientID: "c2")
+        history.append([try event("u1", "user", "same")])
+        try check(history.turns.map(\.id) == ["u1", "local-c2"], "FIFO first match")
+        history.append([try event("u2", "user", "same")])
+        try check(history.turns.map(\.id) == ["u1", "u2"], "FIFO second match")
+
+        // Replay: a re-delivered old user event (known uuid, same text) updates
+        // its own row and must not eat a newer pending echo.
+        history = ConversationHistory()
+        history.append([try event("uOld", "user", "hello")])
+        history.appendPending("hello", clientID: "cNew")
+        history.append([try event("uOld", "user", "hello")])
+        try check(history.turns.map(\.id) == ["uOld", "local-cNew"],
+                  "replayed old user keeps new pending")
+        history.append([try event("uNew", "user", "hello")])
+        try check(history.turns.map(\.id) == ["uOld", "uNew"],
+                  "new user claims pending after replay")
+
+        // Replay via a history page (receiveLatest) is the same id-first path.
+        history = ConversationHistory()
+        history.append([try event("uOld", "user", "hello")])
+        history.appendPending("hello", clientID: "cNew")
+        history.receiveLatest(ChatPage(messages: [try event("uOld", "user", "hello")],
+                                       hasMore: false, oldestTs: nil))
+        try check(history.turns.map(\.id) == ["uOld", "local-cNew"],
+                  "page replay keeps new pending")
+
+        // Catch-up: formal rows integrate in server event order at the canonical
+        // boundary; unconfirmed local echoes stay at the end of the transcript.
+        history = ConversationHistory()
+        history.append([try event("base", "user", "start")])
+        history.appendPending("m1", clientID: "c1")
+        history.appendPending("extra", clientID: "c2")
+        history.append([try event("uM1", "user", "m1"), try event("aM1", "assistant", "reply 1"),
+                        try event("uM2", "user", "m2"), try event("aM2", "assistant", "reply 2")])
+        try check(history.turns.map(\.id) == ["base", "uM1", "aM1", "uM2", "aM2", "local-c2"],
+                  "catch-up keeps server order, unclaimed local at end")
+
+        // A catch-up that claims every pending leaves pure server order.
+        history = ConversationHistory()
+        history.append([try event("base", "user", "start")])
+        history.appendPending("m1", clientID: "c1")
+        history.appendPending("m2", clientID: "c2")
+        history.append([try event("uM1", "user", "m1"), try event("aM1", "assistant", "reply 1"),
+                        try event("uM2", "user", "m2"), try event("aM2", "assistant", "reply 2")])
+        try check(history.turns.map(\.id) == ["base", "uM1", "aM1", "uM2", "aM2"],
+                  "catch-up claims every pending in server order")
+
+        // Failure -> Retry -> canonical collapse to exactly one row.
+        history = ConversationHistory()
+        history.appendPending("hello", clientID: "c1")
+        history.markFailed("c1", reason: "The network is down.")
+        try check(history.turns[0].delivery == .failed("The network is down."), "failed echo carries reason")
+        history.markSending("c1")
+        try check(history.turns[0].delivery == .sending, "retry flips back to sending")
+        history.append([try event("u1", "user", "hello")])
+        try check(history.turns.map(\.id) == ["u1"], "retry resolves to one row")
+
+        // A late canonical (history catch-up) reconciles an echo already marked failed.
+        history = ConversationHistory()
+        history.appendPending("hello", clientID: "c1")
+        history.markFailed("c1", reason: "timeout")
+        history.receiveLatest(ChatPage(messages: [try event("u1", "user", "hello")], hasMore: false, oldestTs: nil))
+        try check(history.turns.map(\.id) == ["u1"], "late canonical reconciles failed echo")
+
+        // Edit-abandon drops the local row entirely.
+        history = ConversationHistory()
+        history.appendPending("hello", clientID: "c1")
+        history.removeLocal("c1")
+        try check(history.turns.isEmpty, "removeLocal empties")
+
+        let callJSON = #"{"uuid":"call","type":"assistant","message":{"content":[{"type":"text","text":"before"},{"type":"tool_use","id":"tool-a","name":"Bash","input":{"command":"printf fixture"}},{"type":"text","text":"after"}]}}"#
+        let resultJSON = #"{"uuid":"result","type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool-a","is_error":true,"content":[{"type":"text","text":"failed fixture"}]}]}}"#
+        let streamedCall = try JSONDecoder().decode(ChatEvent.self, from: Data(callJSON.utf8))
+        let streamedResult = try JSONDecoder().decode(ChatEvent.self, from: Data(resultJSON.utf8))
+        let apiDecoder = JSONDecoder()
+        apiDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        let historyResult = try apiDecoder.decode(ChatEvent.self, from: Data(resultJSON.utf8))
+        try check(historyResult == streamedResult, "snake-case tool fields agree in stream and history")
+        var toolsHistory = ConversationHistory()
+        toolsHistory.receiveLatest(ChatPage(messages: [streamedResult], hasMore: true, oldestTs: "older"))
+        toolsHistory.prepend(ChatPage(messages: [streamedCall], hasMore: false, oldestTs: nil), requested: "older")
+        try check(toolsHistory.turns.map(\.id) == ["call"], "result doesn't become a user message")
+        try check(toolsHistory.toolResults["tool-a"]?.text == "failed fixture" && toolsHistory.toolResults["tool-a"]?.failed == true,
+                  "result pairs across pages")
+        try check(streamedCall.assistantParts == [.text("before"), .tool(ChatToolCall(id: "tool-a", name: "Bash",
+            input: .object(["command": .string("printf fixture")]))), .text("after")], "tool placement preserves order")
+
+        let bucketDecoder = JSONDecoder()
+        bucketDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        func bucket(_ fields: String, unread: Bool = false) throws -> ConversationListStatus {
+            let data = Data((#"{"id":"bucket","title":"Fixture","# + fields + "}").utf8)
+            return try bucketDecoder.decode(Conversation.self, from: data).listStatus(unreadCompletion: unread)
+        }
+        try check(try bucket(#""running":true,"awaiting_user_question":true,"running_tasks":1"#) == .awaiting, "awaiting input outranks worker")
+        try check(ConversationListStatus.allCases.prefix(2).elementsEqual([.awaiting, .attending]),
+                  "Awaiting appears before Attending")
+        try check(try bucket(#""running":true,"running_bg_tasks":1,"schedule_armed":true,"schedule_wake_at":20000"#) == .working, "work outranks watchers")
+        let activityRows = ["completed", "running", "pending", "RUNNING", "failed"]
+        try check(WorkerActivityOrder.runningFirst(activityRows, status: { $0 })
+                  == ["running", "RUNNING", "completed", "pending", "failed"], "stable running-first activity")
+        try check(["running", "pending", "redirecting", "queued", "completed"]
+            .filter(WorkerActivityOrder.isActiveSubagent) == ["running", "pending", "redirecting"], "web subagent statuses")
+        try check(["running", "pending", "queued", "completed"]
+            .filter(WorkerActivityOrder.isActiveBackground) == ["running", "pending"], "web background statuses")
+        let rosterPayload = #"{"id":"test","title":"Watchers","schedule_armed":true,"schedule_wake_at":20000,"schedule_wake_title":"Timer","bg_watch_tasks":[{"id":"queued","status":"remote_queued"},{"id":"notify","status":"success"},{"id":"stale","status":"running","stale":true},{"id":"ended","status":"unknown"}]}"#
+        let watched = try bucketDecoder.decode(Conversation.self, from: Data(rosterPayload.utf8))
+        try check(watched.rosterWatchers?.count == 3 && watched.rosterWatchers?.scheduleWakeTitle == "Timer"
+                  && watched.rosterWatchers?.tracked.map(\.id) == ["queued", "notify"], "web watcher parity")
+        try check(try bucket(#""running":true,"bg_watch_tasks":[{"id":"w","status":"waiting_user"}]"#, unread: true) == .watching, "live watcher outranks finished")
+        try check(try bucket(#""running":true"#, unread: true) == .finished, "unread live completion")
+        try check(try bucket(#""running":true,"bg_watch_tasks":[{"id":"w","status":"running","stale":true}]"#) == .idle, "stale watch does not count")
+        try check(try bucket(#""running":false"#, unread: true) == .ended, "stopped sessions outrank stale completion")
+
+        let referenceWire = "<tm-artifact-context>\n"
+            + #"{"protocol":1,"sid":"session-1","artifacts":[{"id":"daily.html","title":"Daily report","type":"html","path":"hidden","revision":"1"},{"id":"daily.html","title":"duplicate"}]}"#
+            + "\n</tm-artifact-context>\nKeep the question"
+        let reference = try ChatArtifactReference.parse(referenceWire).unwrap()
+        try check(reference.sessionID == "session-1" && reference.items.count == 1 && reference.items.first?.label == "Daily report",
+                  "desktop artifact context keeps the unique reference")
+        try check(reference.body == "Keep the question" && ChatArtifactReference.plainDisplay("[mode:ask] " + referenceWire) == reference.body,
+                  "artifact wire context stripped without removing the user's question")
+        try check(ChatArtifactReference.parse("```\n" + referenceWire + "\n```") == nil, "fenced examples stay intact")
+        let unknown = try ChatArtifactReference.parse("<tm-artifact-context>{\"protocol\":2}</tm-artifact-context>Retain prose").unwrap()
+        try check(unknown.items.isEmpty && unknown.body == "Retain prose", "unknown protocol hides only the reserved envelope")
+
+        // A reconnected stream replay must not consume the current preview.
+        let previous = try event("canonical-previous", "assistant", "short answer")
+        let firstAppend = history.append([previous])
+        try check(firstAppend.map(\.id) == [previous.id], "first live event was newly inserted")
+        let replayed = history.append([previous])
+        try check(replayed.isEmpty, "duplicate live event cannot retire current preview")
+
+        // Stream preview: deltas accumulate, a matching settle retires the preview.
+        var preview = StreamPreview()
+        preview.append(delta: "Hello")
+        preview.append(delta: " world")
+        try check(preview.text == "Hello world", "delta accumulation")
+        preview.settle(with: [try event("a1", "assistant", "Hello world")])
+        try check(preview.isEmpty, "matching settle retires preview")
+
+        preview.append(delta: "Hello")
+        preview.settle(with: [try event("a2", "assistant", "Hello world")])
+        try check(preview.isEmpty, "mismatch settle retires preview")
+
+        preview.append(delta: "Hello world and more")
+        preview.settle(with: [try event("a3", "assistant", "Hello world")])
+        try check(preview.text == " and more", "partial settle keeps tail")
+
+        // Orphan reconcile after sdk_turn_done.
+        preview = StreamPreview()
+        preview.append(delta: "Partial answer")
+        try check(preview.isOrphaned(snapshot: "Partial answer",
+                                      among: [try event("a4", "assistant", "Partial answer complete")]),
+                  "covered snapshot is orphaned")
+        try check(!preview.isOrphaned(snapshot: "other", among: []), "different snapshot stays")
+        preview.append(delta: " more")
+        try check(!preview.isOrphaned(snapshot: "Partial answer", among: []), "newer deltas stay")
+        try check(!preview.isOrphaned(snapshot: "Totally unrelated",
+                                      among: [try event("a5", "assistant", "Partial answer complete")]),
+                  "uncovered snapshot stays")
+
+        try check(ComposerMode.agent.encode("hello") == "hello", "Agent keeps the wire prompt unchanged")
+        for mode in ComposerMode.allCases where mode != .agent {
+            let wire = mode.encode("你好")
+            let rendered = ComposerMode.decode(wire)
+            try check(rendered.mode == mode && rendered.text == "你好", "Mode badge preserves exact message body")
+            try check(mode.encode(wire) == wire, "A previously tagged draft is not double prefixed")
+        }
+        try check(ComposerMode.decode("[mode:plan]literal").mode == .agent, "Literal text is not treated as a tag")
+        try check(ComposerMode.decode("[mode:] nope").mode == .agent, "Invalid mode is not rendered as a tag")
+        print("PASS desktop composer mode wire format and visible message decoding")
+
+        print("PASS URL acceptance, plaintext flag, optimistic echo, FIFO, replay, catch-up order, retry, late reconcile, preview settle and orphan rules")
     }
 }

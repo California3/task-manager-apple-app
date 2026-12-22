@@ -1,12 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 ClientTests/test_chat_host_latency.py
+python3 ClientTests/test_plain_wire.py
 compiler="${SWIFTC:-swiftc}"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-"$compiler" -frontend -parse TaskManager/*.swift WorkspaceUITests/*.swift
-args=(-warnings-as-errors)
+"$compiler" -frontend -parse -enable-bare-slash-regex TaskManager/*.swift WorkspaceUITests/*.swift
+args=(-warnings-as-errors -enable-bare-slash-regex)
 if [[ "$(uname -s)" == Linux ]]; then args+=(-use-ld=bfd); fi
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift \
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift \
   ClientTests/SessionRequests.swift -o "$work/check-client"
 "$work/check-client"
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift \
+  TaskManager/NativeUpdatesView.swift TaskManager/NativeUpdateCatalog.swift ClientTests/NativeUpdateCatalogRequests.swift -o "$work/check-update-catalog"
+"$work/check-update-catalog"
+"$compiler" "${args[@]}" TaskManager/TaskTranscriptCard.swift ClientTests/TranscriptCards.swift -o "$work/check-transcript-cards"
+"$work/check-transcript-cards"
+"$compiler" "${args[@]}" TaskManager/AskUserQuestionCard.swift TaskManager/RunnerQuestionCard.swift ClientTests/AskUserQuestion.swift -o "$work/check-agent-question"
+"$work/check-agent-question"
+if [[ "$(uname -s)" == Darwin ]]; then
+  "$compiler" "${args[@]}" TaskManager/ChatMarkdown.swift ClientTests/MarkdownCheck.swift -o "$work/check-markdown"
+  "$work/check-markdown"
+fi

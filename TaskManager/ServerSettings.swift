@@ -69,61 +69,102 @@ struct ServerSettings: View {
     }
     @State private var address = ""
     @State private var token = ""
+    @State private var authenticationExpanded = false
     @State private var testing = false
     @State private var error: String?
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable { case address, token }
 
     var body: some View {
         NavigationStack {
             Form {
-                if !profiles.isEmpty {
-                    Section("Saved servers") {
-                        ForEach(profiles, id: \.self) { server in
-                            Button(server) { address = server }
-                                .disabled(testing)
+                Section {
+                    if !profiles.isEmpty {
+                        Menu {
+                            ForEach(profiles, id: \.self) { server in
+                                Button {
+                                    focusedField = nil
+                                    address = server
+                                } label: {
+                                    if server == address {
+                                        Label(server, systemImage: "checkmark")
+                                    } else {
+                                        Text(server)
+                                    }
+                                }
+                                .accessibilityIdentifier("saved-server:" + server)
+                            }
+                        } label: {
+                            HStack {
+                                Label("Saved servers", systemImage: "server.rack")
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                     }
-                }
-                Section {
-                    TextField("https://example.invalid or http://192.168.1.10:7729", text: $address)
+                    TextField("https://server.example.com", text: $address)
                         .textContentType(.URL)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .focused($focusedField, equals: .address)
                         .accessibilityLabel("Server URL")
                         .onChange(of: address) { _, newAddress in
-                            token = ""
-                            if profiles.contains(newAddress) {
-                                do { token = try ServerCredential.read(newAddress) }
-                                catch { self.error = error.localizedDescription }
-                            }
+                            // Only look up a credential for an exact saved server.
+                            loadCredential(for: newAddress)
                         }
-                    SecureField("Optional access token", text: $token)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
                     if TaskManagerAPI.isPlaintextHTTP(address) {
-                        Label("This connection uses plain HTTP. Anything sent over it can be read or changed on the network.",
+                        Label("HTTP is not encrypted. Use it on a trusted network.",
                               systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                             .font(.footnote)
                             .accessibilityIdentifier("server-plaintext-warning")
                     }
                 } header: {
-                    Text("Task Manager server")
+                    Text("Server")
                 } footer: {
-                    Text("Enter the HTTP or HTTPS address of your Task Manager instance (IP or hostname). HTTPS certificate and host are verified. If the server requires TM_TOKEN for changes, enter it here.")
+                    Text("Enter your Task Manager server’s HTTP or HTTPS address, including the port if needed.")
                 }
                 .disabled(testing)
-                if let error {
-                    Text(error).foregroundStyle(.red)
-                        .accessibilityIdentifier("server-connection-error")
-                }
+
                 Section {
-                    if testing { ProgressView("Connecting…") }
+                    DisclosureGroup(isExpanded: $authenticationExpanded) {
+                        SecureField("Optional access token", text: $token)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .token)
+                        Text("Use the Task Manager access token if your server requires one.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } label: {
+                        Label("Authentication", systemImage: "lock")
+                            .accessibilityIdentifier("server-authentication")
+                    }
+                }
+                .disabled(testing)
+
+                if testing {
+                    Section { ProgressView("Connecting…") }
+                } else if let error {
+                    Section {
+                        Label(error, systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("server-connection-error")
+                    }
+                }
+
+                Section {
                     Button("Open Demo Workspace", action: onDemo)
                         .disabled(testing)
                 }
             }
-            .navigationTitle("Connect")
+            .navigationTitle("Connect to Server")
             .toolbar {
                 if allowCancel {
                     ToolbarItem(placement: .cancellationAction) {
@@ -133,17 +174,26 @@ struct ServerSettings: View {
             }
             .pagePrimaryAction("Connect", icon: "arrow.right",
                                enabled: !testing && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                focusedField = nil
                 Task { await connect() }
             }
             .interactiveDismissDisabled(testing)
             .onAppear {
                 address = currentAddress
-                do {
-                    token = try ServerCredential.read(currentAddress)
-                } catch {
-                    self.error = error.localizedDescription
-                }
+                loadCredential(for: currentAddress)
             }
+        }
+    }
+
+    @MainActor private func loadCredential(for server: String) {
+        error = nil
+        token = ""
+        guard profiles.contains(server) else { return }
+        do {
+            token = try ServerCredential.read(server)
+            if !token.isEmpty { authenticationExpanded = true }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -158,8 +208,11 @@ struct ServerSettings: View {
             let client = TaskManagerAPI(baseURL: url, token: cleanToken)
             try await client.checkConnection()
             try ServerCredential.save(cleanToken, for: url.absoluteString)
-            if !profiles.contains(url.absoluteString) || profileData.isEmpty {
-                let updated = Array(Set(profiles + [url.absoluteString])).sorted()
+            // Keep the last successful connection at the top of Saved servers.
+            // Failed attempts don't reorder or create a profile.
+            let connected = url.absoluteString
+            let updated = [connected] + profiles.filter { $0 != connected }
+            if updated != profiles || profileData.isEmpty {
                 profileData = try JSONEncoder().encode(updated)
             }
             onConnect(client)
