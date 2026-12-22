@@ -19,7 +19,7 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil) throws -> XCUIApplication {
+    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil, inspectKeyboard: Bool = false) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("The HTTPS peer runs on the simulator host.")
         #else
@@ -34,6 +34,7 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         if attachmentFixture { app.launchEnvironment["TM_UI_ATTACHMENT_FIXTURE"] = "1" }
         if sid == "scroll-stress" { app.launchEnvironment["TM_UI_TRANSCRIPT_EXTENT"] = "1" }
+        if inspectKeyboard { app.launchEnvironment["TM_UI_KEYBOARD_GEOMETRY"] = "1" }
         if duoBook { app.launchEnvironment["TM_UI_DUO_BOOK"] = "1" }
         XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
         app.launch()
@@ -3654,7 +3655,7 @@ final class WorkspaceFlowTests: XCTestCase {
     @MainActor
     func testPadComposerHasRestingBottomGutter() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Tests the iPad bottom gutter.")
-        let app = try openChat("composer-review", landscape: true)
+        let app = try openChat("composer-review", landscape: true, inspectKeyboard: true)
         let editor = app.textViews["chat-composer"]
         let send = app.buttons["chat-send"]
         let window = app.windows.firstMatch
@@ -3673,6 +3674,8 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(restingGap, 14,
                                     "The resting input hugs neither the iPad window edge nor the home indicator.")
+        func keyboardState() -> String { editor.value as? String ?? "<unavailable>" }
+        let restingKeyboardState = keyboardState()
         let initialWindow = window.frame
         let initialSend = send.frame
         let initialEditor = editor.frame
@@ -3689,6 +3692,7 @@ final class WorkspaceFlowTests: XCTestCase {
             XCTAssertTrue(hide.waitForExistence(timeout: 8))
             let openKeyboard = keyboard.frame
             let openSend = send.frame
+            let openKeyboardState = keyboardState()
             hide.tap()
             XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
 
@@ -3704,9 +3708,23 @@ final class WorkspaceFlowTests: XCTestCase {
             let finalEditor = editor.frame
             let finalHistory = history.frame
             let actualGap = finalWindow.maxY - finalSend.maxY
+            let hiddenKeyboardState = keyboardState()
+            var appDismiss = "not needed"
+            if abs(actualGap - restingGap) > 2 {
+                // Keep the original Hide Keyboard result. Separately try the
+                // transcript's existing tap-to-dismiss, without refocusing first.
+                history.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.42)).tap()
+                let recoveryDeadline = Date.now.addingTimeInterval(3)
+                while abs(bottomGap() - restingGap) > 2, Date.now < recoveryDeadline {
+                    RunLoop.current.run(until: Date.now.addingTimeInterval(0.15))
+                }
+                appDismiss = "gap=\(bottomGap()), \(keyboardState())"
+            }
             let summary = "Gutter: \(restingGap) → \(actualGap) pt (pass \(pass)); "
                 + "window \(initialWindow) → \(finalWindow); send \(initialSend) → \(openSend) → \(finalSend); "
-                + "editor \(initialEditor) → \(finalEditor); history \(initialHistory) → \(finalHistory); keyboard \(openKeyboard)"
+                + "editor \(initialEditor) → \(finalEditor); history \(initialHistory) → \(finalHistory); keyboard \(openKeyboard); "
+                + "rest [\(restingKeyboardState)] shown [\(openKeyboardState)] "
+                + "hidden [\(hiddenKeyboardState)] app tap [\(appDismiss)]"
             XCTAssertEqual(actualGap, restingGap, accuracy: 2, summary)
             XCTAssertEqual(finalEditor.minY, initialEditor.minY, accuracy: 2, summary)
             XCTAssertEqual(finalHistory.maxY, initialHistory.maxY, accuracy: 2, summary)

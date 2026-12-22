@@ -23,8 +23,24 @@ final class CompletionTextView: UITextView {
     #if DEBUG && targetEnvironment(simulator)
     // XCUITest exposes text but not UITextView's selected UTF-16 range.
     private let inspectSelection = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000006"
+    private let inspectKeyboard = ProcessInfo.processInfo.environment["TM_UI_KEYBOARD_GEOMETRY"] == "1"
+
     override var accessibilityValue: String? {
-        get { inspectSelection ? "\(text ?? "") [\(selectedRange.location),\(selectedRange.length)]" : super.accessibilityValue }
+        get {
+            if inspectKeyboard, let window {
+                var responder: UIResponder? = next
+                while let current = responder, !(current is UIViewController) {
+                    responder = current.next
+                }
+                let hostBottom = (responder as? UIViewController)?.viewIfLoaded?.safeAreaInsets.bottom ?? -1
+                let guide = window.keyboardLayoutGuide.layoutFrame
+                let frame = window.bounds
+                return "focus=\(isFirstResponder) windowBottom=\(window.safeAreaInsets.bottom) "
+                    + "hostBottom=\(hostBottom) guideHeight=\(guide.height) guideY=\(guide.minY) "
+                    + "windowHeight=\(frame.height)"
+            }
+            return inspectSelection ? "\(text ?? "") [\(selectedRange.location),\(selectedRange.length)]" : super.accessibilityValue
+        }
         set { super.accessibilityValue = newValue }
     }
     #endif
