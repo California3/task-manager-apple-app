@@ -1686,7 +1686,7 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 10))
         if UIDevice.current.userInterfaceIdiom == .phone {
             let bottomGap = app.frame.maxY - send.frame.maxY
-            XCTAssertGreaterThanOrEqual(bottomGap, 20, "Composer must stay clear of bottom tab chrome and screen gestures.")
+            XCTAssertGreaterThanOrEqual(bottomGap, 8, "Composer must stay clear of bottom tab chrome and screen gestures.")
             XCTAssertLessThan(bottomGap, 110, "Avoid unnecessary empty bottom bands.")
         }
         let watcher = app.buttons["composer-watchers"]
@@ -3738,7 +3738,11 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 8))
         let tabBar = app.tabBars.firstMatch
         let edge = tabBar.exists && tabBar.isHittable ? tabBar.frame.minY : window.frame.maxY
-        XCTAssertGreaterThanOrEqual(edge - send.frame.maxY, 20, "Leave a visual gutter between the composer and bottom tab chrome.")
+        let restingGap = edge - send.frame.maxY
+        XCTAssertGreaterThanOrEqual(restingGap, 8, "Leave a visual gutter between the composer and bottom tab chrome.")
+        XCTAssertLessThanOrEqual(restingGap, tabBar.exists && tabBar.isHittable ? 24 : 54,
+                                 "Do not add a second large gap beyond the native safe area.")
+        print("Resting composer clearance: \(restingGap) pt")
         capture("Phone composer with bottom gutter")
         editor.tap()
         let keyboard = app.keyboards.firstMatch

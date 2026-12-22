@@ -1726,14 +1726,17 @@ private struct TranscriptView: View {
         ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true
     }
 
-    private var composerBottomGutter: CGFloat {
+    private func composerBottomGutter(usesDuoOuterToolbar: Bool) -> CGFloat {
         // Keep spacing outside the glass composer, including when a native tab bar
         // is visible. Never subtract from the safe area: Duo posture changes and
         // the system keyboard can both change that inset independently.
         if ProcessInfo.processInfo.isiOSAppOnMac || UIDevice.current.userInterfaceIdiom == .pad {
             return 12
         }
-        return composerFocused ? 8 : 20
+        // Duo uses floating side controls, not a bottom tab bar. Its system
+        // inset is sufficient, so use a smaller visual clearance.
+        if duoInnerLayout || usesDuoOuterToolbar { return 6 }
+        return composerFocused ? 8 : 10
     }
 
     private var viewportMayBeBlank: Bool {
@@ -2504,7 +2507,7 @@ private struct TranscriptView: View {
                     }
                 }
                 .padding(.horizontal, wideWorkspace ? 22 : 14)
-                .padding(.bottom, composerBottomGutter)
+                .padding(.bottom, composerBottomGutter(usesDuoOuterToolbar: usesDuoOuterToolbar))
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
