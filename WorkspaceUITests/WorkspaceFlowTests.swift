@@ -3659,22 +3659,34 @@ final class WorkspaceFlowTests: XCTestCase {
         let send = app.buttons["chat-send"]
         let window = app.windows.firstMatch
         XCTAssertTrue(send.waitForExistence(timeout: 8))
-        let restingGap = window.frame.maxY - send.frame.maxY
+        let keyboard = app.keyboards.firstMatch
+        func bottomGap() -> CGFloat { window.frame.maxY - send.frame.maxY }
+        var restingGap = bottomGap()
+        var stableSamples = 0
+        waitUntil("The iPad navigation and its resting composer must finish laying out.") {
+            let next = bottomGap()
+            stableSamples = !keyboard.exists && abs(restingGap - next) <= 0.5 ? stableSamples + 1 : 0
+            restingGap = next
+            return stableSamples >= 3
+        }
         XCTAssertGreaterThanOrEqual(restingGap, 14,
                                     "The resting input hugs neither the iPad window edge nor the home indicator.")
         capture("iPad landscape composer with bottom gutter")
-        editor.tap()
-        let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
-        XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 2)
-        XCTAssertLessThan(send.frame.maxY, window.frame.maxY - restingGap - 60,
-                          "The composer moves up with the system keyboard and its accessory row.")
-        let hide = keyboard.buttons["Hide keyboard"].firstMatch
-        XCTAssertTrue(hide.waitForExistence(timeout: 8))
-        hide.tap()
-        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
-        waitUntil("Dismissing the keyboard restores the resting bottom margin.") {
-            abs(window.frame.maxY - send.frame.maxY - restingGap) <= 2
+        for pass in 1...2 {
+            editor.tap()
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+            XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY + 2)
+            XCTAssertLessThan(send.frame.maxY, window.frame.maxY - restingGap - 60,
+                              "The composer moves up with the system keyboard and its accessory row.")
+            let hide = keyboard.buttons["Hide keyboard"].firstMatch
+            XCTAssertTrue(hide.waitForExistence(timeout: 8))
+            hide.tap()
+            XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
+            waitUntil("Dismissing the keyboard restores the resting bottom margin (pass \(pass)).") {
+                abs(bottomGap() - restingGap) <= 2
+            }
+            XCTAssertEqual(bottomGap(), restingGap, accuracy: 2,
+                           "Pass \(pass): window \(window.frame), send button \(send.frame)")
         }
     }
 

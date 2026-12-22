@@ -1357,6 +1357,30 @@ private struct ConversationDirectorySearch: ViewModifier {
     }
 }
 
+/// A docked software keyboard changes the available height, not the footer's
+/// vertical alignment. Give the composer first claim on its measured height
+/// and always place its send row against the current safe-area bottom.
+private struct BottomAnchoredChatLayout: Layout {
+    let spacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let measured = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
+        return CGSize(width: proposal.width ?? measured.map(\.width).max() ?? 0,
+                      height: proposal.height ?? max(0, measured.map(\.height).reduce(0, +) + spacing))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard subviews.count == 2 else { return }
+        let footer = subviews[1]
+        let footerHeight = min(bounds.height, footer.sizeThatFits(.init(width: bounds.width, height: nil)).height)
+        let contentHeight = min(bounds.height, max(0, bounds.height - footerHeight - spacing))
+        subviews[0].place(at: bounds.origin, anchor: .topLeading,
+                          proposal: .init(width: bounds.width, height: contentHeight))
+        footer.place(at: CGPoint(x: bounds.midX, y: bounds.maxY), anchor: .bottom,
+                     proposal: .init(width: bounds.width, height: footerHeight))
+    }
+}
+
 private struct ChatScrollEdgeEffect: ViewModifier {
     let showsBottomGlass: Bool
 
@@ -2119,8 +2143,15 @@ private struct TranscriptView: View {
         let glassOverlap: CGFloat = tabletopDivision == nil && !hasFooterNotice && !paused && supportsComposer
             && (canChooseMode || !usesDuoOuterToolbar) ? 48 : 0
         let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
-        let layout = tabletopDivision.map { AnyLayout(DuoTabletopChatLayout(division: $0)) }
-            ?? AnyLayout(VStackLayout(spacing: hasFooterNotice ? 8 : -glassOverlap))
+        let spacing: CGFloat = hasFooterNotice ? 8 : -glassOverlap
+        let layout: AnyLayout
+        if let tabletopDivision {
+            layout = AnyLayout(DuoTabletopChatLayout(division: tabletopDivision))
+        } else if UIDevice.current.userInterfaceIdiom == .pad, !ProcessInfo.processInfo.isiOSAppOnMac {
+            layout = AnyLayout(BottomAnchoredChatLayout(spacing: spacing))
+        } else {
+            layout = AnyLayout(VStackLayout(spacing: spacing))
+        }
         return layout {
             ScrollView {
                 transcriptStack(glassOverlap: glassOverlap)
