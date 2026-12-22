@@ -267,8 +267,9 @@ class Chat:
 CHAT_PHOTO_FIXTURE = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x18\x00\x00\x00\x18\x08\x02\x00\x00\x00o\x15\xaa\xaf\x00\x00\x00\x1fIDATx\x9cc\x10\xc9x@\x15\xc40j\xd0\xa8A\xa3\x06\x8d\x1a4j\xd0\xa8A\x03o\x10\x00,\xc2\x0f.\xf6\xe0[0\x00\x00\x00\x00IEND\xaeB`\x82'
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, *_):
-        pass
+    def log_message(self, fmt, *args):
+        if self.path.startswith("/qa-artifact/"):
+            print(fmt % args, flush=True)
 
     def reply(self, status, payload):
         data = json.dumps(payload).encode()
@@ -290,6 +291,8 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
+                if instance == "/qa-artifact":
+                    self.server.instances[instance] = {"sample": Chat("sample")}
                 if instance.endswith("-000000000051"):
                     self.server.instances[instance] = {"image-chat": Chat("image-chat")}
                 if instance.endswith("-000000000053"):
@@ -364,6 +367,20 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         request = urlsplit(self.path)
+        if request.path.endswith("/qa-artifact/plugins/artifacts/static/proxy-test.js"):
+            if self.headers.get("Authorization"):
+                return self.reply(403, {})
+            data = b"document.getElementById('proxy-script').hidden=false;"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if request.path.endswith("/qa-artifact/plugins/artifacts/api/proxy-test"):
+            if self.headers.get("Authorization"):
+                return self.reply(403, {})
+            return self.reply(200, {"marker": "Scoped API loaded"})
         if request.path.endswith("/plugins/artifacts/"):
             values = parse_qs(request.query)
             expected = {"sample-art": "Sample notes", "report-art": "Change report"}
@@ -377,6 +394,11 @@ class Handler(BaseHTTPRequestHandler):
                 "'preview'"
                 ').hidden=false">Open preview</button><article id="preview" hidden>Artifact preview loaded</article>'
             ).encode()
+            if request.path.startswith("/qa-artifact/"):
+                html += ("""<article id="proxy-script" hidden>Scoped script loaded</article><article id="proxy-api"></article><article id="proxy-egress"></article>
+<script>if (typeof RTCPeerConnection === 'undefined' && typeof WebSocket === 'undefined' && typeof WebTransport === 'undefined') document.getElementById('proxy-egress').textContent='Alternate transports disabled';</script>
+<script src="static/proxy-test.js"></script>
+<script>fetch('api/proxy-test').then(r=>r.json()).then(v=>document.getElementById('proxy-api').textContent=v.marker);</script>""").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))

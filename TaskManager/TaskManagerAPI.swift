@@ -138,8 +138,12 @@ struct TaskManagerAPI {
     let baseURL: URL
     let token: String
     let transport: URLSession
-    /// True for the default (non-injected) transport, i.e. real app traffic.
-    private let usesDefaultTransport: Bool
+    /// True for real app traffic, including app-scoped proxies; URLProtocol
+    /// fixtures keep the injected transport and don't open raw TCP sockets.
+    private let usesNativeTransport: Bool
+    #if canImport(Network)
+    let scopedProxy: ServerProxyTunnel?
+    #endif
 
     init(baseURL: URL, token: String) {
         self.init(baseURL: baseURL, token: token, transport: Self.session)
@@ -149,12 +153,28 @@ struct TaskManagerAPI {
         self.baseURL = baseURL
         self.token = token
         self.transport = transport
-        self.usesDefaultTransport = transport === Self.session
+        self.usesNativeTransport = transport === Self.session
+        #if canImport(Network)
+        self.scopedProxy = nil
+        #endif
     }
+
+    #if canImport(Network)
+    /// Uses a proxy only for this server's client. Retains ATS, trust, and
+    /// redirect handling; unavailable proxies must never fall back to direct.
+    init(baseURL: URL, token: String, appScopedProxy proxy: ServerProxyTunnel) {
+        self.baseURL = baseURL
+        self.token = token
+        self.transport = Self.makeSession { $0.proxyConfigurations = [proxy.configuration] }
+        self.usesNativeTransport = true
+        self.scopedProxy = proxy
+    }
+    #endif
 
     enum Failure: LocalizedError {
         case invalidURL
         case invalidResponse
+        case quickConnectPortal
         case http(Int)
 
         var errorDescription: String? {
@@ -163,6 +183,8 @@ struct TaskManagerAPI {
                 return "Enter an HTTP or HTTPS server address without a username, password, query, or fragment."
             case .invalidResponse:
                 return "The server did not return a Task Manager response."
+            case .quickConnectPortal:
+                return "This QuickConnect address opened a Synology web portal, not the Task Manager API. Use a reachable Task Manager server URL or another connection method."
             case .http(401), .http(403):
                 return "Access denied. Check the server address, credentials, and access rules."
             case .http(let status) where (300..<400).contains(status):
@@ -221,8 +243,33 @@ struct TaskManagerAPI {
 
     func checkConnection() async throws {
         struct Health: Decodable { let ok: Bool; let knownStatuses: [String] }
+        if Self.isSynologyQuickConnectHost(baseURL.host) {
+            // This is not a QuickConnect relay implementation. Check a
+            // manually entered endpoint without giving a browser portal the
+            // Task Manager token. Only follow up on a JSON API response.
+            let probe = try await resourceResponse(["api", "health"], query: [], method: "GET", body: nil,
+                                                   contentType: nil, headers: [:], rawText: false, includeToken: false)
+            if probe.headers["content-type"]?.lowercased().contains("text/html") == true || (300..<400).contains(probe.status) {
+                throw Failure.quickConnectPortal
+            }
+            if (200..<300).contains(probe.status) {
+                let health = try decode(Health.self, from: probe.data, status: probe.status)
+                guard health.ok else { throw Failure.invalidResponse }
+                if token.isEmpty { return }
+            } else {
+                guard [401, 403].contains(probe.status),
+                      (try? JSONSerialization.jsonObject(with: probe.data)) is [String: Any] else {
+                    throw Failure.http(probe.status)
+                }
+            }
+        }
         let health: Health = try await request(["api", "health"])
         guard health.ok else { throw Failure.invalidResponse }
+    }
+
+    static func isSynologyQuickConnectHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) else { return false }
+        return ["quickconnect.to", "quickconnect.cn"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
     func items(_ kind: WorkItem.Kind, search: String = "", archivedOnly: Bool = false) async throws -> [WorkItem] {
@@ -496,8 +543,8 @@ struct TaskManagerAPI {
         defer { try? fm.removeItem(at: staging) }
 
         #if canImport(Network)
-        if baseURL.scheme == "http", usesDefaultTransport {
-            let status = try await PlainTextTransport.download(request, allowedStatuses: allowedStatuses, to: staging)
+        if (baseURL.scheme == "http" || scopedProxy != nil), usesNativeTransport {
+            let status = try await PlainTextTransport.download(request, allowedStatuses: allowedStatuses, to: staging, proxy: scopedProxy)
             guard allowedStatuses.contains(status) else { throw Failure.http(status) }
             try Task.checkCancellation()
             try fm.moveItem(at: staging, to: destination)
@@ -505,7 +552,7 @@ struct TaskManagerAPI {
         }
         #endif
         #if canImport(Darwin)
-        if usesDefaultTransport {
+        if usesNativeTransport {
             let (url, response) = try await transport.download(for: request)
             defer { try? fm.removeItem(at: url) }
             guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
@@ -1065,8 +1112,8 @@ struct TaskManagerAPI {
         guard var request = streamRequest(sid) else { throw Failure.invalidURL }
         request.timeoutInterval = 60
         #if canImport(Network)
-        if baseURL.scheme == "http", usesDefaultTransport {
-            let exchange = try await PlainTextTransport.eventStream(request)
+        if (baseURL.scheme == "http" || scopedProxy != nil), usesNativeTransport {
+            let exchange = try await PlainTextTransport.eventStream(request, proxy: scopedProxy)
             guard exchange.status == 200 else { throw Failure.http(exchange.status) }
             return LiveLines(wrapping: exchange.stream)
         }
@@ -1081,8 +1128,8 @@ struct TaskManagerAPI {
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 60
         #if canImport(Network)
-        if baseURL.scheme == "http", usesDefaultTransport {
-            let exchange = try await PlainTextTransport.eventStream(request, maxLineBytes: cap)
+        if (baseURL.scheme == "http" || scopedProxy != nil), usesNativeTransport {
+            let exchange = try await PlainTextTransport.eventStream(request, maxLineBytes: cap, proxy: scopedProxy)
             guard exchange.status == 200 else { throw Failure.http(exchange.status) }
             guard exchange.headers["content-type"]?.split(separator: ";").first?.lowercased() == "text/event-stream"
             else { throw Failure.invalidResponse }
@@ -1192,9 +1239,10 @@ struct TaskManagerAPI {
 
     private func resourceResponse(
         _ segments: [String], query: [URLQueryItem], method: String?, body: Data?,
-        contentType: String?, headers: [String: String], rawText: Bool, timeout: TimeInterval = 15
+        contentType: String?, headers: [String: String], rawText: Bool, timeout: TimeInterval = 15, includeToken: Bool = true
     ) async throws -> (status: Int, data: Data, headers: [String: String]) {
         guard var request = makeRequest(segments, query: query, body: body) else { throw Failure.invalidURL }
+        if !includeToken { request.setValue(nil, forHTTPHeaderField: "Authorization") }
         request.timeoutInterval = timeout
         let allowed = Set(["x-tab-token", "x-settings-token", "content-range"])
         for (name, value) in headers {
@@ -1216,8 +1264,8 @@ struct TaskManagerAPI {
         // prefix, query and same-origin credential rule) comes straight from
         // `makeRequest`, so the wire target always matches what the
         // URLSession path would have produced.
-        if baseURL.scheme == "http", usesDefaultTransport {
-            let response = try await PlainTextTransport.perform(request, timeout: timeout)
+        if (baseURL.scheme == "http" || scopedProxy != nil), usesNativeTransport {
+            let response = try await PlainTextTransport.perform(request, timeout: timeout, proxy: scopedProxy)
             return (response.status, response.body, response.headers)
         }
         #endif
@@ -1269,14 +1317,17 @@ struct TaskManagerAPI {
         return request
     }
 
-    private static let session: URLSession = {
+    private static let session = makeSession()
+
+    private static func makeSession(configure: (URLSessionConfiguration) -> Void = { _ in }) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
+        configure(configuration)
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-    }()
+    }
 
     /// Transport guard for the URLSession (HTTPS) path.
     ///

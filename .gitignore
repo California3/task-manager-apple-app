@@ -10,3 +10,8 @@ xcuserdata/
 
 __pycache__/
 *.pyc
+
+ThirdParty/TailscaleKit.xcframework/
+ThirdParty/NOTICES.draft.txt
+ThirdParty/.tailscale-kit-source
+ThirdParty/.tailscale-kit-new-*

@@ -12,8 +12,9 @@ private final class Interceptor: URLProtocol {
         do {
             guard !Self.pending.isEmpty else { throw Check.failed("unexpected request") }
             let (status, data) = try Self.pending.removeFirst()(request)
+            let contentType = data.starts(with: Data("<html".utf8)) ? "text/html" : "application/json"
             let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil,
-                                           headerFields: ["Content-Type": "application/json"])!
+                                           headerFields: ["Content-Type": contentType])!
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
@@ -64,6 +65,30 @@ struct SessionRequests {
         let root = try TaskManagerAPI.serverURL("https://example.invalid/work/")
         let secret = UUID().uuidString
         let api = TaskManagerAPI(baseURL: root, token: secret, transport: transport)
+        let qcRoot = try TaskManagerAPI.serverURL("https://fixture.quickconnect.to/tsm")
+        let qc = TaskManagerAPI(baseURL: qcRoot, token: secret, transport: transport)
+        Interceptor.pending.append { req in
+            try check(req.url?.path == "/tsm/api/health" && req.value(forHTTPHeaderField: "Authorization") == nil,
+                      "QuickConnect portal must never receive the Task Manager token")
+            return (200, Data("<html><title>Access via Synology</title></html>".utf8))
+        }
+        do {
+            try await qc.checkConnection()
+            throw Check.failed("HTML portal cannot be treated as a healthy server")
+        } catch TaskManagerAPI.Failure.quickConnectPortal { }
+        try check(Interceptor.pending.isEmpty, "No authenticated follow-up after HTML portal")
+        Interceptor.pending.append { req in
+            try check(req.value(forHTTPHeaderField: "Authorization") == nil, "JSON endpoint preflight remains unauthenticated")
+            return (200, Data(#"{"ok":true,"knownStatuses":[]}"#.utf8))
+        }
+        Interceptor.pending.append { req in
+            try check(req.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret, "Verified reachable endpoint retains typed credentials")
+            return (200, Data(#"{"ok":true,"knownStatuses":[]}"#.utf8))
+        }
+        try await qc.checkConnection()
+        try check(TaskManagerAPI.isSynologyQuickConnectHost("fixture.quickconnect.cn") &&
+                  !TaskManagerAPI.isSynologyQuickConnectHost("quickconnect.to.invalid"), "Exact official domain suffix")
+        print("PASS QuickConnect portal is distinguished from an actual reachable API")
         Interceptor.pending.append { req in
             let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             try check(req.url?.path == "/work/api/claudes/search" && req.httpMethod == "GET" &&

@@ -1,4 +1,6 @@
+import OSLog
 import SwiftUI
+import UIKit
 import WebKit
 
 struct ArtifactsListView: View {
@@ -65,7 +67,7 @@ struct ArtifactWebView: View {
     var body: some View {
         Group {
             if let url = api.artifactViewerURL(session: sessionID, artifact: artifactID) {
-                ArtifactBrowser(url: url, loading: $loading, failure: $failure)
+                ArtifactBrowser(url: url, proxy: api.scopedProxy, loading: $loading, failure: $failure)
                     .id(attempt)
                     .overlay {
                         if let failure {
@@ -97,6 +99,7 @@ struct ArtifactWebView: View {
 
 private struct ArtifactBrowser: UIViewRepresentable {
     let url: URL
+    let proxy: ServerProxyTunnel?
     @Binding var loading: Bool
     @Binding var failure: String?
 
@@ -105,6 +108,38 @@ private struct ArtifactBrowser: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        let coordinator = context.coordinator
+        if let proxy, let route = ScopedArtifactRoute(viewer: url) {
+            let handler = ScopedArtifactSchemeHandler(route: route, proxy: proxy)
+            coordinator.handler = handler
+            coordinator.scopedURL = route.viewerURL
+            config.setURLSchemeHandler(handler, forURLScheme: ScopedArtifactRoute.scheme)
+            // The scoped plugin uses HTTP GET resources and local scripts.
+            // WebRTC and similar alternate transports are not needed here and
+            // cannot be routed through the URL scheme handler. Disable them
+            // in every document before its content runs; regular resource
+            // loading remains protected by the content rules and CSP.
+            config.userContentController.addUserScript(WKUserScript(source: """
+                for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport', 'WebSocket']) {
+                    try { Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); } catch (_) {}
+                }
+                """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            config.userContentController.add(coordinator, name: "tmScopedArtifactShare")
+            config.userContentController.addUserScript(WKUserScript(
+                source: """
+                document.addEventListener('click', event => {
+                    const button = event.target instanceof Element ? event.target.closest('#share-button') : null;
+                    if (!button || !event.isTrusted) return;
+                    const active = document.querySelector('[data-artifact-id][aria-selected="true"]');
+                    const id = active?.dataset.artifactId || new URLSearchParams(location.search).get('artifact');
+                    if (!id) return;
+                    event.preventDefault(); event.stopImmediatePropagation();
+                    window.webkit.messageHandlers.tmScopedArtifactShare.postMessage(id);
+                    button.textContent = 'Copied';
+                    setTimeout(() => { button.textContent = 'Share'; }, 1800);
+                }, true);
+                """, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         // The plugin normally adds this in its iframe bootstrap. Match its
         // embedded chrome in WebKit without injecting credentials or a bridge.
@@ -117,7 +152,27 @@ private struct ArtifactBrowser: UIViewRepresentable {
         browser.navigationDelegate = context.coordinator
         browser.isOpaque = false
         browser.backgroundColor = .clear
-        browser.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        if proxy == nil {
+            browser.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        } else if let scopedURL = coordinator.scopedURL, coordinator.handler != nil {
+            coordinator.prepare = Task { [weak browser, weak coordinator] in
+                do {
+                    let rules = try await ScopedArtifactSchemeHandler.networkBlockList()
+                    guard !Task.isCancelled, let browser, let coordinator else { return }
+                    browser.configuration.userContentController.add(rules)
+                    browser.load(URLRequest(url: scopedURL, cachePolicy: .reloadIgnoringLocalCacheData))
+                    coordinator.prepare = nil
+                } catch {
+                    guard !Task.isCancelled, let coordinator else { return }
+                    coordinator.owner.failure = "Couldn’t isolate the artifact browser. No direct connection was attempted."
+                    coordinator.owner.loading = false
+                    coordinator.prepare = nil
+                }
+            }
+        } else {
+            coordinator.owner.failure = "Couldn’t prepare the artifact connection."
+            coordinator.owner.loading = false
+        }
         return browser
     }
 
@@ -126,36 +181,85 @@ private struct ArtifactBrowser: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ browser: WKWebView, coordinator: Coordinator) {
+        coordinator.prepare?.cancel()
         browser.navigationDelegate = nil
         browser.stopLoading()
+        coordinator.handler?.invalidate()
+        if coordinator.handler != nil {
+            browser.configuration.userContentController.removeScriptMessageHandler(forName: "tmScopedArtifactShare")
+        }
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         var owner: ArtifactBrowser
+        var handler: ScopedArtifactSchemeHandler?
+        var scopedURL: URL?
+        var prepare: Task<Void, Never>?
+
+        private var expectedURL: URL { scopedURL ?? owner.url }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "tmScopedArtifactShare", message.frameInfo.isMainFrame,
+                  let current = message.frameInfo.request.url, allowsPluginPage(current),
+                  handler != nil, let id = message.body as? String,
+                  !id.isEmpty, id.utf8.count <= 256,
+                  var components = URLComponents(url: owner.url, resolvingAgainstBaseURL: false),
+                  let session = components.queryItems?.first(where: { $0.name == "sid" })?.value
+            else { return }
+            components.queryItems = [.init(name: "sid", value: session), .init(name: "artifact", value: id)]
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            components.fragment = nil
+            if let url = components.url { UIPasteboard.general.string = url.absoluteString }
+        }
         init(_ owner: ArtifactBrowser) { self.owner = owner }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            guard let target = action.targetFrame, let url = action.request.url else {
+            guard let url = action.request.url else {
                 decisionHandler(.cancel)
                 return
             }
-            if target.isMainFrame {
-                decisionHandler(allowsPluginPage(url) ? .allow : .cancel)
+            let allowedPage = allowsPluginPage(url)
+            #if DEBUG
+            if handler != nil {
+                Logger(subsystem: "com.california3.taskmanager.routeui", category: "RouteArtifact").debug("Action: scheme=\(url.scheme ?? "none", privacy: .public), main=\(action.targetFrame?.isMainFrame ?? false, privacy: .public), frame=\(action.targetFrame != nil, privacy: .public), page=\(allowedPage, privacy: .public), sameOrigin=\(TaskManagerAPI.sameOrigin(url, self.expectedURL), privacy: .public)")
+            }
+            #endif
+            // Some iOS versions do not expose a target frame during the
+            // initial application-initiated custom-scheme navigation.
+            // Allow only the exact mapped viewer page in that case, never
+            // a new-window navigation to another URL.
+            if action.targetFrame == nil {
+                decisionHandler(handler != nil && allowedPage ? .allow : .cancel)
+                return
+            }
+            if action.targetFrame?.isMainFrame == true {
+                decisionHandler(allowedPage ? .allow : .cancel)
             } else {
                 // Existing artifact HTML is already sandboxed by the plugin.
                 // Keep its frame navigation on the configured service.
                 let localFrame = ["about", "blob"].contains(url.scheme?.lowercased() ?? "")
-                decisionHandler(localFrame || TaskManagerAPI.sameOrigin(url, owner.url) ? .allow : .cancel)
+                decisionHandler(localFrame || TaskManagerAPI.sameOrigin(url, expectedURL) ? .allow : .cancel)
             }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
             guard response.isForMainFrame else { decisionHandler(.allow); return }
+            #if DEBUG
+            if handler != nil {
+                let allowedPage = response.response.url.map { allowsPluginPage($0) } ?? false
+                Logger(subsystem: "com.california3.taskmanager.routeui", category: "RouteArtifact").debug("Response: page=\(allowedPage, privacy: .public), HTTP=\((response.response as? HTTPURLResponse)?.statusCode ?? -1, privacy: .public), show=\(response.canShowMIMEType, privacy: .public)")
+            }
+            #endif
+            let status = (response.response as? HTTPURLResponse)?.statusCode
+            // iOS may discard the HTTP status for a WKURLSchemeHandler
+            // response. Our scoped handler validates the exact viewer's
+            // upstream HTTP status and MIME before passing it here.
+            let validScopedDocument = handler != nil && status == nil &&
+                response.response.mimeType?.lowercased() == "text/html"
             if let url = response.response.url, allowsPluginPage(url),
-               let status = (response.response as? HTTPURLResponse)?.statusCode,
-               (200..<300).contains(status), response.canShowMIMEType {
+               (status.map { (200..<300).contains($0) } ?? validScopedDocument), response.canShowMIMEType {
                 decisionHandler(.allow)
             } else {
                 owner.failure = "The server didn't return the Artifacts viewer."
@@ -165,9 +269,10 @@ private struct ArtifactBrowser: UIViewRepresentable {
         }
 
         private func allowsPluginPage(_ url: URL) -> Bool {
-            guard TaskManagerAPI.sameOrigin(url, owner.url), url.user == nil, url.password == nil,
+            if let handler { return handler.route.isViewerPage(url) }
+            guard TaskManagerAPI.sameOrigin(url, expectedURL), url.user == nil, url.password == nil,
                   let actual = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                  let expected = URLComponents(url: owner.url, resolvingAgainstBaseURL: false) else { return false }
+                  let expected = URLComponents(url: expectedURL, resolvingAgainstBaseURL: false) else { return false }
             return actual.percentEncodedPath == expected.percentEncodedPath && actual.queryItems == expected.queryItems
         }
 
@@ -184,8 +289,11 @@ private struct ArtifactBrowser: UIViewRepresentable {
         }
 
         private func showFailure(_ error: Error) {
+            #if DEBUG
+            if handler != nil { Logger(subsystem: "com.california3.taskmanager.routeui", category: "RouteArtifact").error("Navigation failure: \((error as NSError).domain, privacy: .public) \((error as NSError).code, privacy: .public)") }
+            #endif
             owner.loading = false
-            if (error as NSError).code != NSURLErrorCancelled {
+            if owner.failure == nil, (error as NSError).code != NSURLErrorCancelled {
                 owner.failure = "Check that the server is reachable and the Artifacts plugin is running."
             }
         }

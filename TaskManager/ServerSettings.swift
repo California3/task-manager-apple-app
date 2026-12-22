@@ -57,10 +57,13 @@ enum ServerCredential {
 struct ServerSettings: View {
     let currentAddress: String
     let allowCancel: Bool
-    let onConnect: (TaskManagerAPI) -> Void
+    let tailnet: EmbeddedTailnetController
+    let initialError: String?
+    let onConnect: (TaskManagerAPI, ServerRoute) -> Void
     let onDemo: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage("taskManagerProfiles") private var profileData = Data()
     private var profiles: [String] {
         var saved = (try? JSONDecoder().decode([String].self, from: profileData)) ?? []
@@ -68,13 +71,31 @@ struct ServerSettings: View {
         return saved
     }
     @State private var address = ""
+    @State private var route: ServerRoute = .direct
+    @State private var routeReadable = true
+    @State private var proxyHost = ""
+    @State private var proxyPort = ""
+    @State private var proxyUsername = ""
+    @State private var proxyPassword = ""
     @State private var token = ""
     @State private var authenticationExpanded = false
     @State private var testing = false
+    @State private var provisionalTailnet = false
+    @State private var showLicenses = false
+    @State private var submitted = false
     @State private var error: String?
     @FocusState private var focusedField: Field?
 
-    private enum Field: Hashable { case address, token }
+    private enum Field: Hashable { case address, token, proxyHost, proxyPort, proxyUser, proxyPassword }
+    private var proxySettings: ServerProxySettings {
+        .init(host: proxyHost, port: proxyPort, username: proxyUsername)
+    }
+    private var canConnect: Bool {
+        guard !testing, routeReadable, !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        if route == .tailscale { return tailnet.phase == .ready }
+        if route.isProxy { return (try? proxySettings.configuration(route: route, password: proxyPassword)) != nil }
+        return true
+    }
 
     var body: some View {
         NavigationStack {
@@ -86,6 +107,7 @@ struct ServerSettings: View {
                                 Button {
                                     focusedField = nil
                                     address = server
+                                    loadRoute(for: server, legacyDefault: true)
                                 } label: {
                                     if server == address {
                                         Label(server, systemImage: "checkmark")
@@ -117,10 +139,14 @@ struct ServerSettings: View {
                         .accessibilityLabel("Server URL")
                         .onChange(of: address) { _, newAddress in
                             // Only look up a credential for an exact saved server.
+                            proxyPassword = ""
                             loadCredential(for: newAddress)
+                            loadRoute(for: newAddress, legacyDefault: false)
                         }
                     if TaskManagerAPI.isPlaintextHTTP(address) {
-                        Label("HTTP is not encrypted. Use it on a trusted network.",
+                        Label(route == .tailscale
+                              ? "HTTP does not verify the server with a TLS certificate."
+                              : "HTTP is not encrypted. Use it on a trusted network.",
                               systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
                             .font(.footnote)
@@ -132,6 +158,49 @@ struct ServerSettings: View {
                     Text("Enter your Task Manager server’s HTTP or HTTPS address, including the port if needed.")
                 }
                 .disabled(testing)
+
+                Section {
+                    Picker("Connection", selection: $route) {
+                        ForEach(ServerRoute.allCases.filter { $0 != .tailscale || tailnet.isAvailable || route == .tailscale }, id: \.self) { value in
+                            Label(value.title, systemImage: value == .direct ? "network" : value == .tailscale ? "point.3.connected.trianglepath.dotted" : "arrow.triangle.branch").tag(value)
+                        }
+                    }
+                    .accessibilityIdentifier("server-connection-route")
+                    if route == .tailscale {
+                        if tailnet.isAvailable {
+                            tailnetControls
+                            Button("Open-source licenses") { showLicenses = true }
+                        } else { Text(ServerRouteError.unavailable.localizedDescription).foregroundStyle(.secondary) }
+                    }
+                    if route.isProxy {
+                        TextField("Proxy host", text: $proxyHost)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .focused($focusedField, equals: .proxyHost)
+                            .accessibilityIdentifier("proxy-host")
+                        TextField("Proxy port", text: $proxyPort)
+                            .keyboardType(.numberPad).focused($focusedField, equals: .proxyPort)
+                            .accessibilityIdentifier("proxy-port")
+                        DisclosureGroup("Proxy authentication") {
+                            TextField("Username", text: $proxyUsername)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .focused($focusedField, equals: .proxyUser)
+                            SecureField("Password", text: $proxyPassword)
+                                .focused($focusedField, equals: .proxyPassword)
+                        }
+                    }
+                } header: {
+                    Text("Connection method")
+                } footer: {
+                    if route == .tailscale {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Only Task Manager traffic for this server uses Tailscale. Connecting registers this app as a device in your tailnet and shares connection metadata, such as its public key, network addresses and OS, with Tailscale to establish the connection.")
+                            Link("Tailscale Privacy Policy", destination: URL(string: "https://tailscale.com/legal/privacy-policy")!)
+                        }
+                    } else if route.isProxy {
+                        Text("Only this server uses the configured proxy. If it is unavailable, the app will not connect directly.")
+                    }
+                }
+                .disabled(testing || !routeReadable)
 
                 Section {
                     DisclosureGroup(isExpanded: $authenticationExpanded) {
@@ -149,9 +218,7 @@ struct ServerSettings: View {
                 }
                 .disabled(testing)
 
-                if testing {
-                    Section { ProgressView("Connecting…") }
-                } else if let error {
+                if !testing, let error {
                     Section {
                         Label(error, systemImage: "exclamationmark.circle")
                             .foregroundStyle(.red)
@@ -164,7 +231,27 @@ struct ServerSettings: View {
                         .disabled(testing)
                 }
             }
+            .frame(maxWidth: horizontalSizeClass == .regular ? 680 : .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .overlay(alignment: .center) {
+                if testing {
+                    VStack(spacing: 12) {
+                        ProgressView()
+                            .controlSize(.large)
+                        Text("Connecting…")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Connecting to server")
+                    .accessibilityIdentifier("server-connection-loading")
+                }
+            }
             .navigationTitle("Connect to Server")
+            .navigationBarTitleDisplayMode(horizontalSizeClass == .regular ? .inline : .automatic)
             .toolbar {
                 if allowCancel {
                     ToolbarItem(placement: .cancellationAction) {
@@ -173,15 +260,98 @@ struct ServerSettings: View {
                 }
             }
             .pagePrimaryAction("Connect", icon: "arrow.right",
-                               enabled: !testing && !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                               enabled: canConnect) {
                 focusedField = nil
                 Task { await connect() }
             }
+            .sheet(isPresented: $showLicenses) {
+                NavigationStack {
+                    ThirdPartyLicensesView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { showLicenses = false }
+                            }
+                        }
+                }
+            }
             .interactiveDismissDisabled(testing)
+            .onDisappear {
+                if provisionalTailnet && !submitted { Task { await tailnet.disconnect() } }
+            }
+            .onChange(of: initialError) { _, message in
+                if !testing, error == nil { error = message }
+            }
             .onAppear {
                 address = currentAddress
                 loadCredential(for: currentAddress)
+                loadRoute(for: currentAddress, legacyDefault: true)
+                if error == nil { error = initialError }
             }
+        }
+    }
+
+    @ViewBuilder private var tailnetControls: some View {
+        switch tailnet.phase {
+        case .disconnected:
+            Button("Connect to Tailscale", systemImage: "point.3.connected.trianglepath.dotted") {
+                focusedField = nil
+                provisionalTailnet = true
+                tailnet.connect()
+            }
+            .accessibilityIdentifier("tailscale-start")
+        case .starting:
+            ProgressView("Starting Tailscale…")
+                .accessibilityIdentifier("tailscale-starting")
+            Button("Cancel Tailscale connection") { Task { await tailnet.disconnect() } }
+        case .needsLogin(let url):
+            Link(destination: url) { Label("Sign in to Tailscale", systemImage: "arrow.up.right.square") }
+                .accessibilityIdentifier("tailscale-login")
+            Button("Check sign-in status") { tailnet.resumeStatusPolling() }
+            Button("Cancel Tailscale connection") { Task { await tailnet.disconnect() } }
+        case .approval:
+            Label("Waiting for device approval", systemImage: "clock")
+            Button("Check approval status") { tailnet.resumeStatusPolling() }
+            Button("Cancel Tailscale connection") { Task { await tailnet.disconnect() } }
+        case .ready:
+            Label("Tailscale connected", systemImage: "checkmark.circle")
+                .accessibilityIdentifier("tailscale-ready")
+            Button("Disconnect Tailscale") { Task { await tailnet.disconnect() } }
+                .accessibilityIdentifier("tailscale-stop")
+        case .failed:
+            Label("Tailscale couldn't connect. No direct connection was used.", systemImage: "exclamationmark.circle")
+                .foregroundStyle(.secondary)
+            Button("Retry Tailscale") {
+                Task { await tailnet.disconnect(); tailnet.connect() }
+            }
+            .accessibilityIdentifier("tailscale-retry")
+        }
+    }
+
+    @MainActor private func loadRoute(for address: String, legacyDefault: Bool) {
+        do {
+            let book = try ServerRouteBook.load()
+            routeReadable = true
+            guard let url = try? TaskManagerAPI.serverURL(address) else {
+                if legacyDefault { route = .direct }
+                return
+            }
+            if let saved = book.savedRoute(for: url) {
+                route = saved
+                if saved.isProxy {
+                    guard let proxy = book.proxy(for: url) else { throw ServerRouteError.invalidRouteData }
+                    proxyHost = proxy.host
+                    proxyPort = proxy.port
+                    proxyUsername = proxy.username
+                    proxyPassword = try ServerCredential.read("proxy:" + url.absoluteString)
+                } else { proxyPassword = "" }
+            } else if legacyDefault {
+                route = .direct
+                proxyHost = ""; proxyPort = ""; proxyUsername = ""; proxyPassword = ""
+            }
+            if route == .tailscale, !tailnet.isAvailable { error = ServerRouteError.unavailable.localizedDescription }
+        } catch {
+            routeReadable = false
+            self.error = error.localizedDescription
         }
     }
 
@@ -205,9 +375,21 @@ struct ServerSettings: View {
         do {
             let url = try TaskManagerAPI.serverURL(address)
             let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-            let client = TaskManagerAPI(baseURL: url, token: cleanToken)
+            let selected = route
+            var book = try ServerRouteBook.load()
+            let client = try await PinnedServerClientSelection.make(route: selected) {
+                TaskManagerAPI(baseURL: url, token: cleanToken)
+            } tailscale: {
+                try await tailnet.client(for: url, token: cleanToken)
+            } proxy: {
+                TaskManagerAPI(baseURL: url, token: cleanToken,
+                               appScopedProxy: try proxySettings.tunnel(route: selected, password: proxyPassword))
+            }
             try await client.checkConnection()
             try ServerCredential.save(cleanToken, for: url.absoluteString)
+            if selected.isProxy { try ServerCredential.save(proxyPassword, for: "proxy:" + url.absoluteString) }
+            book.save(selected, for: url, proxy: selected.isProxy ? proxySettings : nil)
+            UserDefaults.standard.set(try book.encoded(), forKey: ServerRouteBook.key)
             // Keep the last successful connection at the top of Saved servers.
             // Failed attempts don't reorder or create a profile.
             let connected = url.absoluteString
@@ -215,7 +397,8 @@ struct ServerSettings: View {
             if updated != profiles || profileData.isEmpty {
                 profileData = try JSONEncoder().encode(updated)
             }
-            onConnect(client)
+            submitted = true
+            onConnect(client, selected)
         } catch {
             self.error = error.localizedDescription
         }

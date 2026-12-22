@@ -68,6 +68,11 @@ private struct AppWindow: View {
     @AppStorage("taskManagerServer") private var savedServer = ""
     @AppStorage("taskManagerDemo") private var savedDemo = false
     @State private var api: TaskManagerAPI?
+    @State private var tailnet = EmbeddedTailnetController()
+    @State private var activeRoute: ServerRoute = .direct
+    @State private var restoringTailnet = false
+    @State private var restoreMessage: String?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showingDemo = false
     @State private var showingSettings = false
     @State private var selections: [URL: String] = [:]
@@ -151,10 +156,82 @@ private struct AppWindow: View {
             #endif
             if savedDemo {
                 showingDemo = true
-            } else if let url = try? TaskManagerAPI.serverURL(savedServer),
-                      let token = try? ServerCredential.read(savedServer) {
-                api = TaskManagerAPI(baseURL: url, token: token)
+            } else if let url = try? TaskManagerAPI.serverURL(savedServer) {
+                do {
+                    let savedRoute = try ServerRouteBook.load().route(for: url)
+                    activeRoute = savedRoute
+                    if savedRoute == .tailscale {
+                        guard tailnet.isAvailable else { throw ServerRouteError.unavailable }
+                        restoringTailnet = true
+                        tailnet.connect()
+                    } else {
+                        let token = try ServerCredential.read(url.absoluteString)
+                        if savedRoute.isProxy {
+                            guard let proxy = try ServerRouteBook.load().proxy(for: url) else { throw ServerRouteError.invalidRouteData }
+                            let password = try ServerCredential.read("proxy:" + url.absoluteString)
+                            api = TaskManagerAPI(baseURL: url, token: token, appScopedProxy: try proxy.tunnel(route: savedRoute, password: password))
+                        } else {
+                            api = TaskManagerAPI(baseURL: url, token: token)
+                        }
+                    }
+                } catch { restoreMessage = error.localizedDescription }
             }
+        }
+        .onChange(of: tailnet.phase) { _, phase in
+            if phase == .ready, restoringTailnet { Task { await restoreSavedTailnetServer() } }
+            if phase == .disconnected || phase == .failed {
+                if activeRoute == .tailscale, api != nil {
+                    detachTailnetServer(message: ServerRouteError.proxyUnavailable.localizedDescription)
+                }
+                if phase == .failed, restoringTailnet {
+                    restoringTailnet = false
+                    restoreMessage = ServerRouteError.proxyUnavailable.localizedDescription
+                }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { tailnet.pauseStatusPolling() }
+            if phase == .active {
+                tailnet.resumeStatusPolling()
+                if activeRoute == .tailscale, let client = api {
+                    let id = workspaceID
+                    Task {
+                        do { try await client.checkConnection() }
+                        catch {
+                            guard id == workspaceID, activeRoute == .tailscale else { return }
+                            detachTailnetServer(message: ServerRouteError.proxyUnavailable.localizedDescription)
+                            await tailnet.disconnect()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor private func detachTailnetServer(message: String) {
+        api?.transport.invalidateAndCancel()
+        api = nil
+        restoringTailnet = false
+        restoreMessage = message
+    }
+
+    @MainActor private func restoreSavedTailnetServer() async {
+        guard restoringTailnet, activeRoute == .tailscale, api == nil else { return }
+        restoringTailnet = false
+        do {
+            let url = try TaskManagerAPI.serverURL(savedServer)
+            guard try ServerRouteBook.load().route(for: url) == .tailscale else { throw ServerRouteError.notReady }
+            let client = try await tailnet.client(for: url, token: ServerCredential.read(url.absoluteString))
+            try await client.checkConnection()
+            guard activeRoute == .tailscale, api == nil, !showingDemo, tailnet.phase == .ready,
+                  savedServer == url.absoluteString else {
+                client.transport.invalidateAndCancel()
+                return
+            }
+            api = client
+            restoreMessage = nil
+        } catch {
+            if api == nil { restoreMessage = error.localizedDescription }
         }
     }
 
@@ -207,7 +284,13 @@ private struct AppWindow: View {
     }
 
     private func settings(allowCancel: Bool) -> some View {
-        ServerSettings(currentAddress: savedServer, allowCancel: allowCancel) { client in
+        ServerSettings(currentAddress: savedServer, allowCancel: allowCancel, tailnet: tailnet,
+                       initialError: restoreMessage) { client, route in
+            if activeRoute != .direct { api?.transport.invalidateAndCancel() }
+            restoringTailnet = false
+            restoreMessage = nil
+            activeRoute = route
+            if route != .tailscale { Task { await tailnet.disconnect() } }
             showingSettings = false
             savedServer = client.baseURL.absoluteString
             savedDemo = false
@@ -215,6 +298,10 @@ private struct AppWindow: View {
             api = client
             workspaceID = UUID()
         } onDemo: {
+            if activeRoute != .direct { api?.transport.invalidateAndCancel() }
+            restoringTailnet = false
+            activeRoute = .direct
+            Task { await tailnet.disconnect() }
             showingSettings = false
             savedDemo = true
             showingDemo = true

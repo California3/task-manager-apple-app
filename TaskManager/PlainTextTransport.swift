@@ -82,8 +82,8 @@ enum PlainTextTransport {
     // MARK: - Entry points
 
     /// Execute one request and read the full response body.
-    static func perform(_ request: URLRequest, timeout: TimeInterval = 15) async throws -> Response {
-        let connection = try await open(request)
+    static func perform(_ request: URLRequest, timeout: TimeInterval = 15, proxy: ServerProxyTunnel? = nil, maxBodyBytes: Int? = nil) async throws -> Response {
+        let connection = try await open(request, proxy: proxy)
         defer { connection.cancel() }
         try await send(try requestHead(request), over: connection, timeout: timeout)
         if let body = request.httpBody, !body.isEmpty {
@@ -91,15 +91,16 @@ enum PlainTextTransport {
         }
         let reader = try await Reader.open(connection: connection, timeout: timeout)
         let deadline = Date().addingTimeInterval(timeout)
-        let body = try await reader.body(deadline: deadline, idleCap: timeout)
+        let body = request.httpMethod == "HEAD" || reader.status == 204 || reader.status == 304 ? Data() : try await reader.body(deadline: deadline, idleCap: timeout, maxBytes: maxBodyBytes)
         return Response(status: reader.status, headers: reader.headers, body: body)
     }
 
     /// Stream a successful response to disk without retaining the file in memory.
-    static func download(_ request: URLRequest, allowedStatuses: Set<Int>, to destination: URL) async throws -> Int {
-        let connection = try await open(request)
+    static func download(_ request: URLRequest, allowedStatuses: Set<Int>, to destination: URL, proxy: ServerProxyTunnel? = nil) async throws -> Int {
+        let connection = try await open(request, proxy: proxy)
         defer { connection.cancel() }
         try await send(try requestHead(request), over: connection, timeout: 15)
+        if let body = request.httpBody, !body.isEmpty { try await send(body, over: connection, timeout: 15) }
         let reader = try await Reader.open(connection: connection, timeout: 15)
         // A ranged preview legitimately returns 206. The caller also owns
         // the response policy: a full-file export still requires 200.
@@ -121,12 +122,17 @@ enum PlainTextTransport {
     /// how long a silent connection is tolerated between bytes; the line
     /// sequence ends (or throws `incompleteBody`) when the feed is cut.
     static func eventStream(
-        _ request: URLRequest, idle: TimeInterval = 60, maxLineBytes: Int? = nil
+        _ request: URLRequest, idle: TimeInterval = 60, maxLineBytes: Int? = nil, proxy: ServerProxyTunnel? = nil
     ) async throws -> (status: Int, headers: [String: String], stream: PlainTextEventStream) {
-        let connection = try await open(request)
-        try await send(try requestHead(request), over: connection, timeout: 15)
-        let reader = try await Reader.open(connection: connection, timeout: 15)
-        return (reader.status, reader.headers, PlainTextEventStream(reader: reader, idle: idle, maxLineBytes: maxLineBytes))
+        let connection = try await open(request, proxy: proxy)
+        do {
+            try await send(try requestHead(request), over: connection, timeout: 15)
+            let reader = try await Reader.open(connection: connection, timeout: 15)
+            return (reader.status, reader.headers, PlainTextEventStream(reader: reader, idle: idle, maxLineBytes: maxLineBytes))
+        } catch {
+            connection.cancel()
+            throw error
+        }
     }
 
     // MARK: - Request serialization
@@ -140,9 +146,10 @@ enum PlainTextTransport {
         var target = parts?.percentEncodedPath ?? "/"
         if target.isEmpty { target = "/" }
         if let query = parts?.percentEncodedQuery, !query.isEmpty { target += "?" + query }
-        let port = url.port ?? 80
+        let defaultPort = url.scheme?.lowercased() == "https" ? 443 : 80
+        let port = url.port ?? defaultPort
         var head = "\(request.httpMethod ?? "GET") \(target) HTTP/1.1\r\n"
-        head += "Host: \(port == 80 ? host : "\(host):\(port)")\r\n"
+        head += "Host: \(port == defaultPort ? host : "\(host):\(port)")\r\n"
         head += "Connection: close\r\n"
         let fields = request.allHTTPHeaderFields ?? [:]
         for name in fields.keys.sorted() where name.caseInsensitiveCompare("Host") != .orderedSame {
@@ -159,15 +166,119 @@ enum PlainTextTransport {
 
     // MARK: - Connection primitives (each bounded by a timeout)
 
-    private static func open(_ request: URLRequest) async throws -> NWConnection {
-        guard let url = request.url, let host = url.host, !host.isEmpty else { throw Failure.malformed }
-        let connection = NWConnection(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: UInt16(clamping: url.port ?? 80)) ?? 80,
-            using: .tcp
-        )
+    private static func open(_ request: URLRequest, proxy: ServerProxyTunnel?) async throws -> NWConnection {
+        guard let url = request.url, let rawHost = url.host, !rawHost.isEmpty,
+              let targetPort = UInt16(exactly: url.port ?? (url.scheme == "https" ? 443 : 80)), targetPort > 0
+        else { throw Failure.malformed }
+        let host = rawHost.hasPrefix("[") && rawHost.hasSuffix("]") ? String(rawHost.dropFirst().dropLast()) : rawHost
+        let parameters = NWParameters.tcp
+        if let proxy {
+            // Always connect to the proxy itself. Network.framework's
+            // app-scoped proxy configuration can bypass local IP destinations.
+            #if canImport(Security)
+            if url.scheme == "https" {
+                let tls = ProxyTLSFramer.parameters(proxy: proxy, host: host, port: targetPort)
+                let connection = NWConnection(to: proxy.endpoint, using: tls)
+                do { try await ready(connection, timeout: 15); return connection }
+                catch { connection.cancel(); throw error }
+            }
+            #endif
+            guard url.scheme == "http" else { throw Failure.malformed }
+            let connection = NWConnection(to: proxy.endpoint, using: parameters)
+            do {
+                try await ready(connection, timeout: 15)
+                try await negotiate(proxy, destination: host, port: targetPort, over: connection)
+                return connection
+            } catch {
+                connection.cancel()
+                throw error
+            }
+        }
+        guard url.scheme == "http" else { throw Failure.malformed }
+        let connection = NWConnection(host: NWEndpoint.Host(host),
+                                      port: NWEndpoint.Port(rawValue: targetPort)!, using: parameters)
         try await ready(connection, timeout: 15)
         return connection
+    }
+
+    private static func negotiate(_ proxy: ServerProxyTunnel, destination: String, port: UInt16,
+                                  over connection: NWConnection) async throws {
+        guard !destination.isEmpty, !destination.contains(where: { $0.isWhitespace || "/@?#".contains($0) })
+        else { throw Failure.malformed }
+        let deadline = Date().addingTimeInterval(15)
+        switch proxy.kind {
+        case .httpProxy:
+            let authority = (destination.contains(":") ? "[" + destination + "]" : destination) + ":" + String(port)
+            var head = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n"
+            if !proxy.username.isEmpty {
+                let encoded = Data((proxy.username + ":" + proxy.password).utf8).base64EncodedString()
+                head += "Proxy-Authorization: Basic " + encoded + "\r\n"
+            }
+            head += "\r\n"
+            try await send(Data(head.utf8), over: connection, timeout: try remaining(until: deadline))
+            // Bound the response and do not consume bytes after the tunnel header.
+            var response = Data()
+            while response.count < 16_384 {
+                let next = try await receive(connection, timeout: try remaining(until: deadline), maximum: 1)
+                guard next.count == 1 else { throw Failure.incompleteBody }
+                response.append(next)
+                if response.suffix(4) == Data([13, 10, 13, 10]) { break }
+            }
+            guard response.suffix(4) == Data([13, 10, 13, 10]),
+                  let line = String(data: response, encoding: .isoLatin1)?.components(separatedBy: "\r\n").first,
+                  let status = line.split(separator: " ").dropFirst().first.flatMap({ Int($0) }),
+                  line.hasPrefix("HTTP/1."), (200..<300).contains(status)
+            else { throw Failure.refused }
+        case .socks5:
+            let method: UInt8 = proxy.username.isEmpty ? 0 : 2
+            try await send(Data([5, 1, method]), over: connection, timeout: try remaining(until: deadline))
+            let selected = try await readExact(2, over: connection, deadline: deadline)
+            guard selected == Data([5, method]) else { throw Failure.refused }
+            if method == 2 {
+                let user = Data(proxy.username.utf8), password = Data(proxy.password.utf8)
+                guard !user.isEmpty, user.count <= 255, password.count <= 255 else { throw Failure.malformed }
+                try await send(Data([1, UInt8(user.count)]) + user + Data([UInt8(password.count)]) + password,
+                               over: connection, timeout: try remaining(until: deadline))
+                guard try await readExact(2, over: connection, deadline: deadline) == Data([1, 0]) else { throw Failure.refused }
+            }
+            var connect = Data([5, 1, 0])
+            if let ipv4 = IPv4Address(destination) { connect.append(1); connect.append(ipv4.rawValue) }
+            else if let ipv6 = IPv6Address(destination) { connect.append(4); connect.append(ipv6.rawValue) }
+            else {
+                let name = Data(destination.utf8)
+                guard !name.isEmpty, name.count <= 255 else { throw Failure.malformed }
+                connect.append(3); connect.append(UInt8(name.count)); connect.append(name)
+            }
+            connect.append(UInt8(port >> 8)); connect.append(UInt8(port & 255))
+            try await send(connect, over: connection, timeout: try remaining(until: deadline))
+            let header = try await readExact(4, over: connection, deadline: deadline)
+            guard header[0] == 5, header[1] == 0, header[2] == 0 else { throw Failure.refused }
+            let addressLength: Int
+            switch header[3] {
+            case 1: addressLength = 4
+            case 4: addressLength = 16
+            case 3: addressLength = Int(try await readExact(1, over: connection, deadline: deadline)[0])
+            default: throw Failure.malformed
+            }
+            _ = try await readExact(addressLength + 2, over: connection, deadline: deadline)
+        default: throw Failure.malformed
+        }
+    }
+
+    private static func readExact(_ length: Int, over connection: NWConnection, deadline: Date) async throws -> Data {
+        var bytes = Data()
+        while bytes.count < length {
+            let chunk = try await receive(connection, timeout: try remaining(until: deadline), maximum: length - bytes.count)
+            guard !chunk.isEmpty else { throw Failure.incompleteBody }
+            bytes.append(chunk)
+        }
+        return bytes
+    }
+
+    private static func remaining(until deadline: Date) throws -> TimeInterval {
+        let seconds = deadline.timeIntervalSinceNow
+        guard seconds > 0 else { throw Failure.timedOut }
+        return seconds
     }
 
     private static func ready(_ connection: NWConnection, timeout: TimeInterval) async throws {
@@ -229,14 +340,14 @@ enum PlainTextTransport {
     }
 
     private static func receive(
-        _ connection: NWConnection, timeout: TimeInterval
+        _ connection: NWConnection, timeout: TimeInterval, maximum: Int = 65_536
     ) async throws -> Data {
         let conn = connection
         return try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: Data.self) { group in
                 group.addTask {
                     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Data, Error>) in
-                        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { content, _, _, error in
+                        conn.receive(minimumIncompleteLength: 1, maximumLength: maximum) { content, _, _, error in
                             if case .posix(.ENODATA)? = error {
                                 continuation.resume(returning: content ?? Data())
                             } else if let error {
@@ -341,13 +452,17 @@ enum PlainTextTransport {
 
         static func open(connection: NWConnection, timeout: TimeInterval) async throws -> Reader {
             var buffer = Data()
+            let deadline = Date().addingTimeInterval(timeout)
+            let headLimit = 65_536
             while true {
                 if let range = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                    guard range.lowerBound <= headLimit else { throw Failure.malformed }
                     let head = Data(buffer[..<range.lowerBound])
                     let leftover = Data(buffer[range.upperBound...])
                     return try Reader(connection: connection, head: head, leftover: leftover)
                 }
-                let chunk = try await receive(connection, timeout: timeout)
+                guard buffer.count <= headLimit else { throw Failure.malformed }
+                let chunk = try await receive(connection, timeout: try remaining(until: deadline))
                 if chunk.isEmpty { throw Failure.incompleteBody }
                 buffer.append(chunk)
             }
@@ -355,9 +470,10 @@ enum PlainTextTransport {
 
         /// Drain the framed body until it ends. EOF before the promised bytes
         /// is `incompleteBody`; a silent server trips the idle timeout.
-        func body(deadline: Date, idleCap: TimeInterval) async throws -> Data {
+        func body(deadline: Date, idleCap: TimeInterval, maxBytes: Int? = nil) async throws -> Data {
             while !bodyFinished {
                 _ = try frame()
+                if let maxBytes, framed.count > maxBytes { throw Failure.malformed }
                 if bodyFinished { break }
                 let idle = max(0.1, min(idleCap, deadline.timeIntervalSinceNow))
                 if idle <= 0.1, deadline.timeIntervalSinceNow <= 0 { throw Failure.timedOut }

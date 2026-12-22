@@ -8,11 +8,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "$compiler" -frontend -parse -enable-bare-slash-regex TaskManager/*.swift WorkspaceUITests/*.swift
 args=(-warnings-as-errors -enable-bare-slash-regex)
-if [[ "$(uname -s)" == Linux ]]; then args+=(-use-ld=bfd); fi
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift \
+route_sources=()
+if [[ "$(uname -s)" == Linux ]]; then
+  args+=(-use-ld=bfd)
+else
+  route_sources=(TaskManager/ServerRoute.swift TaskManager/ProxyTLSFramer.swift)
+fi
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   ClientTests/SessionRequests.swift -o "$work/check-client"
 "$work/check-client"
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift \
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   TaskManager/NativeUpdatesView.swift TaskManager/NativeUpdateCatalog.swift ClientTests/NativeUpdateCatalogRequests.swift -o "$work/check-update-catalog"
 "$work/check-update-catalog"
 "$compiler" "${args[@]}" TaskManager/TaskTranscriptCard.swift ClientTests/TranscriptCards.swift -o "$work/check-transcript-cards"

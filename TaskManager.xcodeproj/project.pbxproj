@@ -6,6 +6,23 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+        C11000000000000000000001 /* TailscaleKit.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = C11000000000000000000003 /* TailscaleKit.xcframework */; };
+        C11000000000000000000002 /* TailscaleKit.xcframework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = C11000000000000000000003 /* TailscaleKit.xcframework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+        C11000000000000000000004 /* Embed Frameworks */ = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "";
+            dstSubfolderSpec = 10;
+            files = (C11000000000000000000002 /* TailscaleKit.xcframework in Embed Frameworks */, );
+            name = "Embed Frameworks";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXContainerItemProxy section */
 		B20000000000000000000009 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -17,6 +34,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+        C11000000000000000000003 /* TailscaleKit.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = ThirdParty/TailscaleKit.xcframework; sourceTree = SOURCE_ROOT; };
 		A10000000000000000000001 /* TaskManager.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TaskManager.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000016 /* TaskManager.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = TaskManager.xcconfig; sourceTree = SOURCE_ROOT; };
 		B20000000000000000000007 /* WorkspaceUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = WorkspaceUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -40,6 +58,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                C11000000000000000000001 /* TailscaleKit.xcframework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -52,6 +71,7 @@
 				B20000000000000000000006 /* WorkspaceUITests */,
 				A10000000000000000000002 /* TaskManager */,
 				A10000000000000000000016 /* TaskManager.xcconfig */,
+                C11000000000000000000003 /* TailscaleKit.xcframework */,
 				A10000000000000000000004 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -75,6 +95,7 @@
 				A10000000000000000000007 /* Sources */,
 				A10000000000000000000008 /* Frameworks */,
 				A10000000000000000000009 /* Resources */,
+                C11000000000000000000004 /* Embed Frameworks */,
 			);
 			buildRules = (
 			);

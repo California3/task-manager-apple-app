@@ -3,18 +3,19 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(xcodebuild -version)
 echo "$version"
-if [[ "${version%%$'\n'*}" != 'Xcode 27.1' ]]; then
-  echo 'Select Xcode 27.1 with DEVELOPER_DIR.' >&2
+if [[ "${version%%$'\n'*}" != 'Xcode 27.3' ]]; then
+  echo 'Select Xcode 27.3 with DEVELOPER_DIR.' >&2
   exit 1
 fi
 for sdk in iphoneos iphonesimulator; do
   actual=$(xcrun --sdk "$sdk" --show-sdk-version)
   echo "$sdk SDK $actual"
-  if [[ "$actual" != 27.1 ]]; then
-    echo "Select Xcode 27.1. The $sdk SDK is $actual." >&2
+  if [[ "$actual" != 27.3 ]]; then
+    echo "Select Xcode 27.3. The $sdk SDK is $actual." >&2
     exit 1
   fi
 done
+bash scripts/prepare-embedded-tailscale.sh
 work=$(mktemp -d)
 results=${APPLE_CHECK_RESULTS:-"$work/results"}
 mkdir -p "$results"

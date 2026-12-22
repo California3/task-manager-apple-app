@@ -4,6 +4,8 @@ A native SwiftUI client for talking to agents on a Task Manager server. On iPhon
 
 In a chat, open **Conversation actions → Session information** to choose a model, select a supported 1M context window, inspect token and cost breakdowns, or request compact. Controls follow the selected runner’s advertised capabilities.
 
+On Apple Silicon macOS, run `bash scripts/prepare-embedded-tailscale.sh` once after a clean checkout and whenever the pinned SDK changes. This prepares the dependency in the checkout without installing a system VPN or changing system-wide settings. Xcode Cloud runs the same script after cloning.
+
 Open `TaskManager.xcodeproj` on a Mac in Xcode 27.3 and select the **TaskManager** scheme. The build uses the iOS 27.3 SDK and supports deployment to iOS 18 or later. Enter a reachable backend address in Settings — `http://` and `https://` (IP or hostname) are both accepted. Plaintext HTTP shows a non-blocking warning. HTTPS certificate chain and hostname are always verified by the app (`SecTrustEvaluateWithError`), redirects are never followed, and the credential is attached only to the exact same origin (scheme + host + port) you typed — never downgraded to HTTP or forwarded to another host. Credentials are stored in Keychain per server. **Open Demo Workspace** opens an in-memory task and todo demo.
 
 **Transport policy.** The app ships **no App Transport Security relaxation** — no `NSAllowsArbitraryLoads`. The two schemes take deliberately different transports:
@@ -36,3 +38,6 @@ A free Personal Team provisioning profile expires after seven days. Run from Xco
 ## Platform scope
 
 The current project targets iPhone and iPad. iPad split-screen acceptance and a native macOS target are pending. The distribution app icon is pending. Chat supports text turns, SDK and Codex sends, paging, live updates, message pins, fork and usage inspection. Plugin-specific content, permission answers, attachments, per-session unlocking, and comprehensive runner controls remain open.
+
+### Connection-method regressions
+`bash scripts/check-proxy-route.sh` runs local synthetic HTTP CONNECT and SOCKS5 checks, including authentication and TLS trust. For simulator-only end-to-end checks, `ClientTests/server_proxy_host.py`, `ClientTests/server_loading_host.py` and `ci_scripts/chat_host.py` provide synthetic servers. The new connection tests skip when their explicit local fixture environment variables are absent. To test the embedded SDK against a synthetic Tailnet, copy `ClientTests/taskmanager_app_fixture_test.go` to a temporary checkout at the pinned libtailscale revision (never a real Tailnet), generate a test-only TLS cert/key in an isolated fixture directory, and run its `TestServeTaskManagerAppFixture` with `TM_APP_FIXTURE_DIRECTORY` and `-tags ts_omit_logtail`. Pass the fixture's `control` URL as `TEST_RUNNER_TM_TAILNET_LOCAL_TEST_CONTROL` to the iOS simulator test. The fixture terminates when its directory receives a `stop` file. Do not save generated fixture credentials or private keys in this project.
