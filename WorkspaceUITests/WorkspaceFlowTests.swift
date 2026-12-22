@@ -260,15 +260,43 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testFullPageWebViewportKeepsHeaderAndPaint() throws {
+        try verifyFullPageWebViewport(forceSideRail: false)
+    }
+
+    @MainActor
+    func testFullPageSideRailWebViewportKeepsHeaderAndFillsEdges() throws {
+        try verifyFullPageWebViewport(forceSideRail: true)
+    }
+
+    @MainActor
+    func testFloatingWebTitleHidesAndOpensPluginConfiguration() throws {
+        try verifyFullPageWebViewport(forceSideRail: true, floating: true)
+    }
+
+    @MainActor
+    private func verifyFullPageWebViewport(forceSideRail: Bool, floating: Bool = false) throws {
         #if targetEnvironment(simulator)
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-0000-0000-000000000101"
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        if forceSideRail { app.launchEnvironment["TM_UI_WEB_SIDE_RAIL"] = "1" }
+        if floating { app.launchEnvironment["TM_UI_WEB_FLOATING_TITLE"] = "1" }
         XCUIDevice.shared.orientation = .portrait
         app.launch()
         let more = app.tabBars.buttons["More"]
-        XCTAssertTrue(more.waitForExistence(timeout: 15)); more.tap()
+        let sideMore = app.buttons["workspace-side-tab-more"]
+        let labeledMore = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "More")).firstMatch
+        if more.waitForExistence(timeout: 5) { more.tap() }
+        else if sideMore.exists { sideMore.tap() }
+        else if labeledMore.exists && labeledMore.isHittable { labeledMore.tap() }
+        else {
+            // Duo QA simulator exposes the native side rail without a More AX
+            // button. The last item is fixed at the bottom of the physical rail.
+            XCTAssertTrue(app.staticTexts["Groups"].exists)
+            XCTAssertGreaterThan(app.windows.firstMatch.frame.height, app.windows.firstMatch.frame.width)
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.90, dy: 0.92)).tap()
+        }
         let plugins = app.descendants(matching: .any)["more-module-plugins"].firstMatch
         for _ in 0..<3 where !plugins.isHittable { app.scrollViews["more-modules-grid"].swipeUp() }
         XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
@@ -276,8 +304,13 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(plugin.waitForExistence(timeout: 12)); plugin.tap()
         let web = app.webViews["plugin-web-view"]
         XCTAssertTrue(web.staticTexts["Managed admin fixture"].firstMatch.waitForExistence(timeout: 20), app.debugDescription)
-        XCUIDevice.shared.orientation = .landscapeLeft
-        waitUntil("Landscape window") { app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height }
+        let nativeFloating = !forceSideRail && app.descendants(matching: .any)["floating-web-title"].firstMatch.exists
+        // Duo outer display may decline rotation while folded. Its actual
+        // vertical tool rail can be verified without forcing an invalid pose.
+        if !nativeFloating {
+            XCUIDevice.shared.orientation = .landscapeLeft
+            waitUntil("Landscape window") { app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height }
+        }
         // The More grid changes its navigation presentation at this width.
         // Reopen the same fixture if rotation returns to its native directory.
         if !web.waitForExistence(timeout: 3) {
@@ -285,12 +318,27 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertTrue(web.staticTexts["Managed admin fixture"].firstMatch.waitForExistence(timeout: 20), app.debugDescription)
         let window = app.windows.firstMatch.frame
-        let bar = app.navigationBars["Pi Runner"].firstMatch
-        XCTAssertTrue(bar.waitForExistence(timeout: 8))
+        let close = app.buttons["Close"].firstMatch
+        let reload = app.buttons["Reload"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 8))
+        XCTAssertTrue(reload.waitForExistence(timeout: 8))
+        let floatingTitle = app.descendants(matching: .any)["floating-web-title"].firstMatch
+        let actualRail = (!floating && floatingTitle.exists) || (abs(close.frame.midX - reload.frame.midX) < 34
+            && abs(close.frame.midY - reload.frame.midY) > 25
+            && close.frame.midX > web.frame.maxX - 2)
+        if forceSideRail || actualRail {
+            XCTAssertEqual(web.frame.minY, window.minY, accuracy: 2, "The side-rail document itself reaches the top edge.")
+            XCTAssertEqual(web.frame.maxY, window.maxY, accuracy: 2, "The side-rail document itself reaches the bottom edge.")
+        }
+        let bar = floating ? app.navigationBars.firstMatch : app.navigationBars["Pi Runner"].firstMatch
+        if !actualRail { XCTAssertTrue(bar.waitForExistence(timeout: 8)) }
         let top = web.buttons["Check top control"].firstMatch
         XCTAssertTrue(top.waitForExistence(timeout: 8))
-        XCTAssertGreaterThanOrEqual(top.frame.minY, bar.frame.maxY - 2,
-                                   "The top web control must be below the visible native title bar.")
+        if !actualRail {
+            XCTAssertGreaterThanOrEqual(top.frame.minY, bar.frame.maxY - 2,
+                                       "The top web control must be below the visible native title bar.")
+            XCTAssertLessThan(top.frame.minY - bar.frame.maxY, 36, "Do not add a second empty header gutter.")
+        }
         XCTAssertTrue(top.isHittable)
         top.tap()
         XCTAssertTrue(web.staticTexts["Top control works"].waitForExistence(timeout: 5))
@@ -318,13 +366,35 @@ final class WorkspaceFlowTests: XCTestCase {
                               "The page background should continue through the vertical safe area.")
         }
         XCTAssertGreaterThan(window.height, 200)
-        capture("Aligned top control and matching canvas at both edges")
+        if floating || actualRail {
+            XCTAssertTrue(floatingTitle.waitForExistence(timeout: 8))
+            XCTAssertGreaterThan(floatingTitle.frame.midY, window.midY, "Title floats at the bottom, not on the web header.")
+            floatingTitle.press(forDuration: 0.8)
+            waitUntil("Long press hides title without opening configuration") { !floatingTitle.exists }
+            XCTAssertFalse(app.buttons["web-plugin-config-done"].exists)
+        }
+        capture(actualRail ? "Actual side rail edge-to-edge" : "Aligned top control and matching canvas at both edges")
         web.swipeUp(velocity: .fast)
+        if floating || actualRail { XCTAssertFalse(floatingTitle.exists) }
         web.swipeDown(velocity: .fast)
         for _ in 0..<3 where !top.isHittable { web.swipeDown(velocity: .fast) }
         XCTAssertTrue(top.isHittable, "The web header must be reachable again after scrolling away and back.")
+        if !actualRail && bar.exists {
+            XCTAssertGreaterThanOrEqual(top.frame.minY, bar.frame.maxY - 2, "The title must not cover the top control after scrolling back.")
+        }
         top.tap()
-        XCTAssertTrue(web.staticTexts["Top control works"].exists)
+        XCTAssertTrue(web.staticTexts["Top control works again"].waitForExistence(timeout: 5))
+        if floating || actualRail {
+            XCTAssertTrue(floatingTitle.waitForExistence(timeout: 8))
+            capture("Floating title restored without white bands")
+            floatingTitle.tap()
+            let done = app.buttons["web-plugin-config-done"]
+            XCTAssertTrue(done.waitForExistence(timeout: 8))
+            XCTAssertTrue(app.textFields["Display Name"].waitForExistence(timeout: 8))
+            XCTAssertEqual(app.textFields["Display Name"].value as? String, "Fixture name")
+            done.tap()
+            XCTAssertTrue(web.buttons["Check top control"].waitForExistence(timeout: 8))
+        }
         app.buttons["Close"].firstMatch.tap()
         XCTAssertTrue(plugin.waitForExistence(timeout: 10))
         #else

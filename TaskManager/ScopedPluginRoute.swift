@@ -36,6 +36,11 @@ struct ScopedPluginRoute: Identifiable {
         host = "plugin-" + UUID().uuidString.lowercased() + ".invalid"
     }
 
+    var configurationPluginID: String? {
+        guard !builtin, scope.hasPrefix("/plugins/") else { return nil }
+        return String(scope.dropFirst("/plugins/".count))
+    }
+
     var entry: URL {
         var c = URLComponents(); c.scheme = Self.scheme; c.host = host
         let directory = !builtin || ["/spends", "/reports", "/crontab"].contains(scope)

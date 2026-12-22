@@ -63,9 +63,8 @@ struct ArtifactFullPage: View {
 
     var body: some View {
         NavigationStack {
-            ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID)
+            ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID, title: title)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -84,6 +83,7 @@ struct ArtifactWebView: View {
     let api: TaskManagerAPI
     let sessionID: String
     let artifactID: String
+    let title: String
     @State private var failure: String?
     @State private var loading = true
     @State private var attempt = 0
@@ -119,13 +119,16 @@ struct ArtifactWebView: View {
                 ContentUnavailableView("Artifact unavailable", systemImage: "doc")
             }
         }
-        .modifier(FullPageWebViewport(canvas: canvas))
+        .modifier(FullPageWebViewport(canvas: canvas, title: title))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("artifact-viewer")
     }
 }
 
 private struct ArtifactBrowser: UIViewRepresentable {
+    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
+    @Environment(\.webNativeTopBoundary) private var webNativeTopBoundary
+    @Environment(\.webTitleVisibility) private var webTitleVisibility
     let url: URL
     let proxy: ServerProxyTunnel?
     let executorAPI: TaskManagerAPI?
@@ -178,9 +181,11 @@ private struct ArtifactBrowser: UIViewRepresentable {
             injectionTime: .atDocumentEnd,
             forMainFrameOnly: true
         ))
-        let browser = WKWebView(frame: .zero, configuration: config)
+        let browser = FullPageWKWebView(frame: .zero, configuration: config)
+        browser.usesSideRail = sideRailWebViewport
+        browser.nativeTopBoundary = webNativeTopBoundary
+        browser.configureTitleVisibility(webTitleVisibility)
         browser.navigationDelegate = context.coordinator
-        browser.scrollView.contentInsetAdjustmentBehavior = .automatic
         context.coordinator.observeCanvas(browser)
         browser.isOpaque = false
         browser.backgroundColor = .clear
@@ -210,9 +215,15 @@ private struct ArtifactBrowser: UIViewRepresentable {
 
     func updateUIView(_ browser: WKWebView, context: Context) {
         context.coordinator.owner = self
+        if let browser = browser as? FullPageWKWebView {
+            browser.usesSideRail = sideRailWebViewport
+            browser.nativeTopBoundary = webNativeTopBoundary
+            browser.configureTitleVisibility(webTitleVisibility)
+        }
     }
 
     static func dismantleUIView(_ browser: WKWebView, coordinator: Coordinator) {
+        (browser as? FullPageWKWebView)?.configureTitleVisibility(nil)
         coordinator.canvasObserver.stop()
         coordinator.prepare?.cancel()
         browser.navigationDelegate = nil

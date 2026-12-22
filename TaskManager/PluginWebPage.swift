@@ -207,25 +207,241 @@ struct InternalPluginLinkRouter: ViewModifier {
     }
 }
 
-// Keep the actual document inside its native safe area. Only the page's
-// canvas paint extends through the vertical insets, so a top fixed header or
-// control cannot end up behind the system bar, and there are no white bands.
+// On a real vertical system rail there is no horizontal toolbar gutter to
+// reserve. Let the document itself reach both physical edges. On an ordinary
+// horizontal toolbar retain SwiftUI/UIKit's automatic safe-area behavior.
+private struct SideRailWebViewportKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct WebNativeTopBoundaryKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+private struct WebTitleVisibilityKey: EnvironmentKey {
+    static let defaultValue: Binding<Bool>? = nil
+}
+
+extension EnvironmentValues {
+    var webTitleVisibility: Binding<Bool>? {
+        get { self[WebTitleVisibilityKey.self] }
+        set { self[WebTitleVisibilityKey.self] = newValue }
+    }
+    var webNativeTopBoundary: CGFloat {
+        get { self[WebNativeTopBoundaryKey.self] }
+        set { self[WebNativeTopBoundaryKey.self] = newValue }
+    }
+    var sideRailWebViewport: Bool {
+        get { self[SideRailWebViewportKey.self] }
+        set { self[SideRailWebViewportKey.self] = newValue }
+    }
+}
+
 struct FullPageWebViewport: ViewModifier {
     let canvas: UIColor
+    let title: String
+    var openConfiguration: (() -> Void)? = nil
 
-    func body(content: Content) -> some View {
-        content
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                // iPad and Mac already use a correct native horizontal
-                // navigation layout. Only phones (including Duo) need paint.
-                if UIDevice.current.userInterfaceIdiom == .phone && !ProcessInfo.processInfo.isiOSAppOnMac {
-                    Color(uiColor: canvas)
-                        .ignoresSafeArea(.container, edges: [.top, .bottom])
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone,
+           !ProcessInfo.processInfo.isiOSAppOnMac {
+            PhoneWebViewport(content: content, canvas: canvas, title: title, openConfiguration: openConfiguration)
+        } else {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(title)
+        }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct PhoneWebViewport<Content: View>: View {
+    @Environment(\.toolbarVerticalEdge) private var edge
+    let content: Content
+    let canvas: UIColor
+    let title: String
+    let openConfiguration: (() -> Void)?
+    @State private var scrollTitleVisible = true
+    @State private var manuallyHidden = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var floatingTitle: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["TM_UI_WEB_FLOATING_TITLE"] == "1" { return true }
+        #endif
+        return edge == .trailing
+    }
+
+    private var sideRail: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.environment["TM_UI_WEB_SIDE_RAIL"] == "1" || floatingTitle { return true }
+        #endif
+        return edge == .trailing
+    }
+
+    var body: some View {
+        GeometryReader { native in
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: sideRail ? [.top, .bottom] : [])
+                // Capture the native content boundary *before* extending the
+                // document. The window's own physical safe area is subtracted
+                // in WebKit, leaving only a real horizontal navigation bar.
+                .environment(\.webNativeTopBoundary, native.frame(in: .global).minY)
+                .environment(\.sideRailWebViewport, sideRail)
+                .environment(\.webTitleVisibility, floatingTitle ? $scrollTitleVisible : nil)
+        }
+        .overlay(alignment: .bottom) {
+            if floatingTitle && scrollTitleVisible && !manuallyHidden && !title.isEmpty {
+                titleCapsule
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+                    .transition(.opacity)
             }
+        }
+        .onChange(of: scrollTitleVisible) { _, visible in
+            if visible { manuallyHidden = false }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: scrollTitleVisible)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: manuallyHidden)
+        .navigationTitle(floatingTitle ? "" : title)
+        .background {
+            Color(uiColor: canvas)
+                .ignoresSafeArea(.container, edges: [.top, .bottom])
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+        .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        .toolbarVerticalCompressionBehavior(edge == .trailing ? .prefersToolbarItems : .automatic)
+    }
+
+    private var titleCapsule: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            if openConfiguration != nil {
+                Image(systemName: "gearshape")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 17)
+        .frame(minHeight: 44)
+        .frame(maxWidth: 340)
+        .fixedSize(horizontal: true, vertical: false)
+        .modifier(WebFloatingTitleGlass(reduceTransparency: reduceTransparency, interactive: openConfiguration != nil))
+        .contentShape(Capsule())
+        .gesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .exclusively(before: TapGesture())
+                .onEnded { action in
+                    switch action {
+                    case .first: manuallyHidden = true
+                    case .second: openConfiguration?()
+                    }
+                }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("floating-web-title")
+        .accessibilityHint(openConfiguration == nil ? "Long press to hide title" : "Open plugin configuration. Long press to hide title.")
+        .accessibilityAddTraits(openConfiguration == nil ? [] : .isButton)
+        .accessibilityAction { openConfiguration?() }
+        .accessibilityAction(named: Text("Hide title")) { manuallyHidden = true }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct WebFloatingTitleGlass: ViewModifier {
+    let reduceTransparency: Bool
+    let interactive: Bool
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content.background(Color(uiColor: .systemBackground), in: Capsule())
+        } else {
+            content.glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.18)).interactive(interactive), in: Capsule())
+        }
+    }
+}
+
+/// An edge-to-edge WebKit viewport may still briefly have a horizontal title
+/// during system-tool-bar transitions. Use the actual overlapping navigation
+/// bar geometry, not a fixed padding or a guessed device orientation.
+/// Native WebKit adjusts fixed/sticky elements for obscured content as well.
+final class FullPageWKWebView: WKWebView {
+    private var titleVisibility: Binding<Bool>?
+    private var scrollObservation: NSKeyValueObservation?
+
+    func configureTitleVisibility(_ binding: Binding<Bool>?) {
+        titleVisibility = binding
+        if binding == nil {
+            scrollObservation?.invalidate()
+            scrollObservation = nil
+        } else if scrollObservation == nil {
+            scrollObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.updateFloatingTitle() }
+            }
+        }
+    }
+
+    private func updateFloatingTitle() {
+        guard let titleVisibility else { return }
+        let offset = max(0, scrollView.contentOffset.y + scrollView.adjustedContentInset.top)
+        let next = offset < 5 ? true : offset > 24 ? false : titleVisibility.wrappedValue
+        if next != titleVisibility.wrappedValue { titleVisibility.wrappedValue = next }
+    }
+
+    var usesSideRail = false {
+        didSet {
+            guard oldValue != usesSideRail else { return }
+            scrollView.contentInsetAdjustmentBehavior = usesSideRail ? .never : .automatic
+            if !usesSideRail {
+                if #available(iOS 26.0, *) { obscuredContentInsets = .zero }
+                scrollView.contentInset = .zero
+            }
+            updateToolbarOcclusion()
+            setNeedsLayout()
+        }
+    }
+
+    var nativeTopBoundary: CGFloat = 0 {
+        didSet {
+            guard abs(oldValue - nativeTopBoundary) > 0.5 else { return }
+            updateToolbarOcclusion()
+            setNeedsLayout()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateToolbarOcclusion()
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        updateToolbarOcclusion()
+    }
+
+    private func updateToolbarOcclusion() {
+        guard #available(iOS 26.0, *), usesSideRail, let window else { return }
+        let top = convert(bounds.origin, to: window).y
+        // When there is only the side rail, the native top boundary equals
+        // the physical safe area. No vertical viewport space is reserved.
+        // During a horizontal-title transition, protect its actual bounds.
+        let protectedTop = nativeTopBoundary > window.safeAreaInsets.top + 1
+            ? max(0, nativeTopBoundary - top) : 0
+        let insets = UIEdgeInsets(top: min(protectedTop, bounds.height), left: 0, bottom: 0, right: 0)
+        if obscuredContentInsets != insets {
+            obscuredContentInsets = insets
+        }
+        if scrollView.contentInset != insets {
+            let atTop = scrollView.contentOffset.y <= -scrollView.adjustedContentInset.top + 2
+            scrollView.contentInset = insets
+            if atTop {
+                scrollView.contentOffset.y = -scrollView.adjustedContentInset.top
+            }
+        }
     }
 }
 
@@ -268,6 +484,7 @@ struct PluginWebPage: View {
     @State private var loading = true
     @State private var error: String?
     @State private var outside: URL?
+    @State private var showPluginConfiguration = false
     @State private var showAdminUnlock = false
     @State private var manualAdminKey = ""
     @State private var adminUnlockError: String?
@@ -283,8 +500,14 @@ struct PluginWebPage: View {
                     }.background(Color(uiColor: .systemBackground))
                 }
             }
-            .modifier(FullPageWebViewport(canvas: canvas))
-            .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
+            .modifier(FullPageWebViewport(canvas: canvas, title: route.title,
+                openConfiguration: route.configurationPluginID == nil ? nil : { showPluginConfiguration = true }))
+            .navigationBarTitleDisplayMode(.inline)
+            .fullScreenCover(isPresented: $showPluginConfiguration) {
+                if let id = route.configurationPluginID {
+                    NativePluginConfigurationPage(api: api, pluginID: id)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
@@ -343,6 +566,9 @@ struct PluginWebPage: View {
 }
 
 private struct PluginWebContainer: UIViewRepresentable {
+    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
+    @Environment(\.webNativeTopBoundary) private var webNativeTopBoundary
+    @Environment(\.webTitleVisibility) private var webTitleVisibility
     let route: ScopedPluginRoute
     let api: TaskManagerAPI
     @Binding var loading: Bool
@@ -358,9 +584,11 @@ private struct PluginWebContainer: UIViewRepresentable {
         config.userContentController.addScriptMessageHandler(context.coordinator.bridge, contentWorld: .page, name: "tmPluginFetch")
         config.userContentController.addUserScript(WKUserScript(source: PluginWebBridge.isolationScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         config.userContentController.addUserScript(WKUserScript(source: PluginWebBridge.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        let web = WKWebView(frame: .zero, configuration: config)
+        let web = FullPageWKWebView(frame: .zero, configuration: config)
+        web.usesSideRail = sideRailWebViewport
+        web.nativeTopBoundary = webNativeTopBoundary
+        web.configureTitleVisibility(webTitleVisibility)
         web.accessibilityIdentifier = "plugin-web-view"
-        web.scrollView.contentInsetAdjustmentBehavior = .automatic
         context.coordinator.observeCanvas(web)
         web.navigationDelegate = context.coordinator; web.uiDelegate = context.coordinator
         Task { @MainActor in
@@ -382,8 +610,14 @@ private struct PluginWebContainer: UIViewRepresentable {
     }
     func updateUIView(_ web: WKWebView, context: Context) {
         context.coordinator.parent = self
+        if let web = web as? FullPageWKWebView {
+            web.usesSideRail = sideRailWebViewport
+            web.nativeTopBoundary = webNativeTopBoundary
+            web.configureTitleVisibility(webTitleVisibility)
+        }
     }
     static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        (web as? FullPageWKWebView)?.configureTitleVisibility(nil)
         coordinator.canvasObserver.stop()
         coordinator.bridge.active = false
         web.stopLoading()

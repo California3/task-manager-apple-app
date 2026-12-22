@@ -1111,6 +1111,41 @@ private struct NativePluginDetail: View {
     }
 }
 
+/// Opens the same existing native configuration editor from the full-page
+/// browser, without discarding web scroll position or creating a new API.
+struct NativePluginConfigurationPage: View {
+    let api: TaskManagerAPI
+    let pluginID: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var plugin: NativePlugin?
+    @State private var failed = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let plugin {
+                    NativePluginConfigView(api: api, plugin: plugin)
+                } else if failed {
+                    ContentUnavailableView("Couldn’t load plugin configuration", systemImage: "gear.badge.xmark")
+                } else {
+                    ProgressView("Loading configuration…")
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                        .accessibilityIdentifier("web-plugin-config-done")
+                }
+            }
+            .task(id: pluginID) {
+                do { plugin = try await api.nativePlugin(pluginID) }
+                catch { if !Task.isCancelled { failed = true } }
+            }
+        }
+    }
+}
+
 private struct NativePluginConfigView: View {
     let api: TaskManagerAPI
     let plugin: NativePlugin
