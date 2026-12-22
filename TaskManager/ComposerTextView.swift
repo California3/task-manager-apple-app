@@ -182,6 +182,7 @@ struct ComposerTextView: UIViewRepresentable {
         if accessibilityID == "chat-composer" { view.startKeyboardEventProbe() }
         #endif
         view.delegate = context.coordinator
+        context.coordinator.observeDockedKeyboardDismissal(for: view)
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
@@ -238,6 +239,52 @@ struct ComposerTextView: UIViewRepresentable {
         private var pendingFocus: (id: UUID, focused: Bool)?
         init(_ owner: ComposerTextView) { self.owner = owner }
 
+        private var keyboardFrameObserver: AnyCancellable?
+        private var sawDockedSoftwareKeyboard = false
+
+        func observeDockedKeyboardDismissal(for view: CompletionTextView) {
+            guard owner.accessibilityID == "chat-composer",
+                  UIDevice.current.userInterfaceIdiom == .pad,
+                  !ProcessInfo.processInfo.isiOSAppOnMac else { return }
+            keyboardFrameObserver = NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)
+                .sink { [weak self, weak view] note in
+                    guard let self, let view, let window = view.window,
+                          let scene = window.windowScene, window.isKeyWindow,
+                          scene.activationState == .foregroundActive, view.isFirstResponder,
+                          (note.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool) != false,
+                          let screenStart = note.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect,
+                          let screenEnd = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+                    let screen = (note.object as? UIScreen) ?? scene.screen
+                    guard screen === scene.screen else { return }
+                    let start = window.convert(screenStart, from: screen.coordinateSpace)
+                    let end = window.convert(screenEnd, from: screen.coordinateSpace)
+                    let bounds = window.bounds
+                    let shown = bounds.intersection(end)
+                    if !shown.isNull, shown.height > 1 {
+                        if shown.width < bounds.width - 1 || shown.maxY < bounds.maxY - 1 {
+                            // Floating keyboards can move without ending the edit.
+                            self.sawDockedSoftwareKeyboard = false
+                        } else if shown.height >= 3 * 44 {
+                            // At least three standard key rows; a hardware
+                            // keyboard's shortcut strip alone must not arm this.
+                            self.sawDockedSoftwareKeyboard = true
+                        }
+                        return
+                    }
+
+                    // Native Hide Keyboard can emit only frame changes. Act
+                    // on the terminal empty frame at the bottom, not the
+                    // intermediate shortcut strip or movement within the window.
+                    let previous = bounds.intersection(start)
+                    guard self.sawDockedSoftwareKeyboard, self.owner.focused,
+                          end.height <= 1, end.minY >= bounds.maxY - 1,
+                          !previous.isNull, previous.height > 1,
+                          previous.width >= bounds.width - 1, previous.maxY >= bounds.maxY - 1 else { return }
+                    self.sawDockedSoftwareKeyboard = false
+                    self.owner.focused = false
+                }
+        }
+
         func updateFocus(of view: CompletionTextView) {
             let desired = owner.focused
             guard view.isFirstResponder != desired else {
@@ -285,6 +332,7 @@ struct ComposerTextView: UIViewRepresentable {
             if !syncing && !owner.focused { owner.focused = true }
         }
         func textViewDidEndEditing(_ view: UITextView) {
+            sawDockedSoftwareKeyboard = false
             guard !syncing else { return }
             if owner.focused { owner.focused = false }
             if owner.composing { owner.composing = false }

@@ -2531,16 +2531,6 @@ private struct TranscriptView: View {
                 DuoHorizontalDivisionProbe(observesHinge: duoPartiallyOpen) { tabletopDivision = $0 }
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
-            guard UIDevice.current.userInterfaceIdiom == .pad, !ProcessInfo.processInfo.isiOSAppOnMac,
-                  scenePhase == .active, composerFocused,
-                  (note.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool) != false else { return }
-            // The iPad Hide Keyboard key can keep the UITextView first
-            // responder, leaving the transcript above a residual input inset.
-            // Use the same focus transition as tapping the transcript. The
-            // editor remains mounted and keeps its draft and selection.
-            composerFocused = false
-        }
         .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottom in
             // Ignore keyboard insets; the compact bottom adjustment only
             // borrows space from the device's resting home-indicator area.
