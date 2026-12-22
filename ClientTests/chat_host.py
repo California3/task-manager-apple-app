@@ -55,6 +55,8 @@ class Chat:
         self.model = "orbit"
         self.queue = []
         self.test_workers = {}
+        self.fork_executor = "fixture-remote" if sid == "fork-recovery" else ""
+        self.fork_rejected = False
         self.used = 250
         self.drop_streams = False
         self.failed_once = False
@@ -182,6 +184,7 @@ class Chat:
                 "created_at": time.time(), "updated_at": time.time(),
                 "model": self.model, "runner": self.runner, "running": self.running,
                 "replying": self.replying, "locked": False,
+                **({"subagent_executor_pref": self.fork_executor} if self.sid == "fork-recovery" and self.fork_rejected else {}),
                 "sdk_effort": getattr(self, "effort", ""), "sdk_max_thinking": getattr(self, "max_thinking", ""),
                 "schedule_armed": self.sid in ("sample", "working", "composer-review"),
                 "schedule_wake_at": 2000000000, "schedule_wake_title": "Check sample notes"}
@@ -290,6 +293,10 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
+                if instance.endswith("-000000000193"):
+                    self.server.instances[instance] = {"fork-recovery": Chat("fork-recovery")}
+                if instance.endswith("-000000000194"):
+                    self.server.instances[instance] = {"composer-review": Chat("composer-review")}
                 if instance.endswith("-000000000051"):
                     self.server.instances[instance] = {"image-chat": Chat("image-chat")}
                 if instance.endswith("-000000000053"):
@@ -1070,6 +1077,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"detail": "Invalid thinking budget"})
                 chat.max_thinking = "" if budget is None else str(budget)
                 return self.reply(200, {"ok": True, "max_thinking_tokens": budget})
+            if self.command == "POST" and chat.sid == "fork-recovery" and path[2:] == ["spawn-subagent"]:
+                if payload != {"fork_from_sid": chat.sid, "fork_up_to_message_id": chat.turns[0]["uuid"],
+                               "prompt": "[mode:ask] Why?", "title": "Ask: Why?", "inject_result": False}:
+                    return self.reply(400, {"detail": "invalid fork point or prompt"})
+                if chat.fork_executor:
+                    chat.fork_rejected = True
+                    return self.reply(400, {"detail": "fork-seeded subagent cannot run on a remote executor"})
+                snap = {"id": 32, "parent_sid": chat.sid, "status": "done", "title": "Ask fixture",
+                        "runner": "sdk", "final_summary": "Independent answer fixture"}
+                chat.test_workers[32] = snap
+                return self.reply(202, snap)
+            if self.command == "PATCH" and chat.sid == "fork-recovery" and path[2:] == [] and "subagent_executor_pref" in payload:
+                if not chat.fork_rejected or payload != {"subagent_executor_pref": ""}:
+                    return self.reply(400, {"detail": "Unexpected executor change"})
+                chat.fork_executor = ""
+                return self.reply(200, chat.state())
             if self.command == "POST" and chat.sid == "working" and path[2:] == ["spawn-subagent"]:
                 if (payload.get("fork_from_sid") != chat.sid or payload.get("inject_result") is not True
                         or payload.get("fork_up_to_message_id") != chat.turns[-1].get("uuid")

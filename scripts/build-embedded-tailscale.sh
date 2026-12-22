@@ -26,7 +26,9 @@ xcodebuild -project swift/TailscaleKit.xcodeproj -scheme 'TailscaleKit (iOS)' -c
 xcodebuild -project swift/TailscaleKit.xcodeproj -scheme 'TailscaleKit (Simulator)' -configuration Release -destination 'generic/platform=iOS Simulator' -derivedDataPath "$out/simulator" IPHONEOS_DEPLOYMENT_TARGET=18.0 ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -jobs 2 build
 xcodebuild -create-xcframework \
   -framework "$out/device/Build/Products/Release-iphoneos/TailscaleKit.framework" \
+  -debug-symbols "$out/device/Build/Products/Release-iphoneos/TailscaleKit.framework.dSYM" \
   -framework "$out/simulator/Build/Products/Release-iphonesimulator/TailscaleKit.framework" \
+  -debug-symbols "$out/simulator/Build/Products/Release-iphonesimulator/TailscaleKit.framework.dSYM" \
   -output "$out/TailscaleKit.xcframework"
 shasum -a 256 "$out/TailscaleKit.xcframework"/ios-arm64/TailscaleKit.framework/TailscaleKit > "$out/device.sha256"
 echo "Framework candidate generated; inspect signatures, privacy report, licenses and export classification before release."

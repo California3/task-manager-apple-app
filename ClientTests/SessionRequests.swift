@@ -384,6 +384,28 @@ struct SessionRequests {
             "fork_from_sid":"session-1", "fork_up_to_message_id":"turn-1", "prompt":"Summarize", "title":"Summarize", "inject_result":true
         ], status: 202, reply: worker)
         _ = try await api.spawnMessageFork(sid, through: "turn-1", prompt: "Summarize", ask: false)
+        for (status, detail, phrase) in [
+            (400, #"{"detail":"fork-seeded subagent cannot run on a remote executor"}"#, "local executor"),
+            (400, #"{"detail":"invalid fork point: uuid absent"}"#, "no longer recognizes"),
+            (409, #"{"detail":{"code":"runner_unavailable","reason":"Runner plugin is not installed or running"}}"#, "runner cannot"),
+            (422, #"{"detail":[{"msg":"invalid input"}]}"#, "HTTP 422")
+        ] {
+            expect("POST", "/session-1/spawn-subagent", body: [
+                "fork_from_sid":"session-1", "fork_up_to_message_id":"turn-1", "prompt":"[mode:ask] Why?", "title":"Ask: Why?", "inject_result":false
+            ], status: status, reply: detail)
+            do {
+                _ = try await api.spawnMessageFork(sid, through: "turn-1", prompt: "Why?", ask: true)
+                try check(false, "rejected fork unexpectedly succeeded")
+            } catch TaskManagerAPI.Failure.messageForkRequiresLocalExecutor {
+                try check(phrase == "local executor", "typed local executor recovery")
+            } catch TaskManagerAPI.Failure.messageForkRejected(let reason) {
+                try check(reason.contains(phrase), "actionable fork rejection without a second POST")
+            }
+        }
+        expect("GET", "/session-1", reply: #"{"id":"session-1","title":"Example","runner":"sdk","subagent_executor_pref":"fixture-remote"}"#)
+        expect("PATCH", "/session-1", body: ["subagent_executor_pref":""], reply:
+               #"{"id":"session-1","title":"Example","runner":"sdk","subagent_executor_pref":""}"#)
+        try await api.selectLocalExecutorForMessageFork(sid)
         expect("POST", "/session-1/subagents/31/send", body: ["text":"Follow up"], reply: worker)
         _ = try await api.sendToMessageFork("Follow up", in: sid, workerID: 31)
         expect("POST", "/session-1/subagents/31/redirect", body: ["text":"Revise the scope"], status: 202, reply: worker)

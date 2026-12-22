@@ -176,6 +176,8 @@ struct TaskManagerAPI {
         case invalidResponse
         case quickConnectPortal
         case http(Int)
+        case messageForkRejected(String)
+        case messageForkRequiresLocalExecutor
 
         var errorDescription: String? {
             switch self {
@@ -185,6 +187,10 @@ struct TaskManagerAPI {
                 return "The server did not return a Task Manager response."
             case .quickConnectPortal:
                 return "This QuickConnect address opened a Synology web portal, not the Task Manager API. Use a reachable Task Manager server URL or another connection method."
+            case .messageForkRequiresLocalExecutor:
+                return "This fork requires a local executor. Change the session’s default subagent executor to Local before retrying. Your question has been kept."
+            case .messageForkRejected(let reason):
+                return reason
             case .http(401), .http(403):
                 return "Access denied. Check the server address, credentials, and access rules."
             case .http(let status) where (300..<400).contains(status):
@@ -766,9 +772,66 @@ struct TaskManagerAPI {
         let body = try encoder.encode(Request(forkFromSid: sid, forkUpToMessageId: messageID,
                                               prompt: ask ? ComposerMode.ask.encode(prompt) : prompt,
                                               title: title, injectResult: !ask))
-        let worker: SessionWorker = try await request(["api", "claudes", sid, "spawn-subagent"], body: body)
+        let response = try await resourceResponse(["api", "claudes", sid, "spawn-subagent"],
+                                                  query: [], method: "POST", body: body,
+                                                  contentType: nil, headers: [:], rawText: false)
+        if [400, 404, 409, 422].contains(response.status) {
+            // FastAPI returns a detail string or a structured reason. Do not expose
+            // raw HTML, internal paths, tokens or tracebacks in the conversation.
+            throw Self.messageForkRejection(status: response.status, data: response.data)
+        }
+        let worker = try decode(SessionWorker.self, from: response.data, status: response.status)
         guard worker.parentSid == sid, worker.id > 0 else { throw Failure.invalidResponse }
         return worker
+    }
+
+    private static func messageForkRejection(status: Int, data: Data) -> Failure {
+        struct Reply: Decodable {
+            struct Reason: Decodable { let code: String?; let reason: String? }
+            let detail: String?
+            let structured: Reason?
+            enum CodingKeys: String, CodingKey { case detail }
+            init(from decoder: Decoder) throws {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                detail = try? fields.decode(String.self, forKey: .detail)
+                structured = try? fields.decode(Reason.self, forKey: .detail)
+            }
+        }
+        let reply = data.count <= 16_384 ? try? JSONDecoder().decode(Reply.self, from: data) : nil
+        let detail = (reply?.detail ?? reply?.structured?.reason ?? "").lowercased()
+        if detail.contains("remote executor") || detail.contains("executor") && (detail.contains("offline") || detail.contains("verify")) {
+            return .messageForkRequiresLocalExecutor
+        }
+        if detail.contains("invalid fork point") || detail.contains("fork_up_to_message_id") {
+            return .messageForkRejected("The server no longer recognizes this message as a fork point. Choose a saved message in the current conversation history. Your question has been kept.")
+        }
+        if detail.contains("no conversation history") || detail.contains("no thread") || detail.contains("transcript not found") {
+            return .messageForkRejected("The server cannot find the source conversation transcript. Wait for the current message to finish saving or choose a session with saved history.")
+        }
+        if detail.contains("transcript too large") {
+            return .messageForkRejected("The source conversation exceeds the server’s fork size limit. Choose a shorter session.")
+        }
+        if detail.contains("recursive spawn") {
+            return .messageForkRejected("A subagent cannot create another fork. Open the original parent conversation.")
+        }
+        if reply?.structured?.code == "runner_unavailable" || detail.contains("does not support fork") || detail.contains("unsupported fork strategy") {
+            return .messageForkRejected("The current session runner cannot create a fork. Check its availability and fork support in the server settings.")
+        }
+        if status == 404 { return .messageForkRejected("The source conversation was not found on the server. Reopen the session and try again.") }
+        return .messageForkRejected("The server rejected this fork (HTTP \(status)). Your question has been kept. Check the session’s runner, executor and saved history before retrying.")
+    }
+
+    /// User-confirmed recovery only, not an automatic fallback. The server
+    /// inherits the session executor whenever its explicit field is empty.
+    func selectLocalExecutorForMessageFork(_ sid: String) async throws {
+        let current: Conversation = try await request(["api", "claudes", sid])
+        guard current.id == sid, current.locked != true, let preference = current.subagentExecutorPref else {
+            throw Failure.invalidResponse
+        }
+        guard !preference.isEmpty else { return }
+        let saved: Conversation = try await request(["api", "claudes", sid], method: "PATCH",
+                                                    body: JSONEncoder().encode(["subagent_executor_pref": ""]))
+        guard saved.id == sid, saved.subagentExecutorPref == "" else { throw Failure.invalidResponse }
     }
 
     func sendToMessageFork(_ text: String, in sid: String, workerID: Int) async throws -> SessionWorker {

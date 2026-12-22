@@ -1578,7 +1578,6 @@ private struct TranscriptView: View {
     private static let transcriptEnd = "chat-transcript-end"
     @State private var transcriptPosition = ScrollPosition(idType: String.self)
     @State private var composerFocused = false
-    @State private var transcriptBottomSafeArea: CGFloat = 0
     @State private var panel: ConversationPanel?
     @State private var inlineArtifactReference: ChatArtifactReference.Item?
     @State private var navigation = TranscriptNavigation()
@@ -1727,30 +1726,14 @@ private struct TranscriptView: View {
         ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true
     }
 
-    private func composerBottomAdjustment(usesDuoOuterToolbar: Bool) -> CGFloat {
-        // Focus on Mac uses a hardware keyboard and doesn't add a bottom
-        // keyboard inset. Keep the same window gutter while editing.
-        if ProcessInfo.processInfo.isiOSAppOnMac { return 12 }
-
-        // On conventional phones the composer sits next to the system tab area.
-        // Do not consume that spacing to mimic the Duo's floating controls.
-        if UIDevice.current.userInterfaceIdiom == .phone, horizontalSizeClass == .compact,
-           !duoInnerLayout, !usesDuoOuterToolbar {
-            return composerFocused ? 4 : 14
+    private var composerBottomGutter: CGFloat {
+        // Keep spacing outside the glass composer, including when a native tab bar
+        // is visible. Never subtract from the safe area: Duo posture changes and
+        // the system keyboard can both change that inset independently.
+        if ProcessInfo.processInfo.isiOSAppOnMac || UIDevice.current.userInterfaceIdiom == .pad {
+            return 12
         }
-
-        // iPad may retain text focus after its keyboard is dismissed, and
-        // a hardware keyboard need not alter the safe area at all. Keep a
-        // stable gutter and let the system apply the keyboard's own inset.
-        if !duoInnerLayout && UIDevice.current.userInterfaceIdiom == .pad { return 12 }
-
-        // On Duo, don't add a second gap above the software keyboard.
-        guard !composerFocused else { return 0 }
-        guard horizontalSizeClass == .compact || duoInnerLayout else { return 0 }
-        // Remove only part of the resting bottom inset. Keep a minimum gutter
-        // above the home gesture and never borrow from the keyboard inset.
-        let maximum: CGFloat = horizontalSizeClass == .compact ? 16 : 12
-        return -min(maximum, max(0, transcriptBottomSafeArea - 12))
+        return composerFocused ? 8 : 20
     }
 
     private var viewportMayBeBlank: Bool {
@@ -2521,7 +2504,7 @@ private struct TranscriptView: View {
                     }
                 }
                 .padding(.horizontal, wideWorkspace ? 22 : 14)
-                .padding(.bottom, composerBottomAdjustment(usesDuoOuterToolbar: usesDuoOuterToolbar))
+                .padding(.bottom, composerBottomGutter)
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
@@ -2530,11 +2513,6 @@ private struct TranscriptView: View {
             if #available(iOS 27.1, *) {
                 DuoHorizontalDivisionProbe(observesHinge: duoPartiallyOpen) { tabletopDivision = $0 }
             }
-        }
-        .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { bottom in
-            // Ignore keyboard insets; the compact bottom adjustment only
-            // borrows space from the device's resting home-indicator area.
-            if !composerFocused, bottom <= 50 { transcriptBottomSafeArea = bottom }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width >= 550 } action: { fits in
             timelinePreviewFits = fits

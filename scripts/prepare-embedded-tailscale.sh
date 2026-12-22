@@ -8,7 +8,7 @@ go_version=go1.27.5
 archive_sha=fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0
 framework="$root/ThirdParty/TailscaleKit.xcframework"
 marker="$root/ThirdParty/.tailscale-kit-source"
-expected="$rev $go_version ios,ts_omit_logtail deployment=18.0"
+expected="$rev $go_version ios,ts_omit_logtail deployment=18.0 dsym=1"
 if [[ -f "$marker" && -f "$framework/Info.plist" && -f "$framework/ios-arm64/TailscaleKit.framework/TailscaleKit" && -f "$framework/ios-arm64-simulator/TailscaleKit.framework/TailscaleKit" ]] && [[ $(cat "$marker") == "$expected" ]]; then
     for slice in ios-arm64 ios-arm64-simulator; do
         cp "$root/ThirdParty/TailscalePrivacyInfo.xcprivacy" "$framework/$slice/TailscaleKit.framework/PrivacyInfo.xcprivacy"

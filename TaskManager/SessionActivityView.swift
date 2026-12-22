@@ -184,6 +184,8 @@ struct MessageForkView: View {
     @State private var prompt = ""
     @State private var posting = false
     @State private var messageError: String?
+    @State private var needsLocalExecutor = false
+    @State private var confirmsLocalExecutor = false
     @State private var workerError: String?
     @State private var mutation = UUID()
     @State private var history = ConversationHistory()
@@ -219,11 +221,12 @@ struct MessageForkView: View {
         self.onReturnToActivity = onReturnToActivity
         self.onSpawn = onSpawn
         _worker = State(initialValue: route.existingWorker)
+        _needsLocalExecutor = State(initialValue: route.existingWorker == nil && !(parent.subagentExecutorPref ?? "").isEmpty)
     }
 
     private var readyToSend: Bool {
         !posting && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        (worker == nil || worker?.acceptsFollowUp == true)
+        (worker == nil ? !needsLocalExecutor : worker?.acceptsFollowUp == true)
     }
 
     var body: some View {
@@ -248,6 +251,11 @@ struct MessageForkView: View {
         .confirmationDialog("Terminate this subagent?", isPresented: $confirmsInterruption, titleVisibility: .visible) {
             Button("Terminate", role: .destructive) { Task { await manage(.interrupt) } }
         }
+        .confirmationDialog("Use Local for future subagents?", isPresented: $confirmsLocalExecutor, titleVisibility: .visible) {
+            Button("Use Local") { Task { await selectLocalExecutor() } }
+        } message: {
+            Text("The server requires a local executor for message forks. This changes the session’s default for future subagents, not existing workers.")
+        }
         .task(id: worker?.id) {
             guard let id = worker?.id else { return }
             while !Task.isCancelled {
@@ -266,6 +274,15 @@ struct MessageForkView: View {
                      ? "Ask against the conversation up to this message. The answer stays here."
                      : "Start a worker with the conversation up to this message. Its result returns to the original chat.")
                     .foregroundStyle(.secondary)
+            }
+            if needsLocalExecutor {
+                Section {
+                    Label("This session uses a remote subagent executor. Message forks require Local.", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.secondary)
+                    Button("Use Local executor", systemImage: "desktopcomputer") { confirmsLocalExecutor = true }
+                        .disabled(posting)
+                        .accessibilityIdentifier("message-fork-use-local")
+                }
             }
             Section(route.mode == .ask ? "Question" : "Task") { promptEditor }
         }
@@ -620,6 +637,20 @@ struct MessageForkView: View {
             }
             if prompt.trimmingCharacters(in: .whitespacesAndNewlines) == text { prompt = "" }
             scrollToLatest()
+        } catch TaskManagerAPI.Failure.messageForkRequiresLocalExecutor {
+            needsLocalExecutor = true
+            messageError = TaskManagerAPI.Failure.messageForkRequiresLocalExecutor.localizedDescription
+        } catch { messageError = error.localizedDescription }
+    }
+
+    @MainActor private func selectLocalExecutor() async {
+        guard worker == nil, needsLocalExecutor, !posting else { return }
+        posting = true
+        defer { posting = false }
+        do {
+            try await api.selectLocalExecutorForMessageFork(parent.id)
+            needsLocalExecutor = false
+            messageError = nil
         } catch { messageError = error.localizedDescription }
     }
 

@@ -1686,8 +1686,8 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: 10))
         if UIDevice.current.userInterfaceIdiom == .phone {
             let bottomGap = app.frame.maxY - send.frame.maxY
-            XCTAssertGreaterThanOrEqual(bottomGap, 8, "Composer must stay clear of screen gestures.")
-            XCTAssertLessThan(bottomGap, 32, "Composer must sit measurably closer to the bottom than the old version.")
+            XCTAssertGreaterThanOrEqual(bottomGap, 20, "Composer must stay clear of bottom tab chrome and screen gestures.")
+            XCTAssertLessThan(bottomGap, 110, "Avoid unnecessary empty bottom bands.")
         }
         let watcher = app.buttons["composer-watchers"]
         XCTAssertTrue(watcher.waitForExistence(timeout: 10))
@@ -2313,6 +2313,34 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Fork to Ask"].waitForExistence(timeout: 8))
         XCTAssertTrue(app.buttons["message-fork-send"].exists)
         XCTAssertFalse(app.buttons["message-fork-send"].isEnabled, "Opening the branch composer must not dispatch anything.")
+    }
+
+    @MainActor
+    func testForkAskRecoversFromRemoteExecutorWithoutLosingDraft() throws {
+        let app = try openChat("fork-recovery", fixture: "00000000-0000-4000-8000-000000000193")
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        app.buttons["Fork to Ask"].tap()
+        let prompt = app.descendants(matching: .any)["message-fork-prompt"].firstMatch
+        let send = app.buttons["message-fork-send"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 8))
+        prompt.tap()
+        prompt.typeText("Why?")
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        let local = app.buttons["message-fork-use-local"]
+        XCTAssertTrue(local.waitForExistence(timeout: 10))
+        XCTAssertEqual(prompt.value as? String, "Why?")
+        XCTAssertFalse(send.isEnabled, "No automatic retry or session configuration change.")
+        local.tap()
+        let confirmed = app.buttons["Use Local"]
+        XCTAssertTrue(confirmed.waitForExistence(timeout: 8))
+        confirmed.tap()
+        waitUntil("The explicitly confirmed local setting permits retry.") { send.isEnabled }
+        XCTAssertEqual(prompt.value as? String, "Why?")
+        send.tap()
+        XCTAssertTrue(app.staticTexts["Independent answer fixture"].waitForExistence(timeout: 10))
     }
 
     @MainActor
@@ -3703,14 +3731,14 @@ final class WorkspaceFlowTests: XCTestCase {
     @MainActor
     func testPhoneComposerClearsBottomChrome() throws {
         try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "Tests the phone bottom gutter.")
-        let app = try openChat("composer-review")
+        let app = try openChat("composer-review", fixture: "00000000-0000-4000-8000-000000000194")
         let send = app.buttons["chat-send"]
         let editor = app.textViews["chat-composer"]
         let window = app.windows.firstMatch
         XCTAssertTrue(send.waitForExistence(timeout: 8))
         let tabBar = app.tabBars.firstMatch
         let edge = tabBar.exists && tabBar.isHittable ? tabBar.frame.minY : window.frame.maxY
-        XCTAssertGreaterThanOrEqual(edge - send.frame.maxY, 12)
+        XCTAssertGreaterThanOrEqual(edge - send.frame.maxY, 20, "Leave a visual gutter between the composer and bottom tab chrome.")
         capture("Phone composer with bottom gutter")
         editor.tap()
         let keyboard = app.keyboards.firstMatch

@@ -24,6 +24,7 @@ struct Conversation: Decodable, Identifiable {
     var scheduleWakeReason: String? = nil
     var notes: String? = nil
     var claudeSessionId: String? = nil
+    var subagentExecutorPref: String? = nil
     var isExternalWs: Bool? = nil
     var isTmForkSubdir: Bool? = nil
 
