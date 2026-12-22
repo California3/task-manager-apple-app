@@ -36,8 +36,10 @@ extension EnvironmentValues {
     }
 }
 
-// The Mac compatibility host can reserve space for an invisible native tab bar.
-private struct MacWorkspaceTabs<Content: View>: View {
+// Wide layouts already have a side rail. Do not mount a second, hidden
+// native tab bar: its container can keep a bottom inset after keyboard
+// dismissal (also observed in the iPad-compatible Mac host).
+private struct SideRailWorkspaceTabs<Content: View>: View {
     let selection: WorkspaceTab
     @ViewBuilder let content: (WorkspaceTab) -> Content
     @State private var visited: Set<WorkspaceTab> = []
@@ -91,8 +93,6 @@ private struct AppWindow: View {
     }
 
     private var panePalette: WorkspacePanePalette { usesSideTabs ? .duo(colorScheme) : .native }
-
-    private var systemTabVisibility: Visibility { usesSideTabs ? .hidden : .automatic }
 
     var body: some View {
         Group {
@@ -160,26 +160,26 @@ private struct AppWindow: View {
 
     @ViewBuilder
     private func workspaceTabs(_ api: TaskManagerAPI) -> some View {
-        if ProcessInfo.processInfo.isiOSAppOnMac {
-            MacWorkspaceTabs(selection: selectedTab) { tab in
+        if usesSideTabs {
+            SideRailWorkspaceTabs(selection: selectedTab) { tab in
                 workspaceTab(tab, api: api)
             }
         } else {
             TabView(selection: $selectedTab) {
                 Tab("Chats", systemImage: WorkspaceTab.chats.icon, value: .chats) {
-                    AnyView(workspaceTab(.chats, api: api).toolbar(systemTabVisibility, for: .tabBar))
+                    AnyView(workspaceTab(.chats, api: api).toolbar(.automatic, for: .tabBar))
                 }
                 Tab("Wiki", systemImage: WorkspaceTab.wiki.icon, value: .wiki) {
-                    AnyView(workspaceTab(.wiki, api: api).toolbar(systemTabVisibility, for: .tabBar))
+                    AnyView(workspaceTab(.wiki, api: api).toolbar(.automatic, for: .tabBar))
                 }
                 Tab("Tasks", systemImage: WorkspaceTab.tasks.icon, value: .tasks) {
-                    AnyView(workspaceTab(.tasks, api: api).toolbar(systemTabVisibility, for: .tabBar))
+                    AnyView(workspaceTab(.tasks, api: api).toolbar(.automatic, for: .tabBar))
                 }
                 Tab("More", systemImage: WorkspaceTab.more.icon, value: .more) {
-                    AnyView(workspaceTab(.more, api: api).toolbar(systemTabVisibility, for: .tabBar))
+                    AnyView(workspaceTab(.more, api: api).toolbar(.automatic, for: .tabBar))
                 }
             }
-            .toolbar(systemTabVisibility, for: .tabBar)
+            .toolbar(.automatic, for: .tabBar)
         }
     }
 

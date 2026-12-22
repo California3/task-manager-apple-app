@@ -3660,6 +3660,8 @@ final class WorkspaceFlowTests: XCTestCase {
         let window = app.windows.firstMatch
         XCTAssertTrue(send.waitForExistence(timeout: 8))
         let keyboard = app.keyboards.firstMatch
+        let sideRail = app.buttons["workspace-side-tab-chats"]
+        XCTAssertTrue(sideRail.waitForExistence(timeout: 8))
         func bottomGap() -> CGFloat { window.frame.maxY - send.frame.maxY }
         var restingGap = bottomGap()
         var stableSamples = 0
@@ -3706,6 +3708,9 @@ final class WorkspaceFlowTests: XCTestCase {
                 + "window \(initialWindow) → \(finalWindow); send \(initialSend) → \(openSend) → \(finalSend); "
                 + "editor \(initialEditor) → \(finalEditor); history \(initialHistory) → \(finalHistory); keyboard \(openKeyboard)"
             XCTAssertEqual(actualGap, restingGap, accuracy: 2, summary)
+            XCTAssertEqual(finalEditor.minY, initialEditor.minY, accuracy: 2, summary)
+            XCTAssertEqual(finalHistory.maxY, initialHistory.maxY, accuracy: 2, summary)
+            XCTAssertTrue(sideRail.isHittable, "Closing the keyboard preserves access to the side rail.")
         }
     }
 
