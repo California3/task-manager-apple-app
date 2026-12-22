@@ -71,6 +71,7 @@ private struct AppWindow: View {
     @State private var tailnet = EmbeddedTailnetController()
     @State private var activeRoute: ServerRoute = .direct
     @State private var restoringTailnet = false
+    @State private var restoringExecutorLock = false
     @State private var restoreMessage: String?
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingDemo = false
@@ -125,6 +126,7 @@ private struct AppWindow: View {
                                 surface.ignoresSafeArea(.container)
                             }
                         }
+                        .modifier(InternalPluginLinkRouter(api: api))
                     } else {
                         WorkspaceView(api: nil) { showingSettings = true }
                     }
@@ -135,6 +137,14 @@ private struct AppWindow: View {
                         settings(allowCancel: true)
                             .modifier(WorkspaceSearchHost())
                     }
+            } else if restoringExecutorLock {
+                VStack(spacing: 12) {
+                    ProgressView().controlSize(.large)
+                    Text("Unlocking Executor…").font(.subheadline.weight(.medium))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                .accessibilityIdentifier("executor-lock-restoring")
             } else {
                 settings(allowCancel: false)
                     .modifier(WorkspaceSearchHost())
@@ -164,6 +174,21 @@ private struct AppWindow: View {
                         guard tailnet.isAvailable else { throw ServerRouteError.unavailable }
                         restoringTailnet = true
                         tailnet.connect()
+                    } else if savedRoute == .executorLock {
+                        // One restore attempt, never silently fall back to a
+                        // direct connection if the saved lock is unavailable.
+                        restoringExecutorLock = true
+                        defer { restoringExecutorLock = false }
+                        let client = try await TaskManagerAPI.executorLocked(
+                            baseURL: url, password: ServerCredential.read("executor-lock:" + url.absoluteString),
+                            gatewayToken: ServerCredential.read("executor-gateway:" + url.absoluteString),
+                            targetToken: ServerCredential.read(url.absoluteString))
+                        try await client.checkConnection()
+                        guard savedServer == url.absoluteString, activeRoute == .executorLock, api == nil else {
+                            client.transport.invalidateAndCancel()
+                            return
+                        }
+                        api = client
                     } else {
                         let token = try ServerCredential.read(url.absoluteString)
                         if savedRoute.isProxy {
@@ -192,6 +217,18 @@ private struct AppWindow: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { tailnet.pauseStatusPolling() }
             if phase == .active {
+                if activeRoute == .executorLock, let client = api {
+                    let id = workspaceID
+                    Task {
+                        do { try await client.checkConnection() }
+                        catch TaskManagerAPI.Failure.http(let code) where code == 401 || code == 403 {
+                            guard id == workspaceID, activeRoute == .executorLock else { return }
+                            client.transport.invalidateAndCancel()
+                            api = nil
+                            restoreMessage = "Executor Lock authorization expired or was rejected. Connect again to unlock."
+                        } catch { /* Offline: retain the workspace and its draft. */ }
+                    }
+                }
                 tailnet.resumeStatusPolling()
                 if activeRoute == .tailscale, let client = api {
                     let id = workspaceID

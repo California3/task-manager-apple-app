@@ -134,10 +134,71 @@ struct TodoQuestion: Decodable, Identifiable {
     }
 }
 
+/// A Task Manager gateway URL, not an HTTP CONNECT proxy. The gateway
+/// endpoint is derived solely from the user-entered, canonical URL.
+struct ExecutorProxyAddress: Equatable {
+    let target: URL
+    let gateway: URL
+    let streamBase: URL
+
+    init?(_ url: URL) {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(parts.scheme ?? ""), parts.host != nil,
+              parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil else { return nil }
+        let path = parts.percentEncodedPath
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard segments.first == "", segments.count >= 5,
+              segments[segments.count - 4] == "api", segments[segments.count - 3] == "proxy",
+              UUID(uuidString: String(segments[segments.count - 2])) != nil,
+              let port = UInt16(segments.last ?? ""), port > 0,
+              segments.dropFirst().allSatisfy({ segment in
+                  !segment.isEmpty && segment != "." && segment != ".." &&
+                  segment.unicodeScalars.allSatisfy { CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~")).contains($0) }
+              }) else { return nil }
+        let prefix = segments.dropLast(4).joined(separator: "/")
+        parts.percentEncodedPath = prefix
+        guard let gateway = parts.url else { return nil }
+        parts.percentEncodedPath = prefix + "/api/sse-proxy/" + segments.suffix(2).joined(separator: "/")
+        guard let streamBase = parts.url else { return nil }
+        self.target = url
+        self.gateway = gateway
+        self.streamBase = streamBase
+    }
+
+    func contains(_ url: URL, streaming: Bool) -> Bool {
+        let base = streaming ? streamBase : target
+        guard TaskManagerAPI.sameOrigin(base, url),
+              let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+              let mount = URLComponents(url: base, resolvingAgainstBaseURL: false)?.percentEncodedPath else { return false }
+        return path.hasPrefix(mount + "/")
+    }
+}
+
+// Runtime-only receipt. Never put the gateway token in a URL, a share link,
+// WebKit storage, or UserDefaults.
+struct ExecutorProxyAuthorization {
+    let address: ExecutorProxyAddress
+    let gatewayAccessToken: String
+    let tabToken: String
+
+    func authorize(_ request: inout URLRequest, targetToken: String, streaming: Bool) -> Bool {
+        guard let url = request.url, address.contains(url, streaming: streaming),
+              [gatewayAccessToken, tabToken, targetToken].allSatisfy({ !$0.contains("\r") && !$0.contains("\n") })
+        else { return false }
+        request.setValue(gatewayAccessToken.isEmpty ? nil : "Bearer " + gatewayAccessToken, forHTTPHeaderField: "Authorization")
+        request.setValue(tabToken, forHTTPHeaderField: "X-Tab-Token")
+        // SSE gateway forwards only path and Accept to the target's loopback.
+        // Its read endpoints do not require the target TM_TOKEN.
+        request.setValue(streaming || targetToken.isEmpty ? nil : "Bearer " + targetToken, forHTTPHeaderField: "X-Proxy-Auth")
+        return true
+    }
+}
+
 struct TaskManagerAPI {
     let baseURL: URL
     let token: String
     let transport: URLSession
+    let executorProxy: ExecutorProxyAuthorization?
     /// True for real app traffic, including app-scoped proxies; URLProtocol
     /// fixtures keep the injected transport and don't open raw TCP sockets.
     private let usesNativeTransport: Bool
@@ -153,6 +214,7 @@ struct TaskManagerAPI {
         self.baseURL = baseURL
         self.token = token
         self.transport = transport
+        self.executorProxy = nil
         self.usesNativeTransport = transport === Self.session
         #if canImport(Network)
         self.scopedProxy = nil
@@ -166,15 +228,53 @@ struct TaskManagerAPI {
         self.baseURL = baseURL
         self.token = token
         self.transport = Self.makeSession { $0.proxyConfigurations = [proxy.configuration] }
+        self.executorProxy = nil
         self.usesNativeTransport = true
         self.scopedProxy = proxy
     }
     #endif
 
+    private init(executorProxy: ExecutorProxyAuthorization, token: String, transport: URLSession?) {
+        self.baseURL = executorProxy.address.target
+        self.token = token
+        self.executorProxy = executorProxy
+        self.transport = transport ?? Self.makeSession()
+        self.usesNativeTransport = transport == nil
+        #if canImport(Network)
+        self.scopedProxy = nil
+        #endif
+    }
+
+    /// Unlock only the gateway, using its own optional access token, then
+    /// create a dedicated client scoped to the chosen executor/port.
+    static func executorLocked(baseURL: URL, password: String, gatewayToken: String, targetToken: String,
+                               transport: URLSession? = nil) async throws -> TaskManagerAPI {
+        guard let address = ExecutorProxyAddress(baseURL) else { throw Failure.executorLockAddress }
+        guard !password.isEmpty else { throw Failure.executorLockMissingPassword }
+        guard [gatewayToken, targetToken].allSatisfy({ !$0.contains("\r") && !$0.contains("\n") }) else { throw Failure.invalidURL }
+        let gateway = TaskManagerAPI(baseURL: address.gateway, token: gatewayToken, transport: transport ?? Self.session)
+        struct Lock: Decodable { let locked: Bool }
+        struct Receipt: Decodable { let token: String }
+        let lock: Lock = try await gateway.request(["api", "executors", "lock"])
+        guard lock.locked else { throw Failure.executorLockNotEnabled }
+        let receipt: Receipt
+        do {
+            receipt = try await gateway.request(["api", "executors", "unlock"],
+                                                body: JSONEncoder().encode(["password": password]))
+        } catch Failure.http(401) { throw Failure.executorLockPasswordRejected }
+        catch Failure.http(429) { throw Failure.executorLockRateLimited }
+        guard !receipt.token.isEmpty, !receipt.token.contains("\r"), !receipt.token.contains("\n")
+        else { throw Failure.invalidResponse }
+        return TaskManagerAPI(executorProxy: .init(address: address, gatewayAccessToken: gatewayToken, tabToken: receipt.token),
+                              token: targetToken, transport: transport)
+    }
+
     enum Failure: LocalizedError {
         case invalidURL
         case invalidResponse
         case quickConnectPortal
+        case executorLockAddress, executorLockMissingPassword, executorLockNotEnabled
+        case executorLockPasswordRejected, executorLockRateLimited, executorLockNestedTab
         case http(Int)
         case messageForkRejected(String)
         case messageForkRequiresLocalExecutor
@@ -187,6 +287,18 @@ struct TaskManagerAPI {
                 return "The server did not return a Task Manager response."
             case .quickConnectPortal:
                 return "This QuickConnect address opened a Synology web portal, not the Task Manager API. Use a reachable Task Manager server URL or another connection method."
+            case .executorLockAddress:
+                return "Enter an Executor Proxy URL ending in /api/proxy/<executor ID>/<port>."
+            case .executorLockMissingPassword:
+                return "Enter the gateway’s Executor Lock password."
+            case .executorLockNotEnabled:
+                return "Executor Lock is not enabled on this gateway. Check the server address."
+            case .executorLockPasswordRejected:
+                return "The Executor Lock password did not match. No connection was attempted."
+            case .executorLockRateLimited:
+                return "Too many unlock attempts. Wait before trying again."
+            case .executorLockNestedTab:
+                return "A second Executor Lock inside the target server is not supported by this proxy protocol."
             case .messageForkRequiresLocalExecutor:
                 return "This fork requires a local executor. Change the session’s default subagent executor to Local before retrying. Your question has been kept."
             case .messageForkRejected(let reason):
@@ -249,7 +361,7 @@ struct TaskManagerAPI {
 
     func checkConnection() async throws {
         struct Health: Decodable { let ok: Bool; let knownStatuses: [String] }
-        if Self.isSynologyQuickConnectHost(baseURL.host) {
+        if executorProxy == nil, Self.isSynologyQuickConnectHost(baseURL.host) {
             // This is not a QuickConnect relay implementation. Check a
             // manually entered endpoint without giving a browser portal the
             // Task Manager token. Only follow up on a JSON API response.
@@ -1186,7 +1298,7 @@ struct TaskManagerAPI {
 
     func pluginLogLines(_ id: String) async throws -> LiveLines {
         let cap = 256 * 1024
-        guard var request = makeRequest(["api", "plugins", id, "logs", "stream"], query: [], body: nil)
+        guard var request = makeRequest(["api", "plugins", id, "logs", "stream"], query: [], body: nil, streaming: true)
         else { throw Failure.invalidURL }
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 60
@@ -1217,7 +1329,7 @@ struct TaskManagerAPI {
     }
 
     private func streamRequest(_ sid: String) -> URLRequest? {
-        guard var request = makeRequest(["api", "claudes", sid, "jsonl-stream"], query: [], body: nil)
+        guard var request = makeRequest(["api", "claudes", sid, "jsonl-stream"], query: [], body: nil, streaming: true)
         else { return nil }
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         return request
@@ -1312,6 +1424,9 @@ struct TaskManagerAPI {
             guard allowed.contains(name.lowercased()), !value.contains("\r"), !value.contains("\n") else {
                 throw Failure.invalidURL
             }
+            // The gateway itself owns X-Tab-Token. A target executor lock
+            // cannot be expressed separately by the current proxy API.
+            if executorProxy != nil, name.lowercased() == "x-tab-token" { throw Failure.executorLockNestedTab }
             request.setValue(value, forHTTPHeaderField: name)
         }
         if segments.starts(with: ["api", "settings"]) {
@@ -1355,7 +1470,7 @@ struct TaskManagerAPI {
         }
     }
 
-    private func makeRequest(_ segments: [String], query: [URLQueryItem], body: Data?) -> URLRequest? {
+    private func makeRequest(_ segments: [String], query: [URLQueryItem], body: Data?, streaming: Bool = false) -> URLRequest? {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_~"))
         var path = ""
         for segment in segments {
@@ -1363,13 +1478,16 @@ struct TaskManagerAPI {
                   !encoded.isEmpty, segment != ".", segment != ".." else { return nil }
             path += "/" + encoded
         }
-        guard var parts = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else { return nil }
+        let routeBase = streaming ? (executorProxy?.address.streamBase ?? baseURL) : baseURL
+        guard var parts = URLComponents(url: routeBase, resolvingAgainstBaseURL: false) else { return nil }
         parts.percentEncodedPath += path
         parts.queryItems = query.isEmpty ? nil : query
         guard let url = parts.url, Self.sameOrigin(url, baseURL) else { return nil }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if !token.isEmpty {
+        if let executorProxy {
+            guard executorProxy.authorize(&request, targetToken: token, streaming: streaming) else { return nil }
+        } else if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         if let body {
@@ -1379,6 +1497,30 @@ struct TaskManagerAPI {
         }
         return request
     }
+
+    #if canImport(Network) && canImport(Darwin)
+    func executorArtifactResponse(_ incoming: URLRequest) async throws -> PlainTextTransport.Response {
+        var request = incoming
+        guard let executorProxy, executorProxy.authorize(&request, targetToken: token, streaming: false),
+              ["GET", "HEAD"].contains(request.httpMethod ?? "") else { throw Failure.invalidURL }
+        let cap = 32 * 1024 * 1024
+        if baseURL.scheme == "http" {
+            return try await PlainTextTransport.perform(request, timeout: 20, maxBodyBytes: cap)
+        }
+        request.timeoutInterval = 20
+        let (bytes, response) = try await transport.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
+        var body = Data()
+        for try await byte in bytes {
+            guard body.count < cap else { throw Failure.invalidResponse }
+            body.append(byte)
+        }
+        let headers = http.allHeaderFields.reduce(into: [String: String]()) { result, item in
+            if let key = item.key as? String, let value = item.value as? String { result[key.lowercased()] = value }
+        }
+        return .init(status: http.statusCode, headers: headers, body: body)
+    }
+    #endif
 
     private static let session = makeSession()
 

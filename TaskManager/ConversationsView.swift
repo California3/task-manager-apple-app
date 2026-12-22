@@ -1455,7 +1455,7 @@ private enum ConversationScope: Hashable {
 }
 
 private enum ConversationPanel: String, Identifiable {
-    case pins, activity, watchers, artifacts, artifactReference, queue
+    case pins, activity, watchers, artifacts, queue
 
     var id: Self { self }
 }
@@ -1580,6 +1580,7 @@ private struct TranscriptView: View {
     @State private var composerFocused = false
     @State private var panel: ConversationPanel?
     @State private var inlineArtifactReference: ChatArtifactReference.Item?
+    @State private var pendingInlineArtifactReference: ChatArtifactReference.Item?
     @State private var navigation = TranscriptNavigation()
     @State private var pendingReveal: TranscriptNavigation.Target?
     @State private var deferredPanel: ConversationPanel?
@@ -2029,8 +2030,7 @@ private struct TranscriptView: View {
                 },
                 artifactSessionID: conversation.id,
                 openArtifact: { artifact in
-                    inlineArtifactReference = artifact
-                    showConversationPanel(.artifactReference)
+                    openInlineArtifact(artifact)
                 },
                 openFullMessage: { source in readFullMessage(turn.id, source: source) },
                 imageAPI: api, imageSessionID: conversation.id,
@@ -2451,7 +2451,8 @@ private struct TranscriptView: View {
                                      attachments: $draftFiles, focused: $composerFocused,
                                      mode: $composerMode, canChooseMode: canChooseMode,
                                      supportsContextUsage: supportsContextUsage && !showsSessionDetails
-                                         && !showsWorkspaceFiles && detailPage == .chat && panel == nil,
+                                         && !showsWorkspaceFiles && detailPage == .chat && panel == nil
+                                         && inlineArtifactReference == nil,
                                      showsInlineSessionTools: !usesDuoOuterToolbar, pinCount: pins.ids.count,
                                      workerCount: workerCount, watcherCount: watchers?.count ?? 0, artifactCount: artifacts.count,
                                      queueCount: queue?.count ?? 0, queueAvailable: queue != nil,
@@ -2502,7 +2503,7 @@ private struct TranscriptView: View {
         .navigationTitle(conversation.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .modifier(FixedChatTitle())
-        .onChange(of: panel == nil && !showsSessionDetails && !showsWorkspaceFiles
+        .onChange(of: panel == nil && inlineArtifactReference == nil && !showsSessionDetails && !showsWorkspaceFiles
                   && messageFork == nil && selectionMessage == nil && history.loaded
                   && visibleCompletionRow != nil && visibleCompletionRow == completionRow
                   && navigation.target == nil && !restoringSceneReadingPosition && scenePhase == .active,
@@ -2616,6 +2617,19 @@ private struct TranscriptView: View {
             onDetailSurface(presented)
             if !presented { revealTimelineAfterReturning() }
         }
+        .fullScreenCover(item: $inlineArtifactReference) { artifact in
+            ArtifactFullPage(api: api, sessionID: conversation.id, artifactID: artifact.id,
+                             title: artifact.label, dismissIdentifier: "artifact-reference-done") {
+                inlineArtifactReference = nil
+            }
+        }
+        .task(id: pendingInlineArtifactReference?.id) {
+            guard let artifact = pendingInlineArtifactReference else { return }
+            do { try await Task.sleep(for: .milliseconds(330)) } catch { return }
+            guard pendingInlineArtifactReference == artifact else { return }
+            pendingInlineArtifactReference = nil
+            inlineArtifactReference = artifact
+        }
         .sheet(item: $panel, onDismiss: {
             if let route = pendingWorkerRoute {
                 pendingWorkerRoute = nil
@@ -2660,14 +2674,6 @@ private struct TranscriptView: View {
                 ArtifactsListView(api: api, sessionID: conversation.id, artifacts: artifacts,
                                   refresh: { await refreshComposerCapsules() },
                                   dismiss: { panel = nil })
-            case .artifactReference:
-                if let artifact = inlineArtifactReference {
-                    NavigationStack {
-                        ArtifactWebView(api: api, sessionID: conversation.id, artifactID: artifact.id)
-                            .navigationTitle(artifact.label)
-                            .toolbar { Button("Done") { panel = nil }.accessibilityIdentifier("artifact-reference-done") }
-                    }
-                }
             case .queue:
                 composerPanel("Queued messages") {
                     let messages = queue?.queue ?? []
@@ -3271,6 +3277,13 @@ private struct TranscriptView: View {
                 }
             }
         } label: { Label("Conversation actions", systemImage: "ellipsis.circle") }
+    }
+
+    private func openInlineArtifact(_ artifact: ChatArtifactReference.Item) {
+        let focused = composerFocused
+        dismissComposerKeyboard()
+        if focused { pendingInlineArtifactReference = artifact }
+        else { inlineArtifactReference = artifact }
     }
 
     private func showConversationPanel(_ destination: ConversationPanel) {

@@ -89,6 +89,73 @@ struct SessionRequests {
         try check(TaskManagerAPI.isSynologyQuickConnectHost("fixture.quickconnect.cn") &&
                   !TaskManagerAPI.isSynologyQuickConnectHost("quickconnect.to.invalid"), "Exact official domain suffix")
         print("PASS QuickConnect portal is distinguished from an actual reachable API")
+        // Executor Lock is a gateway, not a forward proxy. Prove exact
+        // credential scoping and no target request before successful unlock.
+        let eid = "12345678-1234-4321-8765-123456789abc"
+        let proxyRoot = try TaskManagerAPI.serverURL("https://gateway.invalid/tm/api/proxy/\(eid)/7729")
+        let proxyAddress = try { () throws -> ExecutorProxyAddress in
+            guard let parsed = ExecutorProxyAddress(proxyRoot) else { throw Check.failed("executor address") }
+            return parsed
+        }()
+        try check(proxyAddress.gateway.absoluteString == "https://gateway.invalid/tm", "gateway path")
+        try check(proxyAddress.streamBase.absoluteString == "https://gateway.invalid/tm/api/sse-proxy/\(eid)/7729", "SSE path")
+        for bad in ["https://gateway.invalid/api/proxy/../7729",
+                    "https://gateway.invalid/api/proxy/\(eid)/0",
+                    "https://gateway.invalid/api/proxy/\(eid)/7729/api/health",
+                    "https://gateway.invalid/api/proxy/\(eid)/65536",
+                    "https://gateway.invalid/api/proxy/\(eid)/7729?token=bad"] {
+            try check((try? TaskManagerAPI.serverURL(bad)).flatMap(ExecutorProxyAddress.init) == nil, "Reject invalid proxy address")
+        }
+        let gatewayToken = "gateway-fixture", targetToken = "target-fixture", tabToken = "tab-fixture"
+        for code in [401, 429, 200] {
+            Interceptor.pending.append { req in
+                try check(req.url?.path == "/tm/api/executors/lock" && req.httpMethod == "GET" &&
+                          req.value(forHTTPHeaderField: "Authorization") == "Bearer " + gatewayToken &&
+                          req.value(forHTTPHeaderField: "X-Proxy-Auth") == nil &&
+                          req.value(forHTTPHeaderField: "X-Tab-Token") == nil, "Read lock state only on gateway")
+                return (200, Data(#"{"locked":true}"#.utf8))
+            }
+            Interceptor.pending.append { req in
+                try check(req.url?.path == "/tm/api/executors/unlock" && req.httpMethod == "POST" &&
+                          req.value(forHTTPHeaderField: "Authorization") == "Bearer " + gatewayToken &&
+                          req.url?.query == nil, "Unlock gateway only")
+                let body = try payload(of: req).flatMap { try JSONSerialization.jsonObject(with: $0) as? [String:String] }
+                try check(body == ["password": "synthetic-password"], "password JSON")
+                return (code, Data(#"{"token":"tab-fixture"}"#.utf8))
+            }
+            do {
+                let locked = try await TaskManagerAPI.executorLocked(baseURL: proxyRoot, password: "synthetic-password",
+                    gatewayToken: gatewayToken, targetToken: targetToken, transport: transport)
+                try check(code == 200, "Failure must not produce a client")
+                Interceptor.pending.append { req in
+                    try check(req.url?.path == "/tm/api/proxy/\(eid)/7729/api/health" &&
+                              req.value(forHTTPHeaderField: "X-Tab-Token") == tabToken &&
+                              req.value(forHTTPHeaderField: "Authorization") == "Bearer " + gatewayToken &&
+                              req.value(forHTTPHeaderField: "X-Proxy-Auth") == "Bearer " + targetToken &&
+                              req.url?.query == nil, "Target request uses distinct scoped tokens")
+                    return (200, Data(#"{"ok":true,"knownStatuses":[]}"#.utf8))
+                }
+                try await locked.checkConnection()
+                var sse = URLRequest(url: proxyAddress.streamBase.appendingPathComponent("api/claudes/sample/jsonl-stream"))
+                try check(locked.executorProxy?.authorize(&sse, targetToken: targetToken, streaming: true) == true &&
+                          sse.value(forHTTPHeaderField: "X-Tab-Token") == tabToken &&
+                          sse.value(forHTTPHeaderField: "X-Proxy-Auth") == nil && sse.url?.query == nil, "SSE token is header-only")
+                var outside = URLRequest(url: URL(string: "https://gateway.invalid/tm/api/health")!)
+                try check(locked.executorProxy?.authorize(&outside, targetToken: targetToken, streaming: false) == false &&
+                          outside.allHTTPHeaderFields?.isEmpty != false, "Never authorize gateway or another executor with tab token")
+                do {
+                    let _: TaskManagerAPI.NoContent = try await locked.request(["api", "executors"], headers: ["X-Tab-Token":"other-lock"])
+                    throw Check.failed("nested lock should not overwrite gateway token")
+                } catch TaskManagerAPI.Failure.executorLockNestedTab {}
+            } catch TaskManagerAPI.Failure.executorLockPasswordRejected {
+                try check(code == 401, "Specific invalid password")
+            } catch TaskManagerAPI.Failure.executorLockRateLimited {
+                try check(code == 429, "Respect lockout without retry")
+            }
+            try check(Interceptor.pending.isEmpty, "No extra or fallback request")
+        }
+        print("PASS Executor Lock gateway, scoped target credentials, SSE route and fail-closed unlock")
+
         Interceptor.pending.append { req in
             let query = URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
             try check(req.url?.path == "/work/api/claudes/search" && req.httpMethod == "GET" &&

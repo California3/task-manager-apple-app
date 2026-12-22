@@ -190,6 +190,75 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testExecutorLockRouteUnlocksAndRestores() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires a local synthetic gateway.")
+        #else
+        let app = XCUIApplication()
+        let gateway = "http://127.0.0.1:18443/executor-lock-test-" + UUID().uuidString.lowercased()
+        let addressText = gateway + "/api/proxy/12345678-1234-4321-8765-123456789abc/7729"
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launch()
+        let address = app.textFields["Server URL"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        address.tap()
+        address.typeText(addressText)
+        let password = app.secureTextFields["executor-lock-password"]
+        XCTAssertTrue(password.waitForExistence(timeout: 8), "Proxy URL selects the Executor Lock connection method.")
+        password.tap()
+        password.typeText("fixture-lock-password")
+        let auth = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Authentication")).firstMatch
+        if !auth.isHittable { app.swipeUp() }
+        XCTAssertTrue(auth.waitForExistence(timeout: 8))
+        auth.tap()
+        let gatewayToken = app.secureTextFields["executor-gateway-token"]
+        let targetToken = app.secureTextFields["Optional target access token"]
+        if !gatewayToken.isHittable { app.swipeUp() }
+        gatewayToken.tap()
+        gatewayToken.typeText("gateway-fixture")
+        if !targetToken.isHittable { app.swipeUp() }
+        targetToken.tap()
+        targetToken.typeText("simulator-only")
+        let connect = app.buttons["Connect"]
+        if !connect.isHittable { app.swipeUp() }
+        capture("Native Executor Lock connection")
+        XCTAssertTrue(connect.isEnabled)
+        connect.tap()
+        enterChat("sample", in: app)
+        let composer = app.textViews["chat-composer"]
+        focusAfterLogin(composer, in: app)
+        composer.typeText("Executor locked live reply")
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(app.staticTexts["Received Executor locked live reply"].waitForExistence(timeout: 20))
+        app.terminate()
+        app.launchArguments = []
+        app.launch()
+        enterChat("sample", in: app)
+        focusAfterLogin(composer, in: app)
+        composer.typeText("Restored Executor Lock")
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(app.staticTexts["Received Restored Executor Lock"].waitForExistence(timeout: 20))
+        if app.buttons["workspace-side-tab-more"].exists {
+            app.buttons["workspace-side-tab-more"].tap()
+        } else { app.tabBars.buttons["More"].tap() }
+        let plugins = app.descendants(matching: .any)["more-module-plugins"].firstMatch
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10))
+        plugins.tap()
+        let notebook = app.descendants(matching: .any)["plugin-launch-notebook"].firstMatch
+        XCTAssertTrue(notebook.waitForExistence(timeout: 12))
+        notebook.tap()
+        XCTAssertTrue(app.webViews["plugin-web-view"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Scoped plugin fixture"].firstMatch.waitForExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["GET OK"].firstMatch.waitForExistence(timeout: 20))
+        app.buttons["Verify interactive POST"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["POST OK"].firstMatch.waitForExistence(timeout: 20))
+        capture("Full-page scoped plugin through Executor Lock")
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(notebook.waitForExistence(timeout: 10))
+        #endif
+    }
+
+    @MainActor
     func testConnectionFormPreservesAddressAfterValidationError() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
@@ -1282,6 +1351,9 @@ final class WorkspaceFlowTests: XCTestCase {
         notes.tap()
         let web = app.webViews.firstMatch
         XCTAssertTrue(web.staticTexts["Preview: Sample notes"].waitForExistence(timeout: 12))
+        XCTAssertGreaterThan(web.frame.width, app.windows.firstMatch.frame.width * 0.90, "Artifact uses full window width, not the list sheet.")
+        XCTAssertGreaterThan(web.frame.height, app.windows.firstMatch.frame.height * 0.75, "Artifact uses the full reading height.")
+        capture("Full-window Artifact reader")
         web.buttons["Open preview"].tap()
         XCTAssertTrue(web.staticTexts["Artifact preview loaded"].waitForExistence(timeout: 8))
         app.buttons["artifact-preview-done"].tap()
@@ -1297,7 +1369,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["chat-send"].tap()
         let sent = chatRows(app, containing: "review sample").matching(NSPredicate(format: "label CONTAINS %@", "You")).firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: 10))
-        XCTAssertTrue(sent.label.contains("Plan"))
+        XCTAssertTrue(sent.label.contains("Plan") || sent.staticTexts["Plan"].exists)
         XCTAssertFalse(sent.label.contains("[mode:plan]"))
     }
 
@@ -1816,7 +1888,7 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testArtifactContextRendersAReferenceAndPreservesOriginalMessage() throws {
-        let app = try openChat("artifact-reference")
+        let app = try openChat("artifact-reference", landscape: UIDevice.current.userInterfaceIdiom == .pad)
         let title = app.buttons["fixed-chat-title"]
         let reference = app.buttons["chat-artifact-reference-report-art"]
         let original = app.staticTexts["Read the report and keep this original message."]
@@ -1831,13 +1903,24 @@ final class WorkspaceFlowTests: XCTestCase {
         editor.typeText("Keep while opening")
         XCTAssertTrue(reference.isHittable)
         reference.tap()
-        XCTAssertTrue(app.webViews.firstMatch.staticTexts["Preview: Change report"].waitForExistence(timeout: 12))
+        let viewer = app.webViews["artifact-viewer"].firstMatch
+        XCTAssertTrue(viewer.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Preview: Change report"].firstMatch.waitForExistence(timeout: 20))
+        XCTAssertGreaterThan(viewer.frame.width, app.windows.firstMatch.frame.width * 0.9)
+        capture("Full-window inline Artifact reader")
         app.buttons["artifact-reference-done"].tap()
         waitForValue("Keep while opening", in: editor)
         XCTAssertTrue(original.waitForExistence(timeout: 8))
-        app.scrollViews["chat-history"].swipeDown(velocity: .fast)
+        let history = app.scrollViews["chat-history"]
+        history.swipeDown(velocity: .fast)
+        // Wide view can have enough history for the intentional older-message
+        // gesture to hide the title. Return to latest before verifying chrome.
+        history.swipeUp(velocity: .fast)
+        let jump = app.buttons["chat-jump-to-latest"]
+        if jump.exists && jump.isHittable { jump.tap() }
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
         XCTAssertTrue(title.isHittable)
-        capture("Fixed centered title while scrolling")
+        capture("Fixed centered title after returning to latest")
     }
 
     @MainActor

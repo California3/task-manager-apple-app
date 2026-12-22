@@ -38,6 +38,19 @@ import Network
             } catch ServerRouteError.invalidProxy {}
         }
         _ = try ServerProxySettings(host: "[::1]", port: "1080", username: "").configuration(route: .socks5, password: "")
+        book.save(.executorLock, for: server)
+        let executorBook = try ServerRouteBook(data: book.encoded())
+        precondition(executorBook.route(for: server) == .executorLock && executorBook.proxy(for: server) == nil)
+        let onlyExecutor: Int = try await PinnedServerClientSelection.make(route: .executorLock) {
+            preconditionFailure("no direct fallback")
+        } tailscale: {
+            preconditionFailure("no Tailscale fallback")
+        } proxy: {
+            preconditionFailure("no forward proxy fallback")
+        } executorLock: {
+            return 42
+        }
+        precondition(onlyExecutor == 42)
         let old = try ServerRouteBook(data: Data("{\"https://example.test/task-manager\":\"tailscale\"}".utf8))
         precondition(old.route(for: server) == .tailscale)
         print("PASS route persistence, validation, credential exclusion and fail-closed selection")

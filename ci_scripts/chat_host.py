@@ -388,8 +388,85 @@ class Handler(BaseHTTPRequestHandler):
                     ]
             return self.server.instances[instance], [unquote(part) for part in path.split("/")], parse_qs(url.query), instance
 
-    def do_GET(self):
+    def executor_lock_route(self):
+        # Only this explicit local fixture prefix uses a simulated gateway.
         request = urlsplit(self.path)
+        instance, _, rest = request.path.partition("/api/")
+        if not instance.startswith("/executor-lock-test-"):
+            return False
+        if self.headers.get("Authorization") != "Bearer gateway-fixture":
+            self.reply(401, {"detail": "gateway token required"})
+            return True
+        if rest == "executors/lock" and self.command == "GET":
+            self.reply(200, {"locked": True, "ttl": 86400})
+            return True
+        if rest == "executors/unlock" and self.command == "POST":
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if payload != {"password": "fixture-lock-password"}:
+                self.reply(401, {"detail": "password did not match"})
+                return True
+            token = str(uuid.uuid4())
+            with self.server.store_lock:
+                self.server.__dict__.setdefault("executor_lock_tokens", {})[instance] = token
+            self.reply(200, {"token": token, "ttl": 86400})
+            return True
+        route = rest.split("/", 3)
+        if len(route) != 4 or route[0] not in ("proxy", "sse-proxy") or route[1] != "12345678-1234-4321-8765-123456789abc" or route[2] != "7729":
+            self.reply(401, {"detail": "no direct fallback"})
+            return True
+        actual = self.headers.get("X-Tab-Token")
+        with self.server.store_lock:
+            expected = getattr(self.server, "executor_lock_tokens", {}).get(instance)
+        if not expected or actual != expected or "tab_token" in parse_qs(request.query):
+            self.reply(401, {"detail": "executor tab locked"})
+            return True
+        if route[0] == "sse-proxy":
+            if self.command != "GET" or not route[3].endswith(("jsonl-stream", "logs/stream")) or self.headers.get("X-Proxy-Auth"):
+                self.reply(400, {"detail": "dedicated SSE path and header-only auth required"})
+                return True
+        else:
+            if route[3].endswith(("jsonl-stream", "logs/stream")) or self.headers.get("X-Proxy-Auth") != "Bearer simulator-only":
+                self.reply(403, {"detail": "wrong proxy auth or streaming route"})
+                return True
+        self.path = instance + "/" + route[3] + ("?" + request.query if request.query else "")
+        if route[3].startswith("plugins/artifacts/"):
+            del self.headers["Authorization"]
+        else:
+            self.headers.replace_header("Authorization", "Bearer simulator-only")
+        return False
+
+    def do_GET(self):
+        if self.executor_lock_route():
+            return
+        request = urlsplit(self.path)
+        if request.path.startswith("/executor-lock-test-") and "/plugins/notebook/" in request.path:
+            if self.headers.get("Authorization") != "Bearer simulator-only":
+                return self.reply(403, {})
+            body, mime = None, None
+            if request.path.endswith("/plugins/notebook/"):
+                body = b"""<!doctype html><html><head><meta name=viewport content='width=device-width'>
+<link rel=stylesheet href='./style.css'></head><body>
+<h1>Scoped plugin fixture</h1><button id=write>Verify interactive POST</button>
+<output id=result>Waiting</output><a href='https://example.org/' target='_blank'>External link</a>
+<script>
+(async()=>{document.querySelector('#result').textContent=await (await fetch('./data')).text()})();
+document.querySelector('#write').onclick=async()=>{
+  let r=await fetch('./data',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({check:'native bridge'})});
+  document.querySelector('#result').textContent=await r.text()
+};
+</script></body></html>"""
+                mime = "text/html; charset=utf-8"
+            elif request.path.endswith("/plugins/notebook/style.css"):
+                body, mime = b"body{font:20px system-ui} output{display:block}", "text/css"
+            elif request.path.endswith("/plugins/notebook/data"):
+                body, mime = b"GET OK", "text/plain"
+            if body is None: return self.reply(404, {})
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if request.path.endswith("/qa-artifact/plugins/artifacts/static/proxy-test.js"):
             if self.headers.get("Authorization"):
                 return self.reply(403, {})
@@ -450,6 +527,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == ["skills"] and instance.endswith("-000000000088"):
                 time.sleep(3)  # Give the center-of-pane UI regression a visible initial state.
             return self.local_catalog(path, query, instance)
+        if path == ["plugins"] and instance.startswith("/executor-lock-test-"):
+            return self.reply(200, {"plugins": [{"id": "notebook", "label": "Notebook", "running": True, "has_http": True, "configured": True}]})
         if path == ["plugins", "artifacts"]:
             return self.reply(200, {"running": True, "has_http": True})
         if instance.endswith("/plugins/artifacts") and len(path) == 3 and path[0] == "sessions" and path[1] in ("working", "sample", "composer-review") and path[2] == "artifacts":
@@ -882,6 +961,21 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def write_chat(self):
+        if self.executor_lock_route():
+            return
+        request = urlsplit(self.path)
+        if request.path.startswith("/executor-lock-test-") and request.path.endswith("/plugins/notebook/data"):
+            if self.command != "POST" or self.headers.get("Authorization") != "Bearer simulator-only":
+                return self.reply(403, {})
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if payload != {"check": "native bridge"}: return self.reply(400, {})
+            data = b"POST OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         chats, path, _, instance = self.route()
         token = "simulator-blue" if instance == "/blue" else "simulator-only"
         authorization = self.headers.get("Authorization")

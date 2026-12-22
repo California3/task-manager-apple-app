@@ -4,6 +4,7 @@ import Network
 enum ServerRoute: String, Codable, CaseIterable {
     case direct
     case tailscale
+    case executorLock
     case httpProxy
     case socks5
 
@@ -11,6 +12,7 @@ enum ServerRoute: String, Codable, CaseIterable {
         switch self {
         case .direct: "Direct"
         case .tailscale: "Built-in Tailscale"
+        case .executorLock: "Executor Lock"
         case .httpProxy: "HTTP CONNECT proxy"
         case .socks5: "SOCKS5 proxy"
         }
@@ -97,10 +99,12 @@ struct PinnedServerClientSelection {
     /// fallback even when the framework is absent or readiness fails.
     static func make<Client>(route: ServerRoute,
                              direct: () -> Client, tailscale: () async throws -> Client,
-                             proxy: () throws -> Client) async throws -> Client {
+                             proxy: () throws -> Client,
+                             executorLock: () async throws -> Client = { throw ServerRouteError.notReady }) async throws -> Client {
         switch route {
         case .direct: return direct()
         case .tailscale: return try await tailscale()
+        case .executorLock: return try await executorLock()
         case .httpProxy, .socks5: return try proxy()
         }
     }

@@ -8,12 +8,14 @@ import WebKit
 @MainActor
 final class ScopedArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
     let route: ScopedArtifactRoute
-    let proxy: ServerProxyTunnel
+    let proxy: ServerProxyTunnel?
+    let executorAPI: TaskManagerAPI?
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    init(route: ScopedArtifactRoute, proxy: ServerProxyTunnel) {
+    init(route: ScopedArtifactRoute, proxy: ServerProxyTunnel?, executorAPI: TaskManagerAPI? = nil) {
         self.route = route
         self.proxy = proxy
+        self.executorAPI = executorAPI
     }
 
     static func networkBlockList() async throws -> WKContentRuleList {
@@ -53,9 +55,17 @@ final class ScopedArtifactSchemeHandler: NSObject, WKURLSchemeHandler {
         // Preserve the original artifact browser's no-token-injection
         // behavior; never forward proxy authentication, cookies or referers.
         let tunnel = proxy
+        let gatewayClient = executorAPI
         tasks[key] = Task { [weak self] in
             do {
-                let response = try await PlainTextTransport.perform(request, timeout: 20, proxy: tunnel, maxBodyBytes: 32 * 1024 * 1024)
+                let response: PlainTextTransport.Response
+                if let gatewayClient {
+                    // The bridge, never JavaScript, adds the same-origin
+                    // gateway authorization to this scoped resource.
+                    response = try await gatewayClient.executorArtifactResponse(request)
+                } else if let tunnel {
+                    response = try await PlainTextTransport.perform(request, timeout: 20, proxy: tunnel, maxBodyBytes: 32 * 1024 * 1024)
+                } else { throw URLError(.cannotLoadFromNetwork) }
                 guard let self, self.tasks.removeValue(forKey: key) != nil, !Task.isCancelled else { return }
                 guard (200..<300).contains(response.status) || response.status >= 400 else {
                     urlSchemeTask.didFailWithError(URLError(.redirectToNonExistentLocation)); return

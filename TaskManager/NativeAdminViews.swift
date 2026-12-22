@@ -595,6 +595,7 @@ struct NativePluginsView: View {
     @State private var screen = PluginScreen.launch
     @State private var filter = PluginFilter.all
     @State private var selection: PluginSelection?
+    @State private var webPage: ScopedPluginRoute?
     @State private var error: String?
     @State private var loading = true
     @Environment(\.dynamicTypeSize) private var dynamicType
@@ -666,6 +667,7 @@ struct NativePluginsView: View {
             }
         }
         .workspacePaneCanvas(palette.grouped)
+        .fullScreenCover(item: $webPage) { page in PluginWebPage(route: page, api: api) }
         .navigationTitle("Plugins")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
@@ -712,8 +714,8 @@ struct NativePluginsView: View {
                                                      maximum: dynamicType.isAccessibilitySize ? 360 : 260),
                                              spacing: 12, alignment: .topLeading)], alignment: .leading, spacing: 12) {
                     ForEach(entries) { plugin in
-                        if let url = launchURL(plugin) {
-                            Link(destination: url) { launchTile(plugin, systemImage: systemImage, opens: true) }
+                        if let page = launchPage(plugin) {
+                            Button { webPage = page } label: { launchTile(plugin, systemImage: systemImage, opens: true) }
                                 .buttonStyle(.plain)
                         } else if plugin.builtin != true {
                             Button {
@@ -732,9 +734,12 @@ struct NativePluginsView: View {
         }
     }
 
-    private func launchURL(_ plugin: NativePlugin) -> URL? {
-        if plugin.builtin == true { return api.nativeBuiltinPluginURL(plugin.uiUrl) }
-        return plugin.hasHttp == true && plugin.running == true ? api.nativePluginURL(plugin.id) : nil
+    private func launchPage(_ plugin: NativePlugin) -> ScopedPluginRoute? {
+        if plugin.builtin == true {
+            return ScopedPluginRoute(base: api.baseURL, title: plugin.title, builtinURL: plugin.uiUrl)
+        }
+        guard plugin.hasHttp == true, plugin.running == true else { return nil }
+        return ScopedPluginRoute(base: api.baseURL, title: plugin.title, pluginID: plugin.id)
     }
 
     private func launchTile(_ plugin: NativePlugin, systemImage: String, opens: Bool) -> some View {
@@ -929,6 +934,7 @@ private struct NativePluginDetail: View {
     @State private var error: String?
     @State private var panel = PluginPanel.overview
     @State private var openedConfig = false
+    @State private var webPage: ScopedPluginRoute?
 
     private enum PluginPanel: String, CaseIterable {
         case overview = "Overview", configuration = "Configuration", logs = "Logs"
@@ -977,6 +983,7 @@ private struct NativePluginDetail: View {
                 overview.navigationTitle(plugin.title).navigationBarTitleDisplayMode(.inline)
             }
         }
+        .fullScreenCover(item: $webPage) { page in PluginWebPage(route: page, api: api) }
         .task { await load() }
         .confirmationDialog("Change plugin state?", isPresented: $confirmsAction, titleVisibility: .visible) {
             if let action {
@@ -1013,8 +1020,8 @@ private struct NativePluginDetail: View {
                     LabeledContent("Configuration", value: configured ? "Ready" : "Needs attention")
                 }
                 if plugin.running == true {
-                    if plugin.hasHttp == true, let url = api.nativePluginURL(plugin.id) {
-                        Link(destination: url) { Label("Open plugin", systemImage: "arrow.up.right.square") }
+                    if plugin.hasHttp == true, let page = ScopedPluginRoute(base: api.baseURL, title: plugin.title, pluginID: plugin.id) {
+                        Button { webPage = page } label: { Label("Open plugin", systemImage: "rectangle.on.rectangle") }
                     }
                     Button("Restart", systemImage: "arrow.clockwise") { confirm(.restart) }.disabled(performing)
                     Button("Stop", systemImage: "stop.circle", role: .destructive) { confirm(.stop) }.disabled(performing)

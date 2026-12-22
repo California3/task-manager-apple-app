@@ -77,6 +77,8 @@ struct ServerSettings: View {
     @State private var proxyPort = ""
     @State private var proxyUsername = ""
     @State private var proxyPassword = ""
+    @State private var executorPassword = ""
+    @State private var gatewayToken = ""
     @State private var token = ""
     @State private var authenticationExpanded = false
     @State private var testing = false
@@ -86,13 +88,17 @@ struct ServerSettings: View {
     @State private var error: String?
     @FocusState private var focusedField: Field?
 
-    private enum Field: Hashable { case address, token, proxyHost, proxyPort, proxyUser, proxyPassword }
+    private enum Field: Hashable { case address, token, proxyHost, proxyPort, proxyUser, proxyPassword, executorPassword, gatewayToken }
     private var proxySettings: ServerProxySettings {
         .init(host: proxyHost, port: proxyPort, username: proxyUsername)
     }
     private var canConnect: Bool {
         guard !testing, routeReadable, !address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if route == .tailscale { return tailnet.phase == .ready }
+        if route == .executorLock {
+            guard let url = try? TaskManagerAPI.serverURL(address), ExecutorProxyAddress(url) != nil else { return false }
+            return !executorPassword.isEmpty
+        }
         if route.isProxy { return (try? proxySettings.configuration(route: route, password: proxyPassword)) != nil }
         return true
     }
@@ -140,6 +146,8 @@ struct ServerSettings: View {
                         .onChange(of: address) { _, newAddress in
                             // Only look up a credential for an exact saved server.
                             proxyPassword = ""
+                            executorPassword = ""
+                            gatewayToken = ""
                             loadCredential(for: newAddress)
                             loadRoute(for: newAddress, legacyDefault: false)
                         }
@@ -162,7 +170,7 @@ struct ServerSettings: View {
                 Section {
                     Picker("Connection", selection: $route) {
                         ForEach(ServerRoute.allCases.filter { $0 != .tailscale || tailnet.isAvailable || route == .tailscale }, id: \.self) { value in
-                            Label(value.title, systemImage: value == .direct ? "network" : value == .tailscale ? "point.3.connected.trianglepath.dotted" : "arrow.triangle.branch").tag(value)
+                            Label(value.title, systemImage: value == .direct ? "network" : value == .tailscale ? "point.3.connected.trianglepath.dotted" : value == .executorLock ? "lock.shield" : "arrow.triangle.branch").tag(value)
                         }
                     }
                     .accessibilityIdentifier("server-connection-route")
@@ -171,6 +179,23 @@ struct ServerSettings: View {
                             tailnetControls
                             Button("Open-source licenses") { showLicenses = true }
                         } else { Text(ServerRouteError.unavailable.localizedDescription).foregroundStyle(.secondary) }
+                    }
+                    if route == .executorLock {
+                        SecureField("Executor Lock password", text: $executorPassword)
+                            .textContentType(.password)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: .executorPassword)
+                            .accessibilityIdentifier("executor-lock-password")
+                        if let url = try? TaskManagerAPI.serverURL(address),
+                           let executor = ExecutorProxyAddress(url) {
+                            LabeledContent("Gateway", value: executor.gateway.host ?? "")
+                                .accessibilityIdentifier("executor-lock-gateway")
+                        } else {
+                            Text("Enter a URL ending in /api/proxy/<executor ID>/<port>.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if route.isProxy {
                         TextField("Proxy host", text: $proxyHost)
@@ -196,6 +221,8 @@ struct ServerSettings: View {
                             Text("Only Task Manager traffic for this server uses Tailscale. Connecting registers this app as a device in your tailnet and shares connection metadata, such as its public key, network addresses and OS, with Tailscale to establish the connection.")
                             Link("Tailscale Privacy Policy", destination: URL(string: "https://tailscale.com/legal/privacy-policy")!)
                         }
+                    } else if route == .executorLock {
+                        Text("Unlock the gateway before connecting. The password is saved in this device’s Keychain after connection succeeds. Only use trusted gateways and executors.")
                     } else if route.isProxy {
                         Text("Only this server uses the configured proxy. If it is unavailable, the app will not connect directly.")
                     }
@@ -204,11 +231,20 @@ struct ServerSettings: View {
 
                 Section {
                     DisclosureGroup(isExpanded: $authenticationExpanded) {
-                        SecureField("Optional access token", text: $token)
+                        if route == .executorLock {
+                            SecureField("Optional gateway access token", text: $gatewayToken)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .focused($focusedField, equals: .gatewayToken)
+                                .accessibilityIdentifier("executor-gateway-token")
+                        }
+                        SecureField(route == .executorLock ? "Optional target access token" : "Optional access token", text: $token)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .focused($focusedField, equals: .token)
-                        Text("Use the Task Manager access token if your server requires one.")
+                        Text(route == .executorLock
+                             ? "Gateway and target server tokens are separate from the Executor Lock password."
+                             : "Use the Task Manager access token if your server requires one.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } label: {
@@ -344,9 +380,21 @@ struct ServerSettings: View {
                     proxyUsername = proxy.username
                     proxyPassword = try ServerCredential.read("proxy:" + url.absoluteString)
                 } else { proxyPassword = "" }
+                if saved == .executorLock {
+                    executorPassword = try ServerCredential.read("executor-lock:" + url.absoluteString)
+                    gatewayToken = try ServerCredential.read("executor-gateway:" + url.absoluteString)
+                    if !gatewayToken.isEmpty { authenticationExpanded = true }
+                } else {
+                    executorPassword = ""; gatewayToken = ""
+                }
+            } else if ExecutorProxyAddress(url) != nil {
+                // A pasted proxy address gets the correct route without
+                // making the user enter the same gateway twice.
+                route = .executorLock
             } else if legacyDefault {
                 route = .direct
                 proxyHost = ""; proxyPort = ""; proxyUsername = ""; proxyPassword = ""
+                executorPassword = ""; gatewayToken = ""
             }
             if route == .tailscale, !tailnet.isAvailable { error = ServerRouteError.unavailable.localizedDescription }
         } catch {
@@ -384,10 +432,19 @@ struct ServerSettings: View {
             } proxy: {
                 TaskManagerAPI(baseURL: url, token: cleanToken,
                                appScopedProxy: try proxySettings.tunnel(route: selected, password: proxyPassword))
+            } executorLock: {
+                try await TaskManagerAPI.executorLocked(baseURL: url, password: executorPassword,
+                                                         gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                         targetToken: cleanToken)
             }
             try await client.checkConnection()
             try ServerCredential.save(cleanToken, for: url.absoluteString)
             if selected.isProxy { try ServerCredential.save(proxyPassword, for: "proxy:" + url.absoluteString) }
+            if selected == .executorLock {
+                try ServerCredential.save(executorPassword, for: "executor-lock:" + url.absoluteString)
+                try ServerCredential.save(gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          for: "executor-gateway:" + url.absoluteString)
+            }
             book.save(selected, for: url, proxy: selected.isProxy ? proxySettings : nil)
             UserDefaults.standard.set(try book.encoded(), forKey: ServerRouteBook.key)
             // Keep the last successful connection at the top of Saved servers.

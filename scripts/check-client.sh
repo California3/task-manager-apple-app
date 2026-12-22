@@ -28,3 +28,6 @@ if [[ "$(uname -s)" == Darwin ]]; then
   "$compiler" "${args[@]}" TaskManager/ChatMarkdown.swift ClientTests/MarkdownCheck.swift -o "$work/check-markdown"
   "$work/check-markdown"
 fi
+
+"$compiler" "${args[@]}" TaskManager/ScopedPluginRoute.swift ClientTests/ScopedPluginRouteCheck.swift -o "$work/check-plugin-route"
+"$work/check-plugin-route"

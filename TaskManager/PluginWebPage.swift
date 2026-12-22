@@ -1,0 +1,249 @@
+import Foundation
+import SwiftUI
+import WebKit
+import UIKit
+
+extension TaskManagerAPI {
+    func scopedPluginResponse(_ incoming: URLRequest, route: ScopedPluginRoute) async throws -> PlainTextTransport.Response {
+        guard let local = incoming.url, let method = incoming.httpMethod,
+              let upstream = route.upstream(local, method: method),
+              Self.sameOrigin(upstream, baseURL), route.base == baseURL else { throw URLError(.unsupportedURL) }
+        var request = URLRequest(url: upstream, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.httpMethod = method; request.httpBody = incoming.httpBody
+        for key in ["Accept", "Content-Type", "Range", "If-None-Match", "If-Modified-Since"] {
+            request.setValue(incoming.value(forHTTPHeaderField: key), forHTTPHeaderField: key)
+        }
+        if route.builtin, route.scope == "/easy-setup", let settingsToken = incoming.value(forHTTPHeaderField: "X-Settings-Token") {
+            request.setValue(settingsToken, forHTTPHeaderField: "X-Settings-Token")
+        }
+        if let executorProxy {
+            guard executorProxy.authorize(&request, targetToken: token, streaming: false) else { throw URLError(.userAuthenticationRequired) }
+        } else if route.builtin && !token.isEmpty {
+            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        }
+        let limit = 32 * 1024 * 1024
+        let response: PlainTextTransport.Response
+        if baseURL.scheme == "http" || scopedProxy != nil {
+            response = try await PlainTextTransport.perform(request, timeout: 30, proxy: scopedProxy, maxBodyBytes: limit)
+        } else {
+            let (bytes, raw) = try await transport.bytes(for: request)
+            guard let http = raw as? HTTPURLResponse, http.url == upstream else { throw URLError(.badServerResponse) }
+            var data = Data()
+            for try await byte in bytes { guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }; data.append(byte) }
+            var headers: [String: String] = [:]
+            for (key, value) in http.allHeaderFields { headers[String(describing: key).lowercased()] = String(describing: value) }
+            response = .init(status: http.statusCode, headers: headers, body: data)
+        }
+        // Do not follow or surface arbitrary Location headers to WebKit.
+        guard !(300..<400).contains(response.status) || response.status == 304 else { throw URLError(.redirectToNonExistentLocation) }
+        return response
+    }
+}
+
+@MainActor
+private final class PluginWebBridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandlerWithReply {
+    let route: ScopedPluginRoute
+    let api: TaskManagerAPI
+    var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    var fetchTasks: [UUID: Task<Void, Never>] = [:]
+    var active = true
+    init(route: ScopedPluginRoute, api: TaskManagerAPI) { self.route = route; self.api = api }
+    static let responseHeaders: Set<String> = ["content-type", "content-range", "accept-ranges", "etag", "last-modified", "cache-control", "content-disposition"]
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        let request = task.request
+        guard active, let local = request.url, let method = request.httpMethod, ["GET", "HEAD"].contains(method),
+              route.upstream(local, method: method) != nil else { task.didFailWithError(URLError(.unsupportedURL)); return }
+        let id = ObjectIdentifier(task as AnyObject)
+        tasks[id] = Task {
+            do {
+                let response = try await api.scopedPluginResponse(request, route: route)
+                guard self.tasks.removeValue(forKey: id) != nil, !Task.isCancelled else { return }
+                if local == route.entry && (!(200..<300).contains(response.status) || response.header("content-type")?.lowercased().contains("text/html") != true) {
+                    task.didFailWithError(URLError(.badServerResponse)); return
+                }
+                var headers = response.headers.filter { Self.responseHeaders.contains($0.key) }
+                if headers["content-type"]?.lowercased().contains("text/html") == true {
+                    headers["content-security-policy"] = "default-src tmplugin:; connect-src tmplugin:; frame-src tmplugin: blob: data:; img-src tmplugin: blob: data:; media-src tmplugin: blob: data:; font-src tmplugin: data:; script-src tmplugin: 'unsafe-inline' 'unsafe-eval' blob:; style-src tmplugin: 'unsafe-inline'; object-src 'none'; form-action 'none'; base-uri 'none'"
+                    if let original = response.header("content-security-policy") {
+                        headers["content-security-policy"] = original + ", " + headers["content-security-policy"]!
+                    }
+                    headers["x-dns-prefetch-control"] = "off"
+                }
+                guard let output = HTTPURLResponse(url: local, statusCode: response.status, httpVersion: "HTTP/1.1", headerFields: headers) else {
+                    task.didFailWithError(URLError(.badServerResponse)); return
+                }
+                task.didReceive(output); if method != "HEAD", !response.body.isEmpty { task.didReceive(response.body) }; task.didFinish()
+            } catch {
+                guard self.tasks.removeValue(forKey: id) != nil, !Task.isCancelled else { return }; task.didFailWithError(error)
+            }
+        }
+    }
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) { tasks.removeValue(forKey: ObjectIdentifier(task as AnyObject))?.cancel() }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard active, message.frameInfo.isMainFrame,
+              let frame = message.frameInfo.request.url, route.upstream(frame, method: "GET") != nil,
+              let input = message.body as? [String: Any], let raw = input["url"] as? String, let url = URL(string: raw),
+              let method = input["method"] as? String, route.upstream(url, method: method) != nil,
+              let encoded = input["body"] as? String, encoded.utf8.count <= 24 * 1024 * 1024,
+              let body = Data(base64Encoded: encoded), body.count <= 16 * 1024 * 1024 else { replyHandler(nil, "Request outside plugin scope."); return }
+        var request = URLRequest(url: url); request.httpMethod = method
+        if !["GET", "HEAD"].contains(method) { request.httpBody = body }
+        if let headers = input["headers"] as? [String: String] {
+            for (key, value) in headers where ["accept", "content-type", "range", "if-none-match", "if-modified-since", "x-settings-token"].contains(key.lowercased()) && value.utf8.count < 4096 && !value.contains("\r") && !value.contains("\n") { request.setValue(value, forHTTPHeaderField: key) }
+        }
+        let id = UUID()
+        fetchTasks[id] = Task {
+            defer { self.fetchTasks.removeValue(forKey: id) }
+            do {
+                let response = try await api.scopedPluginResponse(request, route: route)
+                guard self.active, !Task.isCancelled else { replyHandler(nil, "Plugin closed."); return }
+                replyHandler(["status": response.status, "headers": response.headers.filter { Self.responseHeaders.contains($0.key) },
+                              "body": response.body.base64EncodedString()], nil)
+            } catch { replyHandler(nil, "Plugin request failed through the selected server connection.") }
+        }
+    }
+
+    static let script = """
+    (() => {
+      const native = window.webkit.messageHandlers.tmPluginFetch;
+      // Fetch requests, including multipart FormData and JSON writes, go via the same scoped native route.
+      window.fetch = async function(input, init) {
+        const req = new Request(input instanceof Request ? input : new URL(input, location.href), init);
+        const u = new URL(req.url);
+        if (u.protocol !== location.protocol || u.host !== location.host) throw new TypeError('Outside plugin route');
+        const allowed = new Set(['accept','content-type','range','if-none-match','if-modified-since','x-settings-token']);
+        const headers = {};
+        req.headers.forEach((v,k) => { if (allowed.has(k)) headers[k] = v; });
+        const bytes = req.body ? new Uint8Array(await req.arrayBuffer()) : new Uint8Array();
+        if (bytes.length > 16*1024*1024) throw new TypeError('Plugin request too large');
+        let binary = '';
+        for(let i=0;i<bytes.length;i+=8192) binary += String.fromCharCode(...bytes.subarray(i,i+8192));
+        const result = await native.postMessage({url:u.href,method:req.method,headers,body:btoa(binary)});
+        let out = null;
+        if (![204,205,304].includes(result.status) && req.method !== 'HEAD') {
+          const text = atob(result.body); out = new Uint8Array(text.length);
+          for (let i=0;i<text.length;i++) out[i] = text.charCodeAt(i);
+        }
+        return new Response(out,{status:result.status,headers:result.headers});
+      };
+    })();
+    """
+    static let isolationScript = """
+    (() => {
+      for (const name of ['WebSocket','EventSource','RTCPeerConnection','webkitRTCPeerConnection','WebTransport']) {
+        try { Object.defineProperty(window, name, {value:undefined, writable:false, configurable:false}); } catch (_) {}
+      }
+    })();
+    """
+}
+
+/// Apply at the workspace root to handle recognized same-server links in
+/// Markdown and other native Link controls using the same standalone page.
+struct InternalPluginLinkRouter: ViewModifier {
+    let api: TaskManagerAPI
+    @State private var page: ScopedPluginRoute?
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in
+                if let route = ScopedPluginRoute.recognize(url, base: api.baseURL) {
+                    page = route; return .handled
+                }
+                return .systemAction
+            })
+            .fullScreenCover(item: $page) { route in PluginWebPage(route: route, api: api) }
+    }
+}
+
+struct PluginWebPage: View {
+    let route: ScopedPluginRoute
+    let api: TaskManagerAPI
+    @Environment(\.dismiss) private var dismiss
+    @State private var reload = UUID()
+    @State private var loading = true
+    @State private var error: String?
+    @State private var outside: URL?
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                PluginWebContainer(route: route, api: api, loading: $loading, error: $error, outside: $outside).id(reload)
+                if loading { ProgressView().controlSize(.large) }
+                if let error {
+                    ContentUnavailableView { Label("Couldn’t open plugin", systemImage: "network.slash") } description: { Text(error) } actions: {
+                        Button("Retry") { refresh() }.buttonStyle(.borderedProminent)
+                    }.background(Color(uiColor: .systemBackground))
+                }
+            }
+            .navigationTitle(route.title).navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) { Button("Reload", systemImage: "arrow.clockwise") { refresh() } }
+            }
+            .alert("Open external website?", isPresented: Binding(get: { outside != nil }, set: { if !$0 { outside = nil } })) {
+                Button("Open in Browser") { if let url = outside { UIApplication.shared.open(url) }; outside = nil }
+                Button("Cancel", role: .cancel) { outside = nil }
+            } message: { Text(outside?.host ?? "") }
+        }
+    }
+    private func refresh() { error = nil; loading = true; reload = UUID() }
+}
+
+private struct PluginWebContainer: UIViewRepresentable {
+    let route: ScopedPluginRoute
+    let api: TaskManagerAPI
+    @Binding var loading: Bool
+    @Binding var error: String?
+    @Binding var outside: URL?
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.setURLSchemeHandler(context.coordinator.bridge, forURLScheme: ScopedPluginRoute.scheme)
+        config.userContentController.addScriptMessageHandler(context.coordinator.bridge, contentWorld: .page, name: "tmPluginFetch")
+        config.userContentController.addUserScript(WKUserScript(source: PluginWebBridge.isolationScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        config.userContentController.addUserScript(WKUserScript(source: PluginWebBridge.script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.accessibilityIdentifier = "plugin-web-view"
+        web.navigationDelegate = context.coordinator; web.uiDelegate = context.coordinator
+        Task { @MainActor in
+            do {
+                let rules = try await ScopedArtifactSchemeHandler.networkBlockList()
+                config.userContentController.add(rules)
+                web.load(URLRequest(url: route.entry))
+            } catch { loading = false; self.error = "Could not establish an isolated browser connection." }
+        }
+        return web
+    }
+    func updateUIView(_ web: WKWebView, context: Context) { context.coordinator.parent = self }
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.bridge.active = false
+        web.stopLoading()
+        for task in coordinator.bridge.fetchTasks.values { task.cancel() }; coordinator.bridge.fetchTasks.removeAll()
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "tmPluginFetch", contentWorld: .page)
+        for task in coordinator.bridge.tasks.values { task.cancel() }; coordinator.bridge.tasks.removeAll()
+    }
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var parent: PluginWebContainer
+        let bridge: PluginWebBridge
+        init(_ parent: PluginWebContainer) { self.parent = parent; bridge = PluginWebBridge(route: parent.route, api: parent.api) }
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = action.request.url else { decisionHandler(.cancel); return }
+            if parent.route.upstream(url, method: action.request.httpMethod ?? "GET") != nil {
+                decisionHandler(.allow)
+            } else {
+                if action.navigationType == .linkActivated, parent.route.isExternal(url) { parent.outside = url }
+                decisionHandler(.cancel)
+            }
+        }
+        func webView(_ webView: WKWebView, createWebViewWith config: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let url = action.request.url, action.navigationType == .linkActivated {
+                if parent.route.upstream(url, method: "GET") != nil { webView.load(action.request) }
+                else if parent.route.isExternal(url) { parent.outside = url }
+            }; return nil
+        }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { parent.loading = false }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { fail(error) }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { fail(error) }
+        private func fail(_ error: Error) { if (error as NSError).code != NSURLErrorCancelled { parent.loading = false; parent.error = "Check the selected server connection and plugin availability." } }
+    }
+}

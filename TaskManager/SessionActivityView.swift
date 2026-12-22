@@ -266,13 +266,10 @@ struct MessageForkView: View {
         .navigationDestination(item: $selectedMessage) { message in
             ChatMessageSelectionView(text: message.text, fullMessage: message.fullMessage)
         }
-        .sheet(item: $selectedArtifact) { artifact in
+        .fullScreenCover(item: $selectedArtifact) { artifact in
             if let sid = localTranscriptSID(for: worker) {
-                NavigationStack {
-                    ArtifactWebView(api: api, sessionID: sid, artifactID: artifact.id)
-                        .navigationTitle(artifact.label)
-                        .toolbar { Button("Done") { selectedArtifact = nil } }
-                }
+                ArtifactFullPage(api: api, sessionID: sid, artifactID: artifact.id,
+                                 title: artifact.label, dismissIdentifier: "worker-artifact-done") { selectedArtifact = nil }
             }
         }
         .confirmationDialog("Terminate this subagent?", isPresented: $confirmsInterruption, titleVisibility: .visible) {

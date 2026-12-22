@@ -42,16 +42,40 @@ struct ArtifactsListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done", action: dismiss).accessibilityIdentifier("artifact-list-done") }
             .refreshable { await refresh() }
-            .sheet(item: $selection) { artifact in
-                NavigationStack {
-                    ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifact.id)
-                        .navigationTitle(artifact.title ?? artifact.id)
-                        .toolbar {
-                            Button("Done") { selection = nil }.accessibilityIdentifier("artifact-preview-done")
-                        }
-                }
+            .fullScreenCover(item: $selection) { artifact in
+                ArtifactFullPage(api: api, sessionID: sessionID, artifactID: artifact.id,
+                                 title: artifact.title ?? artifact.id,
+                                 dismissIdentifier: "artifact-preview-done") { selection = nil }
             }
         }
+    }
+}
+
+/// The list stays native and retains its selection/offset. The reader itself
+/// uses the entire available window, even when launched from a list sheet.
+struct ArtifactFullPage: View {
+    let api: TaskManagerAPI
+    let sessionID: String
+    let artifactID: String
+    let title: String
+    let dismissIdentifier: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("Done", action: dismiss)
+                            .accessibilityIdentifier(dismissIdentifier)
+                    }
+                }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemBackground))
     }
 }
 
@@ -67,7 +91,9 @@ struct ArtifactWebView: View {
     var body: some View {
         Group {
             if let url = api.artifactViewerURL(session: sessionID, artifact: artifactID) {
-                ArtifactBrowser(url: url, proxy: api.scopedProxy, loading: $loading, failure: $failure)
+                ArtifactBrowser(url: url, proxy: api.scopedProxy,
+                                executorAPI: api.executorProxy == nil ? nil : api,
+                                loading: $loading, failure: $failure)
                     .id(attempt)
                     .overlay {
                         if let failure {
@@ -100,6 +126,7 @@ struct ArtifactWebView: View {
 private struct ArtifactBrowser: UIViewRepresentable {
     let url: URL
     let proxy: ServerProxyTunnel?
+    let executorAPI: TaskManagerAPI?
     @Binding var loading: Bool
     @Binding var failure: String?
 
@@ -109,8 +136,8 @@ private struct ArtifactBrowser: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let coordinator = context.coordinator
-        if let proxy, let route = ScopedArtifactRoute(viewer: url) {
-            let handler = ScopedArtifactSchemeHandler(route: route, proxy: proxy)
+        if (proxy != nil || executorAPI != nil), let route = ScopedArtifactRoute(viewer: url) {
+            let handler = ScopedArtifactSchemeHandler(route: route, proxy: proxy, executorAPI: executorAPI)
             coordinator.handler = handler
             coordinator.scopedURL = route.viewerURL
             config.setURLSchemeHandler(handler, forURLScheme: ScopedArtifactRoute.scheme)
@@ -152,7 +179,7 @@ private struct ArtifactBrowser: UIViewRepresentable {
         browser.navigationDelegate = context.coordinator
         browser.isOpaque = false
         browser.backgroundColor = .clear
-        if proxy == nil {
+        if proxy == nil && executorAPI == nil {
             browser.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
         } else if let scopedURL = coordinator.scopedURL, coordinator.handler != nil {
             coordinator.prepare = Task { [weak browser, weak coordinator] in
