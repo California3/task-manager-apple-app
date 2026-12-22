@@ -8,6 +8,7 @@ struct ServerSettings: View {
     let tailnet: EmbeddedTailnetController
     let initialError: String?
     let profileSync: ServerProfileSync
+    var activeMode: () async -> String? = { nil }
     let onConnect: (TaskManagerAPI, ServerRoute) -> Void
     let onDemo: () -> Void
 
@@ -50,6 +51,14 @@ struct ServerSettings: View {
     @State private var showLicenses = false
     @State private var submitted = false
     @State private var error: String?
+    @State private var bridgeCandidates: [BridgeAvailability] = []
+    @State private var displayedMode: String? = nil
+    @State private var bridgeLoading = false
+    @State private var bridgeLookupFailed = false
+    @State private var fallbackRevision = 0
+    @State private var bridgePending: [BridgeJournalEntry] = []
+    @State private var pendingResolution: BridgeJournalEntry?
+    @State private var bridgePendingNotice: String?
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable { case address, token, proxyHost, proxyPort, proxyUser, proxyPassword, executorPassword, gatewayToken, adminKey, executorsAuth }
@@ -72,6 +81,116 @@ struct ServerSettings: View {
         return true
     }
 
+    private var selectedBridgeProfile: CloudServerProfile? {
+        BridgeMobileConnection.eligibleProfile(credentialProfile, sync: profileSync)
+    }
+
+    private func bridges(for profile: CloudServerProfile) -> [BridgeAvailability] {
+        bridgeCandidates.filter { $0.route == profile.bridgeIdentity }
+            .sorted { $0.lastSeen > $1.lastSeen }
+    }
+
+    private func bridgeOnline(_ profile: CloudServerProfile) -> Bool {
+        bridges(for: profile).contains { $0.available(at: Date(), for: .health) }
+    }
+
+    private func bridgeLabel(_ server: String) -> Bool {
+        guard let book = try? ServerRouteBook.load(),
+              let local = CloudServerProfile.saved(address: server, book: book),
+              let profile = BridgeMobileConnection.eligibleProfile(local, sync: profileSync) else { return false }
+        return bridgeOnline(profile)
+    }
+
+    @ViewBuilder
+    private var bridgeSection: some View {
+        if let profile = selectedBridgeProfile {
+            let hosts = bridges(for: profile)
+            Section {
+                LabeledContent("Bridge") {
+                    if bridgeLoading {
+                        ProgressView().controlSize(.small)
+                    } else if bridgeLookupFailed {
+                        Label("Unavailable", systemImage: "icloud.slash").foregroundStyle(.secondary)
+                    } else if bridgeOnline(profile) {
+                        Label("Available", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else {
+                        Label(hosts.isEmpty ? "Not enabled" : "Offline", systemImage: "icloud.slash")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("server-bridge-availability")
+                if profile.address == currentAddress, let displayedMode {
+                    LabeledContent("Connection", value: displayedMode.capitalized)
+                        .accessibilityIdentifier("server-bridge-mode")
+                }
+                Toggle("Automatic Bridge fallback", isOn: Binding(
+                    get: { _ = fallbackRevision; return BridgeMobileConnection.fallbackEnabled(for: profile) },
+                    set: { BridgeMobileConnection.setFallback($0, for: profile); fallbackRevision += 1 }))
+                    .accessibilityIdentifier("server-bridge-fallback")
+                ForEach(hosts, id: \.bridgeID) { host in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(host.hostName ?? "Mac Bridge").font(.subheadline.weight(.medium))
+                            Text(host.enabled ? "Last seen " + host.lastSeen.formatted(.relative(presentation: .named)) : "Disabled")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: host.available(at: Date(), for: .health) ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(host.available(at: Date(), for: .health) ? Color.green : Color.secondary)
+                    }
+                }
+                ForEach(bridgePending.filter { $0.ticket.route.serverID == profile.resolvedServerUUID }) { entry in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(entry.phase == .uncertain ? "Outcome not confirmed" : "Pending Bridge operation",
+                              systemImage: entry.phase == .uncertain ? "exclamationmark.circle" : "clock")
+                            .font(.subheadline.weight(.medium))
+                        Text(entry.ticket.created.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption).foregroundStyle(.secondary)
+                        if entry.phase == .uncertain {
+                            Button("Resolve after checking the server…") { pendingResolution = entry }
+                                .font(.footnote)
+                        } else {
+                            Button(entry.phase == .prepared ? "Remove unsent operation" : "Check outcome") {
+                                Task {
+                                    do {
+                                        try await BridgeMobileConnection.reconcile(entry, sync: profileSync)
+                                        bridgePending = await BridgeMobileConnection.pending(for: profile, sync: profileSync)
+                                    } catch { bridgePendingNotice = error.localizedDescription }
+                                }
+                            }.font(.footnote)
+                        }
+                    }
+                    .accessibilityIdentifier("server-bridge-pending")
+                }
+            } header: { Text("iCloud Bridge") }
+            footer: { Text("Use your configured connection method first, then a Mac Bridge when the network is unreachable. Bridge responses are asynchronous.") }
+        }
+    }
+
+    @MainActor private func monitorBridge() async {
+        while !Task.isCancelled {
+            displayedMode = await activeMode()
+            if let selectedBridgeProfile {
+                bridgePending = await BridgeMobileConnection.pending(for: selectedBridgeProfile, sync: profileSync)
+            } else { bridgePending = [] }
+            if profileSync.enabled && BridgeMobileConnection.canDiscover {
+                bridgeLoading = bridgeCandidates.isEmpty
+                do {
+                    let candidates = try await BridgeMobileConnection.discoverAll(sync: profileSync)
+                    guard !Task.isCancelled else { return }
+                    bridgeCandidates = candidates
+                    bridgeLookupFailed = false
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    bridgeCandidates = []
+                    bridgeLookupFailed = true
+                }
+                bridgeLoading = false
+            } else { bridgeCandidates = []; bridgeLoading = false; bridgeLookupFailed = false }
+            try? await Task.sleep(for: .seconds(15))
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -89,6 +208,8 @@ struct ServerSettings: View {
                                 } label: {
                                     if server == address {
                                         Label(server, systemImage: "checkmark")
+                                    } else if bridgeLabel(server) {
+                                        Label(server, systemImage: "icloud.and.arrow.up")
                                     } else {
                                         Text(server)
                                     }
@@ -104,7 +225,8 @@ struct ServerSettings: View {
                                             address = profile.address
                                             loadCloudProfile(profile)
                                         } label: {
-                                            Label(profile.address + " · " + profile.route.title, systemImage: "icloud")
+                                            Label(profile.address + " · " + profile.route.title,
+                                                  systemImage: bridgeOnline(profile) ? "icloud.and.arrow.up" : "icloud")
                                         }
                                         .accessibilityIdentifier("icloud-server:" + profile.address)
                                     }
@@ -309,6 +431,9 @@ struct ServerSettings: View {
                 }
                 .disabled(testing)
 
+                bridgeSection
+                    .disabled(testing)
+
                 Section {
                     Button("Open Demo Workspace", action: onDemo)
                         .disabled(testing)
@@ -367,6 +492,19 @@ struct ServerSettings: View {
             .onChange(of: initialError) { _, message in
                 if !testing, error == nil { error = message }
             }
+            .confirmationDialog("Resolve this operation?", isPresented: Binding(
+                get: { pendingResolution != nil }, set: { if !$0 { pendingResolution = nil } })) {
+                Button("Confirmed executed") { if let entry = pendingResolution { resolve(entry, executed: true) } }
+                Button("Confirmed not executed") { if let entry = pendingResolution { resolve(entry, executed: false) } }
+                Button("Cancel", role: .cancel) { pendingResolution = nil }
+            } message: {
+                Text("Check the real server or conversation first. The Bridge will not resend this request.")
+            }
+            .alert("Bridge operation", isPresented: Binding(get: { bridgePendingNotice != nil },
+                                                            set: { if !$0 { bridgePendingNotice = nil } })) {
+                Button("OK") { bridgePendingNotice = nil }
+            } message: { Text(bridgePendingNotice ?? "") }
+            .task(id: profileSync.enabled) { await monitorBridge() }
             .onAppear {
                 profileSync.refresh()
                 selectedCloudProfile = nil
@@ -376,6 +514,18 @@ struct ServerSettings: View {
                 loadPrivileges()
                 if error == nil { error = initialError }
             }
+        }
+    }
+
+    private func resolve(_ entry: BridgeJournalEntry, executed: Bool) {
+        pendingResolution = nil
+        Task {
+            do {
+                try await BridgeMobileConnection.resolve(entry, completed: executed, sync: profileSync)
+                if let selectedBridgeProfile {
+                    bridgePending = await BridgeMobileConnection.pending(for: selectedBridgeProfile, sync: profileSync)
+                }
+            } catch { bridgePendingNotice = error.localizedDescription }
         }
     }
 
@@ -525,27 +675,38 @@ struct ServerSettings: View {
             let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
             let selected = route
             var book = try ServerRouteBook.load()
-            let client = try await PinnedServerClientSelection.make(route: selected) {
-                TaskManagerAPI(baseURL: url, token: cleanToken)
-            } tailscale: {
-                try await tailnet.client(for: url, token: cleanToken)
-            } proxy: {
-                TaskManagerAPI(baseURL: url, token: cleanToken,
-                               appScopedProxy: try proxySettings.tunnel(route: selected, password: proxyPassword))
-            } executorLock: {
-                try await TaskManagerAPI.executorLocked(baseURL: url, password: executorPassword,
-                                                         gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                         targetToken: cleanToken)
+            let savedProxy = proxySettings
+            let proposed = CloudServerCredentialSet(token: cleanToken, proxyPassword: proxyPassword,
+                executorPassword: executorPassword, gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                adminKey: adminKey, executorsAuth: executorsAuth)
+            let privileges = ServerPrivilegedCredentials(adminKey: adminKey, executorsPassword: executorsAuth)
+            let candidate = CloudServerProfile(address: url.absoluteString, route: selected,
+                                                  proxy: selected.isProxy ? savedProxy : nil)
+            let client = try await BridgeMobileConnection.connectConfigured(baseURL: url, profile: candidate,
+                sync: profileSync, proposed: proposed) {
+                let direct = try await PinnedServerClientSelection.make(route: selected) {
+                    TaskManagerAPI(baseURL: url, token: cleanToken)
+                } tailscale: {
+                    try await tailnet.client(for: url, token: cleanToken)
+                } proxy: {
+                    TaskManagerAPI(baseURL: url, token: cleanToken,
+                        appScopedProxy: try savedProxy.tunnel(route: selected, password: proposed.proxyPassword))
+                } executorLock: {
+                    try await TaskManagerAPI.executorLocked(baseURL: url, password: proposed.executorPassword,
+                        gatewayToken: proposed.gatewayToken, targetToken: cleanToken)
+                }
+                return direct.withPrivilegedCredentials(privileges)
             }
             try await client.checkConnection()
+            let connectedMode = await client.currentRouteMode()
             try ServerCredential.save(cleanToken, for: url.absoluteString)
-            if selected.isProxy { try ServerCredential.save(proxyPassword, for: "proxy:" + url.absoluteString) }
+            if selected.isProxy { try ServerCredential.save(proposed.proxyPassword, for: "proxy:" + url.absoluteString) }
             if selected == .executorLock {
-                try ServerCredential.save(executorPassword, for: "executor-lock:" + url.absoluteString)
-                try ServerCredential.save(gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                try ServerCredential.save(proposed.executorPassword, for: "executor-lock:" + url.absoluteString)
+                try ServerCredential.save(proposed.gatewayToken,
                                           for: "executor-gateway:" + url.absoluteString)
             }
-            book.save(selected, for: url, proxy: selected.isProxy ? proxySettings : nil)
+            book.save(selected, for: url, proxy: selected.isProxy ? savedProxy : nil)
             UserDefaults.standard.set(try book.encoded(), forKey: ServerRouteBook.key)
             // Keep the last successful connection at the top of Saved servers.
             // Failed attempts don't reorder or create a profile.
@@ -554,18 +715,20 @@ struct ServerSettings: View {
             if updated != profiles || profileData.isEmpty {
                 profileData = try JSONEncoder().encode(updated)
             }
-            let privileges = ServerPrivilegedCredentials(adminKey: adminKey, executorsPassword: executorsAuth)
             if let cloudProfile = CloudServerProfile.saved(address: connected, book: book) {
                 try ServerCredential.save(privileges.adminKey, for: cloudProfile.adminCredentialKey)
                 try ServerCredential.save(privileges.executorsPassword, for: cloudProfile.executorsCredentialKey)
-                profileSync.publish(cloudProfile, credentials: .init(token: cleanToken,
-                    proxyPassword: proxyPassword, executorPassword: executorPassword,
-                    gatewayToken: gatewayToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                if connectedMode == "connected" {
+                    profileSync.publish(cloudProfile, credentials: .init(token: cleanToken,
+                    proxyPassword: proposed.proxyPassword, executorPassword: proposed.executorPassword,
+                    gatewayToken: proposed.gatewayToken,
                     adminKey: privileges.adminKey.isEmpty && !hadAdminField ? nil : privileges.adminKey,
                     executorsAuth: privileges.executorsPassword.isEmpty && !hadExecutorsField ? nil : privileges.executorsPassword))
+                }
             }
             submitted = true
-            onConnect(client.withPrivilegedCredentials(privileges), selected)
+            let prepared = try BridgeMobileConnection.wrap(client.withPrivilegedCredentials(privileges), profile: candidate, sync: profileSync)
+            onConnect(prepared, selected)
         } catch {
             self.error = error.localizedDescription
         }

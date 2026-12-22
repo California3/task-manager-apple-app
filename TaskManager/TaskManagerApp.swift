@@ -191,28 +191,48 @@ private struct AppWindow: View {
                         // direct connection if the saved lock is unavailable.
                         restoringExecutorLock = true
                         defer { restoringExecutorLock = false }
-                        let client = try await TaskManagerAPI.executorLocked(
-                            baseURL: url, password: syncedCredentials?.executorPassword ?? ServerCredential.read("executor-lock:" + url.absoluteString),
+                        let proposed = try CloudServerCredentialSet(
+                            token: syncedCredentials?.token ?? ServerCredential.read(url.absoluteString),
+                            executorPassword: syncedCredentials?.executorPassword ?? ServerCredential.read("executor-lock:" + url.absoluteString),
                             gatewayToken: syncedCredentials?.gatewayToken ?? ServerCredential.read("executor-gateway:" + url.absoluteString),
-                            targetToken: syncedCredentials?.token ?? ServerCredential.read(url.absoluteString))
+                            adminKey: privileges.adminKey, executorsAuth: privileges.executorsPassword)
+                        let client = try await BridgeMobileConnection.connectConfigured(baseURL: url, profile: profile,
+                                                          sync: profileSync, proposed: proposed) {
+                            try await TaskManagerAPI.executorLocked(baseURL: url, password: proposed.executorPassword,
+                                gatewayToken: proposed.gatewayToken, targetToken: proposed.token)
+                                .withPrivilegedCredentials(privileges)
+                        }
                         try await client.checkConnection()
                         guard savedServer == url.absoluteString, activeRoute == .executorLock, api == nil else {
-                            client.transport.invalidateAndCancel()
+                            if !client.hasDeferredNormalRoute { client.transport.invalidateAndCancel() }
                             return
                         }
-                        api = client.withPrivilegedCredentials(privileges)
+                        api = client
                     } else {
                         let token = try syncedCredentials?.token ?? ServerCredential.read(url.absoluteString)
                         if savedRoute.isProxy {
                             guard let proxy = try ServerRouteBook.load().proxy(for: url) else { throw ServerRouteError.invalidRouteData }
                             let password = try syncedCredentials?.proxyPassword ?? ServerCredential.read("proxy:" + url.absoluteString)
-                            api = TaskManagerAPI(baseURL: url, token: token, appScopedProxy: try proxy.tunnel(route: savedRoute, password: password))
+                            let client = TaskManagerAPI(baseURL: url, token: token, appScopedProxy: try proxy.tunnel(route: savedRoute, password: password))
                                 .withPrivilegedCredentials(privileges)
+                            api = try BridgeMobileConnection.wrap(client, profile: profile, sync: profileSync)
                         } else {
-                            api = TaskManagerAPI(baseURL: url, token: token).withPrivilegedCredentials(privileges)
+                            let client = TaskManagerAPI(baseURL: url, token: token).withPrivilegedCredentials(privileges)
+                            api = try BridgeMobileConnection.wrap(client, profile: profile, sync: profileSync)
                         }
                     }
                 } catch { restoreMessage = error.localizedDescription }
+            }
+        }
+        .task(id: api?.hasDeferredNormalRoute == true) {
+            while !Task.isCancelled, let current = api, current.hasDeferredNormalRoute {
+                let generation = workspaceID
+                let restored = await current.materializedNormalRoute()
+                if let restored, workspaceID == generation, api?.hasDeferredNormalRoute == true {
+                    api = restored
+                    break
+                }
+                try? await Task.sleep(for: .seconds(15))
             }
         }
         .onChange(of: tailnet.phase) { _, phase in
@@ -253,6 +273,9 @@ private struct AppWindow: View {
                         do { try await client.checkConnection() }
                         catch {
                             guard id == workspaceID, activeRoute == .tailscale else { return }
+                            if client.hasResourceRouter && BridgeFailureClassifier.classify(error) == .networkUnavailable {
+                                return // retain the workspace for a verified route outage
+                            }
                             detachTailnetServer(message: ServerRouteError.proxyUnavailable.localizedDescription)
                             await tailnet.disconnect()
                         }
@@ -284,14 +307,16 @@ private struct AppWindow: View {
             let book = try ServerRouteBook.load()
             let profile = CloudServerProfile.saved(address: url.absoluteString, book: book)
             let synced = profile.flatMap { profileSync.credentials(for: $0) }
-            let client = try await tailnet.client(for: url, token: synced?.token ?? ServerCredential.read(url.absoluteString))
+            let direct = try await tailnet.client(for: url, token: synced?.token ?? ServerCredential.read(url.absoluteString))
+            let client = try BridgeMobileConnection.wrap(direct.withPrivilegedCredentials(restoredPrivileges(profile, synced: synced)),
+                                                          profile: profile, sync: profileSync)
             try await client.checkConnection()
             guard activeRoute == .tailscale, api == nil, !showingDemo, tailnet.phase == .ready,
                   savedServer == url.absoluteString else {
                 client.transport.invalidateAndCancel()
                 return
             }
-            api = client.withPrivilegedCredentials(restoredPrivileges(profile, synced: synced))
+            api = client
             restoreMessage = nil
         } catch {
             if api == nil { restoreMessage = error.localizedDescription }
@@ -348,7 +373,8 @@ private struct AppWindow: View {
 
     private func settings(allowCancel: Bool) -> some View {
         ServerSettings(currentAddress: savedServer, allowCancel: allowCancel, tailnet: tailnet,
-                       initialError: restoreMessage, profileSync: profileSync) { client, route in
+                       initialError: restoreMessage, profileSync: profileSync,
+                       activeMode: { await api?.currentRouteMode() }) { client, route in
             if activeRoute != .direct { api?.transport.invalidateAndCancel() }
             restoringTailnet = false
             restoreMessage = nil

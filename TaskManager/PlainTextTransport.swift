@@ -31,6 +31,7 @@ enum PlainTextTransport {
         case malformed
         case timedOut
         case incompleteBody
+        case bodyTooLarge
 
         var errorDescription: String? {
             switch self {
@@ -42,6 +43,8 @@ enum PlainTextTransport {
                 return "The server stopped responding."
             case .incompleteBody:
                 return "The server closed the connection before the response was complete."
+            case .bodyTooLarge:
+                return "The download exceeds the permitted size."
             }
         }
     }
@@ -96,7 +99,8 @@ enum PlainTextTransport {
     }
 
     /// Stream a successful response to disk without retaining the file in memory.
-    static func download(_ request: URLRequest, allowedStatuses: Set<Int>, to destination: URL, proxy: ServerProxyTunnel? = nil) async throws -> Int {
+    static func download(_ request: URLRequest, allowedStatuses: Set<Int>, to destination: URL, proxy: ServerProxyTunnel? = nil,
+                         maxBytes: Int? = nil) async throws -> Int {
         let connection = try await open(request, proxy: proxy)
         defer { connection.cancel() }
         try await send(try requestHead(request), over: connection, timeout: 15)
@@ -105,13 +109,19 @@ enum PlainTextTransport {
         // A ranged preview legitimately returns 206. The caller also owns
         // the response policy: a full-file export still requires 200.
         guard allowedStatuses.contains(reader.status) else { return reader.status }
+        if let maxBytes, let length = reader.headers["content-length"].flatMap(Int.init), length > maxBytes {
+            throw Failure.bodyTooLarge
+        }
         guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown)
         }
         let handle = try FileHandle(forWritingTo: destination)
         defer { try? handle.close() }
+        var total = 0
         while let chunk = try await reader.nextBodyChunk(idle: 30) {
             try Task.checkCancellation()
+            if let maxBytes, chunk.count > maxBytes - total { throw Failure.bodyTooLarge }
+            total += chunk.count
             try handle.write(contentsOf: chunk)
         }
         try handle.synchronize()

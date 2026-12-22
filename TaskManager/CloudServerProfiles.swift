@@ -9,6 +9,27 @@ struct CloudServerProfile: Codable, Equatable, Identifiable {
     let address: String
     let route: ServerRoute
     let proxy: ServerProxySettings?
+    /// Optional to decode all Build 99–105 profiles. A legacy profile gets
+    /// the same deterministic UUID on every device; subsequent explicit
+    /// profile moves can preserve the UUID independently of the route scope.
+    var serverUUID: UUID? = nil
+
+    var resolvedServerUUID: UUID {
+        if let serverUUID { return serverUUID }
+        var bytes = Array(SHA256.hash(data: Data(("tm.server.v1." + address).utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                           bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
+    }
+
+    /// Persisted UUID is deliberately not part of authentication identity.
+    /// Keep this exact legacy shape so no synced or local secrets are orphaned.
+    private struct CredentialIdentity: Encodable {
+        let address: String
+        let route: ServerRoute
+        let proxy: ServerProxySettings?
+    }
 
     var id: String { address }
     static let keyPrefix = "saved-server.v1."
@@ -21,8 +42,12 @@ struct CloudServerProfile: Codable, Equatable, Identifiable {
     var credentialScope: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let bytes = (try? encoder.encode(self)) ?? Data()
+        let bytes = (try? encoder.encode(CredentialIdentity(address: address, route: route, proxy: proxy))) ?? Data()
         return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.address == rhs.address && lhs.route == rhs.route && lhs.proxy == rhs.proxy
     }
 
     var adminCredentialKey: String { "admin-auth:" + credentialScope }
@@ -78,6 +103,17 @@ struct CloudServerProfile: Codable, Equatable, Identifiable {
     static func missingLocal(_ locals: [Self], cloud: [Self]) -> [Self] {
         locals.filter { local in !cloud.contains(where: { $0.address == local.address }) }
     }
+
+    /// A stale snapshot of the profile may outlive a cloud edit or removal
+    /// while the host awaits a route probe or a claimed request. The grant
+    /// remains valid only for the exact currently visible UUID and scope.
+    static func permitsHostGrant(_ profile: Self, current: [Self], grants: [String: String],
+                                 currentAccount: String?, grantAccount: String?) -> Bool {
+        guard let currentAccount, currentAccount == grantAccount,
+              grants[profile.resolvedServerUUID.uuidString] == profile.credentialScope else { return false }
+        return current.contains { $0.resolvedServerUUID == profile.resolvedServerUUID &&
+                                  $0.credentialScope == profile.credentialScope }
+    }
 }
 
 /// This structure is encoded only inside an iCloud Keychain item, never in KVS,
@@ -114,6 +150,7 @@ struct CloudServerCredentialSet: Codable, Equatable {
 
 enum SyncedServerCredential {
     private static let service = (Bundle.main.bundleIdentifier ?? "com.taskmanager.ios") + ".icloud-server-credentials.v1"
+    private static let sharedService = "com.california3.taskmanager.icloud-server-credentials.v1"
 
     private static func query(_ profile: CloudServerProfile) -> [CFString: Any] {
         [kSecClass: kSecClassGenericPassword,
@@ -123,6 +160,16 @@ enum SyncedServerCredential {
     }
 
     static func read(_ profile: CloudServerProfile) throws -> CloudServerCredentialSet? {
+        if BridgeSharedKeychain.accessGroup != nil {
+            if let data = try BridgeSharedKeychain.read(service: sharedService, account: profile.credentialScope) {
+                return try JSONDecoder().decode(CloudServerCredentialSet.self, from: data).forRoute(profile.route)
+            }
+            #if os(macOS)
+            // The independent macOS host never searches another app's legacy
+            // keychain. Wait for migration on an upgraded Task Manager app.
+            return nil
+            #endif
+        }
         var attributes = query(profile)
         attributes[kSecReturnData] = true
         attributes[kSecMatchLimit] = kSecMatchLimitOne
@@ -133,11 +180,26 @@ enum SyncedServerCredential {
               let credentials = try? JSONDecoder().decode(CloudServerCredentialSet.self, from: data) else {
             throw Failure.unavailable
         }
-        return credentials.forRoute(profile.route)
+        let scoped = credentials.forRoute(profile.route)
+        #if !os(macOS)
+        if BridgeSharedKeychain.accessGroup != nil {
+            // Copy the old synced item into the explicitly shared group after
+            // successful retrieval. The legacy item remains intact.
+            try BridgeSharedKeychain.write(service: sharedService, account: profile.credentialScope,
+                                            data: JSONEncoder().encode(scoped))
+        }
+        #endif
+        return scoped
     }
 
     static func save(_ credentials: CloudServerCredentialSet, for profile: CloudServerProfile) throws {
         let data = try JSONEncoder().encode(credentials.forRoute(profile.route))
+        if BridgeSharedKeychain.accessGroup != nil {
+            try BridgeSharedKeychain.write(service: sharedService, account: profile.credentialScope, data: data)
+            #if os(macOS)
+            return
+            #endif
+        }
         let attributes = query(profile)
         let status = SecItemUpdate(attributes as CFDictionary, [kSecValueData: data] as CFDictionary)
         if status == errSecItemNotFound {
@@ -230,6 +292,20 @@ final class ServerProfileSync {
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Bridge access must be checked on every asynchronous dispatch; it is
+    /// never inferred from a previously signed-in account.
+    var bridgeAccountIdentity: String? {
+        guard enabled, active, let current = identity(), current == selectedIdentity,
+              current.count == 64 else { return nil }
+        return current
+    }
+
+    func bridgeProfile(matching profile: CloudServerProfile) -> CloudServerProfile? {
+        guard bridgeAccountIdentity != nil else { return nil }
+        return profiles.first { $0.credentialScope == profile.credentialScope &&
+            $0.address == profile.address }
+    }
+
     private func checkIdentity() -> Bool {
         guard let actual = identity(), actual == selectedIdentity else {
             setEnabled(false)
@@ -302,6 +378,16 @@ final class ServerProfileSync {
         message = nil
         let remote = CloudServerProfile.decode(dictionary)
         profiles = remote
+        #if !os(macOS)
+        if BridgeSharedKeychain.accessGroup != nil {
+            for entry in remote {
+                // Read the old item (if needed) and migrate into the approved
+                // companion access group; no credential goes into KVS.
+                do { _ = try readCredentials(entry) }
+                catch { credentialMessage = "Some saved credentials are still waiting for secure iCloud synchronization." }
+            }
+        }
+        #endif
         var saved = (try? JSONDecoder().decode([String].self,
                      from: defaults.data(forKey: "taskManagerProfiles") ?? Data())) ?? []
         if let current = defaults.string(forKey: "taskManagerServer"), !current.isEmpty, !saved.contains(current) {
@@ -330,7 +416,12 @@ final class ServerProfileSync {
     /// Only a successful user-initiated connection updates an existing
     /// cloud value. Import itself never connects or modifies local routes.
     func publish(_ profile: CloudServerProfile, credentials: CloudServerCredentialSet) {
-        guard enabled, active, checkIdentity(), let checked = profile.validated else { return }
+        guard enabled, active, checkIdentity(), var checked = profile.validated else { return }
+        if let existing = CloudServerProfile.decode(dictionary).first(where: { $0.address == checked.address }) {
+            checked.serverUUID = existing.resolvedServerUUID
+        } else {
+            checked.serverUUID = checked.resolvedServerUUID
+        }
         // Store credentials first; metadata may arrive before Keychain on
         // another device, but no secrets are ever written to the cloud document.
         do {
@@ -400,19 +491,23 @@ final class ServerProfileSync {
         } catch { credentialMessage = "Some locally saved credentials couldn’t be synced through iCloud Keychain." }
     }
 
-    private func put(_ entry: CloudServerProfile) {
+    private func put(_ input: CloudServerProfile) {
+        var entry = input
+        if entry.serverUUID == nil { entry.serverUUID = entry.resolvedServerUUID }
         // Bound keys and data well below the platform quota. Never evict
         // existing profiles or truncate their route data.
         let values = dictionary
         let otherBytes = values.filter { $0.key.hasPrefix(CloudServerProfile.keyPrefix) && $0.key != entry.key }
             .values.reduce(0) { $0 + (($1 as? Data)?.count ?? 0) }
-        guard let data = try? JSONEncoder().encode(entry), data.count <= 16_384,
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(entry), data.count <= 16_384,
               otherBytes + data.count < 768 * 1024,
               values[entry.key] != nil || values.keys.filter({ $0.hasPrefix(CloudServerProfile.keyPrefix) }).count < 100 else {
             message = "iCloud saved-server limit reached. Local connections are unchanged."
             return
         }
-        if (values[entry.key] as? Data).flatMap({ try? JSONDecoder().decode(CloudServerProfile.self, from: $0) }) != entry {
+        if values[entry.key] as? Data != data {
             write(data, key: entry.key)
         }
     }

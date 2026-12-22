@@ -1,0 +1,288 @@
+import Foundation
+
+private final class RouteFixture: URLProtocol, @unchecked Sendable {
+    enum Behavior { case connected, offline, unauthorized, untrusted, writeTimeout }
+    static let lock = NSLock()
+    nonisolated(unsafe) static var behavior: Behavior = .connected
+    nonisolated(unsafe) static var writes = 0
+
+    static func reset(_ value: Behavior) {
+        lock.lock(); defer { lock.unlock() }
+        behavior = value; writes = 0
+    }
+    static func countWrites() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        return writes
+    }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Self.lock.lock()
+        let value = Self.behavior
+        let method = request.httpMethod ?? "GET"
+        if method != "GET" { Self.writes += 1 }
+        Self.lock.unlock()
+        let response: Int
+        switch value {
+        case .offline:
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return
+        case .untrusted:
+            client?.urlProtocol(self, didFailWithError: URLError(.serverCertificateUntrusted)); return
+        case .writeTimeout where method != "GET":
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut)); return
+        case .unauthorized: response = 401
+        default: response = 200
+        }
+        let json = request.url?.path == "/api/health" ? #"{"ok":true,"known_statuses":[]}"# :
+            method == "GET" ? #"{"sessions":[]}"# : #"{"ok":true}"#
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: response,
+                                      httpVersion: nil, headerFields: ["Content-Type":"application/json"])!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private actor FakeBridge: BridgeClientTransport {
+    private let bridgeID = UUID()
+    private let journal: BridgeJournal
+    private(set) var submissions = 0
+    private(set) var reads = 0
+    private(set) var writes = 0
+    private var pending = false
+    private var onResult: (@MainActor @Sendable () -> Void)?
+    private var onDownload: (@MainActor @Sendable () -> Void)?
+
+    init(journal: BridgeJournal) { self.journal = journal }
+    func holdPending() { pending = true }
+    func count() -> Int { submissions }
+    func beforeResult(_ action: @escaping @MainActor @Sendable () -> Void) { onResult = action }
+    func beforeDownload(_ action: @escaping @MainActor @Sendable () -> Void) { onDownload = action }
+
+    func prepare(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload) async throws -> BridgePendingHandle {
+        return .init(request: .init(route: route, bridgeID: bridgeID, operation: operation, payload: payload))
+    }
+    func submit(_ handle: BridgePendingHandle) async throws {
+        let ticket = BridgeTicket(handle.request)
+        if ticket.operation.isMutation {
+            try await journal.reserve(ticket)
+            try await journal.markSubmitted(ticket.id)
+            writes += 1
+        } else { reads += 1 }
+        submissions += 1
+    }
+    func awaitResult(_ handle: BridgePendingHandle, wait: TimeInterval) async throws -> BridgeReplyEnvelope {
+        let req = handle.request
+        if pending { throw BridgeClientIssue.resultPending(req.requestID) }
+        var reply = BridgeReplyEnvelope(requestID: req.requestID, route: req.route, bridgeID: req.bridgeID,
+                        state: .succeeded, httpStatus: 200,
+                        response: Data((req.operation.isMutation ? #"{"ok":true}"# : #"{"sessions":[]}"#).utf8), completed: Date())
+        if req.operation == .downloadFile {
+            reply.attachment = BridgeAttachmentReceipt(bytes: 7, chunks: 1, sha256: String(repeating: "a", count: 64))
+        }
+        if req.operation.isMutation {
+            try await journal.recordReceipt(id: req.requestID, state: reply.state,
+                                            httpStatus: reply.httpStatus, completed: reply.completed)
+        }
+        if let onResult { await onResult() }
+        return reply
+    }
+    func reconcile(_ ticket: BridgeTicket) async throws -> BridgeReplyEnvelope? { nil }
+    func acknowledge(_ handle: BridgePendingHandle) async throws {}
+    func downloadAsset(_ handle: BridgePendingHandle, receipt: BridgeAttachmentReceipt, destination: URL) async throws {
+        guard handle.request.operation == .downloadFile, receipt.bytes == 7 else { throw BridgeClientIssue.invalidResponse }
+        try Data("fixture".utf8).write(to: destination)
+        if let onDownload { await onDownload() }
+    }
+}
+
+@main struct BridgeRoutingCheck {
+    @MainActor static func main() async throws {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let url = URL(string: "https://synthetic.invalid")!
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RouteFixture.self]
+        let client = TaskManagerAPI(baseURL: url, token: "fixture", transport: URLSession(configuration: configuration))
+        let identity = String(repeating: "a", count: 64)
+        let route = BridgeRouteIdentity(serverID: UUID(), credentialScope: identity)
+        let read = TaskManagerAPI.ResourceCall(segments: ["api","claudes"], query: [], method: "GET",
+                   body: nil, contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        let send = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","sdk","message"], query: [], method: nil,
+                   body: Data(#"{"text":"fixture"}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        func fixture(_ name: String) -> (BridgeRouteCoordinator, FakeBridge, BridgeJournal) {
+            let journal = BridgeJournal(file: temporary.appendingPathComponent(name))
+            let bridge = FakeBridge(journal: journal)
+            let coordinator = BridgeRouteCoordinator(route: route, direct: client, cloud: bridge, journal: journal,
+                identity: identity, identityCheck: { identity }, fallbackCheck: { true })
+            return (coordinator, bridge, journal)
+        }
+        var f = fixture("connected")
+        RouteFixture.reset(.connected)
+        let connected = try await f.0.perform(read)
+        precondition(connected.status == 200)
+        let directCount = await f.1.count()
+        precondition(directCount == 0)
+        f = fixture("offline")
+        RouteFixture.reset(.offline)
+        let response = try await f.0.perform(read)
+        precondition(response.status == 200)
+        _ = try await f.0.perform(read)
+        let bridgedCount = await f.1.count()
+        let mode = await f.0.currentMode()
+        precondition(bridgedCount == 1 && mode == "bridged")
+        f = fixture("auth")
+        RouteFixture.reset(.unauthorized)
+        let forbidden = try await f.0.perform(read)
+        let authCount = await f.1.count()
+        precondition(forbidden.status == 401 && authCount == 0)
+        f = fixture("tls")
+        RouteFixture.reset(.untrusted)
+        do { _ = try await f.0.perform(read); preconditionFailure("TLS failure fell through") }
+        catch { }
+        let tlsCount = await f.1.count()
+        precondition(tlsCount == 0)
+        f = fixture("writeDirect")
+        RouteFixture.reset(.writeTimeout)
+        do { _ = try await f.0.perform(send); preconditionFailure("timeout accepted as success") }
+        catch { }
+        let writeCount = await f.1.count()
+        precondition(writeCount == 0 && RouteFixture.countWrites() == 1)
+        f = fixture("writeBridged")
+        RouteFixture.reset(.offline)
+        let reply = try await f.0.perform(send)
+        let bridgeCount = await f.1.count()
+        precondition(reply.status == 200 && bridgeCount == 1 && RouteFixture.countWrites() == 0)
+        f = fixture("pending")
+        RouteFixture.reset(.offline)
+        await f.1.holdPending()
+        do { _ = try await f.0.perform(send); preconditionFailure("pending accepted as success") }
+        catch BridgeClientIssue.resultPending { }
+        RouteFixture.reset(.connected)
+        do { _ = try await f.0.perform(send); preconditionFailure("replayed pending mutation") }
+        catch BridgeJournalError.unresolved { }
+        let pendingCount = await f.1.count()
+        precondition(pendingCount == 1 && RouteFixture.countWrites() == 0)
+        f = fixture("file")
+        RouteFixture.reset(.offline)
+        let destination = temporary.appendingPathComponent("file-received")
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let download = TaskManagerAPI.DownloadCall(segments: ["api","files","known-id","download"], query: [],
+            headers: [:], allowedStatuses: [200], method: "GET", body: nil, destination: destination)
+        try await f.0.download(download)
+        let downloaded = try Data(contentsOf: destination)
+        precondition(downloaded == Data("fixture".utf8))
+        let fileCount = await f.1.count()
+        precondition(fileCount == 1)
+        let malicious = TaskManagerAPI.DownloadCall(segments: ["api","files","../private","download"], query: [],
+            headers: [:], allowedStatuses: [200], method: "GET", body: nil, destination: temporary.appendingPathComponent("bad"))
+        precondition(BridgeCallMapping.attachment(malicious) == nil)
+        let confused = TaskManagerAPI.DownloadCall(segments: ["api","files","known-id","download"], query: [],
+            headers: ["Authorization":"secret"], allowedStatuses: [200], method: "GET", body: nil, destination: destination)
+        precondition(BridgeCallMapping.attachment(confused) == nil)
+        let deferredJournal = BridgeJournal(file: temporary.appendingPathComponent("deferred"))
+        let deferredCloud = FakeBridge(journal: deferredJournal)
+        let deferred = BridgeRouteCoordinator(route: route, normalProvider: {
+            try await client.checkConnection()
+            return client
+        }, cloud: deferredCloud, journal: deferredJournal, identity: identity,
+           identityCheck: { identity }, fallbackCheck: { true }, initialOutageCooldown: 0)
+        RouteFixture.reset(.offline)
+        let deferredResult = try await deferred.perform(read)
+        precondition(deferredResult.status == 200)
+        let deferredCount = await deferredCloud.count()
+        precondition(deferredCount == 1)
+        let placeholder = TaskManagerAPI(baseURL: url, token: "")
+            .withResourceRouter({ try await deferred.perform($0) }, mode: { await deferred.currentMode() },
+                deferred: true, resolveNormalRoute: { await deferred.resolvedNormalClient() })
+        precondition(placeholder.hasDeferredNormalRoute)
+        do { _ = try await placeholder.directResourceResponse(read); preconditionFailure("placeholder sent raw request") }
+        catch TaskManagerAPI.Failure.invalidURL { }
+        RouteFixture.reset(.connected)
+        let normal = await deferred.checkNormalRoute()
+        precondition(normal)
+        guard let recovered = await placeholder.materializedNormalRoute() else { preconditionFailure("route not materialized") }
+        precondition(!recovered.hasDeferredNormalRoute && recovered.token == "fixture")
+        let recoveredResult = try await recovered.directResourceResponse(read)
+        precondition(recoveredResult.status == 200)
+        let rejectJournal = BridgeJournal(file: temporary.appendingPathComponent("deferred-reject"))
+        let rejectCloud = FakeBridge(journal: rejectJournal)
+        let reject = BridgeRouteCoordinator(route: route, normalProvider: {
+            throw TaskManagerAPI.Failure.executorLockPasswordRejected
+        }, cloud: rejectCloud, journal: rejectJournal, identity: identity,
+            identityCheck: { identity }, fallbackCheck: { true }, initialOutageCooldown: 0)
+        do { _ = try await reject.perform(read); preconditionFailure("bootstrap auth bypass") }
+        catch TaskManagerAPI.Failure.executorLockPasswordRejected { }
+        let rejectCount = await rejectCloud.count()
+        precondition(rejectCount == 0)
+        // Multiple recovered-route callers should share one gateway bootstrap.
+        let concurrentJournal = BridgeJournal(file: temporary.appendingPathComponent("concurrent-recovery"))
+        let concurrentCloud = FakeBridge(journal: concurrentJournal)
+        var bootstrapCount = 0
+        let concurrent = BridgeRouteCoordinator(route: route, normalProvider: {
+            bootstrapCount += 1
+            try await Task.sleep(for: .milliseconds(100))
+            return client
+        }, cloud: concurrentCloud, journal: concurrentJournal, identity: identity,
+           identityCheck: { identity }, fallbackCheck: { true }, initialOutageCooldown: 0)
+        RouteFixture.reset(.connected)
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for _ in 0..<8 { group.addTask { try await concurrent.perform(read).status } }
+            for try await status in group { precondition(status == 200) }
+        }
+        let concurrentBridgeCount = await concurrentCloud.count()
+        precondition(bootstrapCount == 1 && concurrentBridgeCount == 0)
+        // An account switch during an in-flight bootstrap must not deliver a
+        // newly resolved client or create a CloudKit fallback request.
+        var activeIdentity: String? = identity
+        var changedCount = 0
+        let changedJournal = BridgeJournal(file: temporary.appendingPathComponent("account-change-recovery"))
+        let changedCloud = FakeBridge(journal: changedJournal)
+        let changed = BridgeRouteCoordinator(route: route, normalProvider: {
+            changedCount += 1
+            try await Task.sleep(for: .milliseconds(60))
+            activeIdentity = nil
+            return client
+        }, cloud: changedCloud, journal: changedJournal, identity: identity,
+           identityCheck: { activeIdentity }, fallbackCheck: { true }, initialOutageCooldown: 0)
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            for _ in 0..<4 {
+                group.addTask {
+                    do { _ = try await changed.perform(read); return false }
+                    catch BridgeRoutingError.accountChanged { return true }
+                    catch { return false }
+                }
+            }
+            for try await rejected in group { precondition(rejected) }
+        }
+        let changedBridgeCount = await changedCloud.count()
+        precondition(changedCount == 1 && changedBridgeCount == 0)
+        var allowedIdentity: String? = identity
+        let receiptJournal = BridgeJournal(file: temporary.appendingPathComponent("receipt-switch"))
+        let receiptCloud = FakeBridge(journal: receiptJournal)
+        let receiptCoordinator = BridgeRouteCoordinator(route: route, direct: client, cloud: receiptCloud,
+            journal: receiptJournal, identity: identity, identityCheck: { allowedIdentity }, fallbackCheck: { true })
+        await receiptCloud.beforeResult { allowedIdentity = nil }
+        RouteFixture.reset(.offline)
+        do { _ = try await receiptCoordinator.perform(read); preconditionFailure("revoked receipt delivered") }
+        catch BridgeRoutingError.accountChanged { }
+        allowedIdentity = identity
+        let assetJournal = BridgeJournal(file: temporary.appendingPathComponent("asset-switch"))
+        let assetCloud = FakeBridge(journal: assetJournal)
+        let assetCoordinator = BridgeRouteCoordinator(route: route, direct: client, cloud: assetCloud,
+            journal: assetJournal, identity: identity, identityCheck: { allowedIdentity }, fallbackCheck: { true })
+        await assetCloud.beforeDownload { allowedIdentity = nil }
+        let revokedDestination = temporary.appendingPathComponent("revoked-download")
+        let revokedDownload = TaskManagerAPI.DownloadCall(segments: ["api","files","known-id","download"], query: [],
+            headers: [:], allowedStatuses: [200], method: "GET", body: nil, destination: revokedDestination)
+        do { try await assetCoordinator.download(revokedDownload); preconditionFailure("revoked asset delivered") }
+        catch BridgeRoutingError.accountChanged { }
+        precondition(!FileManager.default.fileExists(atPath: revokedDestination.path))
+        let filesAfterRevocation = try FileManager.default.contentsOfDirectory(atPath: temporary.path)
+        precondition(!filesAfterRevocation.contains(where: { $0.hasPrefix(".bridge-") }))
+        print("PASS revoked receipt and asset are not delivered after account change")
+        print("PASS concurrent deferred recovery shares one bootstrap and rejects account switches")
+        print("PASS deferred route recovery, placeholder raw transport denied, bootstrap authentication failure never bridged")
+        print("PASS normal route precedence, outage fallback, read coalescing, no auth/TLS bypass, ambiguous write never replayed")
+    }
+}

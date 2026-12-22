@@ -15,3 +15,12 @@ ThirdParty/TailscaleKit.xcframework/
 ThirdParty/NOTICES.draft.txt
 ThirdParty/.tailscale-kit-source
 ThirdParty/.tailscale-kit-new-*
+
+# Standalone macOS Bridge target build products
+build/
+
+ThirdParty/TailscaleKitMac.framework/
+ThirdParty/.bridge-tailscale-kit-source
+ThirdParty/.bridge-tailscale-kit-new-*
+
+ThirdParty/Mac/TailscaleKit.framework/

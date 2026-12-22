@@ -34,3 +34,27 @@ fi
 
 "$compiler" "${args[@]}" TaskManager/ScopedPluginRoute.swift ClientTests/ScopedPluginRouteCheck.swift -o "$work/check-plugin-route"
 "$work/check-plugin-route"
+
+"$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift ClientTests/BridgeProtocolCheck.swift -o "$work/check-bridge-protocol"
+"$work/check-bridge-protocol"
+if [[ "$(uname -s)" == Darwin ]]; then
+  "$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift TaskManager/BridgeJournal.swift TaskManager/BridgeFileCipher.swift TaskManager/BridgeCloudStore.swift ClientTests/BridgeCipherCheck.swift -o "$work/check-bridge-cipher"
+  "$work/check-bridge-cipher"
+fi
+
+"$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift TaskManager/BridgeJournal.swift ClientTests/BridgeJournalCheck.swift -o "$work/check-bridge-journal"
+"$work/check-bridge-journal"
+"$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift ClientTests/BridgeCatalogCheck.swift -o "$work/check-bridge-catalog"
+"$work/check-bridge-catalog"
+"$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift ClientTests/BridgeMutationCatalogCheck.swift -o "$work/check-bridge-mutations"
+"$work/check-bridge-mutations"
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  "$compiler" "${args[@]}" TaskManager/{Conversation,ChatToolRecord,ChatArtifactReference,SessionInsight,TaskTranscriptCard,SessionPins,SlashCompletion,ChatAttachment,TaskManagerAPI,NativeGlobalFilesAPI,RunnerQuestionCard,PlainTextTransport,ServerRoute,ProxyTLSFramer,BridgeProtocol,BridgeJournal,BridgeFileCipher,BridgeCloudStore,BridgeSharedKeychain,BridgeClient,BridgeRouteCoordinator}.swift ClientTests/BridgeRoutingCheck.swift -o "$work/check-bridge-routing"
+  "$work/check-bridge-routing"
+fi
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  "$compiler" "${args[@]}" TaskManager/BridgeFileCipher.swift ClientTests/BridgeFileCipherCheck.swift -o "$work/check-bridge-file"
+  "$work/check-bridge-file"
+fi

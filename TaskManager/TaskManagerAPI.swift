@@ -252,6 +252,74 @@ actor ServerPrivilegeSession {
 }
 
 struct TaskManagerAPI {
+    struct ResourceCall {
+        let segments: [String]
+        let query: [URLQueryItem]
+        let method: String?
+        let body: Data?
+        let contentType: String?
+        let headers: [String: String]
+        let rawText: Bool
+        let timeout: TimeInterval
+        let includeToken: Bool
+
+        var httpMethod: String { method ?? (body == nil ? "GET" : "POST") }
+    }
+    struct DownloadCall {
+        let segments: [String]
+        let query: [URLQueryItem]
+        let headers: [String: String]
+        let allowedStatuses: Set<Int>
+        let method: String
+        let body: Data?
+        let destination: URL
+    }
+    typealias ResourceResult = (status: Int, data: Data, headers: [String: String])
+    private var resourceRouter: ((ResourceCall) async throws -> ResourceResult)? = nil
+    private var routeMode: (() async -> String)? = nil
+    private var normalRouteProbe: (() async -> Bool)? = nil
+    private var normalRouteResolver: (() async -> TaskManagerAPI?)? = nil
+    private(set) var hasDeferredNormalRoute = false
+    private var downloadRouter: ((DownloadCall) async throws -> Void)? = nil
+
+    /// Attach a validated companion transport without changing existing
+    /// request construction, normal authentication or direct API calls.
+    func withResourceRouter(_ router: @escaping (ResourceCall) async throws -> ResourceResult,
+                            mode: @escaping () async -> String,
+                            download: ((DownloadCall) async throws -> Void)? = nil,
+                            probeNormalRoute: (() async -> Bool)? = nil,
+                            deferred: Bool = false,
+                            resolveNormalRoute: (() async -> TaskManagerAPI?)? = nil) -> Self {
+        var copy = self
+        copy.resourceRouter = router
+        copy.routeMode = mode
+        copy.downloadRouter = download
+        copy.normalRouteProbe = probeNormalRoute
+        copy.hasDeferredNormalRoute = deferred
+        copy.normalRouteResolver = resolveNormalRoute
+        return copy
+    }
+
+    var hasResourceRouter: Bool { resourceRouter != nil }
+    func currentRouteMode() async -> String { await routeMode?() ?? "connected" }
+    func normalRouteAvailable() async -> Bool {
+        // A deferred value has no authenticated raw/web transport. The root
+        // replaces it with materializedNormalRoute() before opening WebViews.
+        guard !hasDeferredNormalRoute else { return false }
+        return await normalRouteProbe?() ?? true
+    }
+    func materializedNormalRoute() async -> TaskManagerAPI? {
+        guard hasDeferredNormalRoute, let resolved = await normalRouteResolver?() else { return nil }
+        var result = resolved
+        result.resourceRouter = resourceRouter
+        result.routeMode = routeMode
+        result.downloadRouter = downloadRouter
+        result.normalRouteProbe = normalRouteProbe
+        result.normalRouteResolver = nil
+        result.hasDeferredNormalRoute = false
+        return result
+    }
+
     let baseURL: URL
     let token: String
     private(set) var privilegedCredentials = ServerPrivilegedCredentials()
@@ -329,6 +397,10 @@ struct TaskManagerAPI {
                                                 body: JSONEncoder().encode(["password": password]))
         } catch Failure.http(401) { throw Failure.executorLockPasswordRejected }
         catch Failure.http(429) { throw Failure.executorLockRateLimited }
+        catch let error as Failure { throw error }
+        // The unlock request has already been sent. An uncertain reply could
+        // hide credential rejection; never treat it as a verified outage.
+        catch { throw Failure.executorLockHandshakeUncertain }
         guard !receipt.token.isEmpty, !receipt.token.contains("\r"), !receipt.token.contains("\n")
         else { throw Failure.invalidResponse }
         return TaskManagerAPI(executorProxy: .init(address: address, gatewayAccessToken: gatewayToken, tabToken: receipt.token),
@@ -338,9 +410,10 @@ struct TaskManagerAPI {
     enum Failure: LocalizedError {
         case invalidURL
         case invalidResponse
+        case downloadTooLarge
         case quickConnectPortal
         case executorLockAddress, executorLockMissingPassword, executorLockNotEnabled
-        case executorLockPasswordRejected, executorLockRateLimited, executorLockNestedTab
+        case executorLockPasswordRejected, executorLockRateLimited, executorLockNestedTab, executorLockHandshakeUncertain
         case http(Int)
         case messageForkRejected(String)
         case messageForkRequiresLocalExecutor
@@ -351,6 +424,8 @@ struct TaskManagerAPI {
                 return "Enter an HTTP or HTTPS server address without a username, password, query, or fragment."
             case .invalidResponse:
                 return "The server did not return a Task Manager response."
+            case .downloadTooLarge:
+                return "This download exceeds the permitted size."
             case .quickConnectPortal:
                 return "This QuickConnect address opened a Synology web portal, not the Task Manager API. Use a reachable Task Manager server URL or another connection method."
             case .executorLockAddress:
@@ -363,6 +438,8 @@ struct TaskManagerAPI {
                 return "The Executor Lock password did not match. No connection was attempted."
             case .executorLockRateLimited:
                 return "Too many unlock attempts. Wait before trying again."
+            case .executorLockHandshakeUncertain:
+                return "The Executor Lock unlock result is uncertain. Verify the gateway connection and authentication before trying again."
             case .executorLockNestedTab:
                 return "A second Executor Lock inside the target server is not supported by this proxy protocol."
             case .messageForkRequiresLocalExecutor:
@@ -427,7 +504,7 @@ struct TaskManagerAPI {
 
     func checkConnection() async throws {
         struct Health: Decodable { let ok: Bool; let knownStatuses: [String] }
-        if executorProxy == nil, Self.isSynologyQuickConnectHost(baseURL.host) {
+        if !hasDeferredNormalRoute, executorProxy == nil, Self.isSynologyQuickConnectHost(baseURL.host) {
             // This is not a QuickConnect relay implementation. Check a
             // manually entered endpoint without giving a browser portal the
             // Task Manager token. Only follow up on a JSON API response.
@@ -709,7 +786,16 @@ struct TaskManagerAPI {
     func downloadResource(_ segments: [String], query: [URLQueryItem] = [],
                           headers: [String: String] = [:], allowedStatuses: Set<Int> = [200],
                           method: String = "GET", body: Data? = nil, to destination: URL) async throws {
-        guard destination.isFileURL, (method == "GET" && body == nil) || (method == "POST" && body != nil),
+        let call = DownloadCall(segments: segments, query: query, headers: headers, allowedStatuses: allowedStatuses,
+                                method: method, body: body, destination: destination)
+        if let downloadRouter { return try await downloadRouter(call) }
+        try await directDownloadResource(call)
+    }
+
+    func directDownloadResource(_ call: DownloadCall, maxBytes: Int? = nil) async throws {
+        let (segments, query, headers, allowedStatuses, method, body, destination) =
+            (call.segments, call.query, call.headers, call.allowedStatuses, call.method, call.body, call.destination)
+        guard maxBytes.map({ $0 >= 0 }) ?? true, destination.isFileURL, (method == "GET" && body == nil) || (method == "POST" && body != nil),
               var request = makeRequest(segments, query: query, body: body)
         else { throw Failure.invalidURL }
         request.httpMethod = method
@@ -728,7 +814,7 @@ struct TaskManagerAPI {
 
         #if canImport(Network)
         if (baseURL.scheme == "http" || scopedProxy != nil), usesNativeTransport {
-            let status = try await PlainTextTransport.download(request, allowedStatuses: allowedStatuses, to: staging, proxy: scopedProxy)
+            let status = try await PlainTextTransport.download(request, allowedStatuses: allowedStatuses, to: staging, proxy: scopedProxy, maxBytes: maxBytes)
             guard allowedStatuses.contains(status) else { throw Failure.http(status) }
             try Task.checkCancellation()
             try fm.moveItem(at: staging, to: destination)
@@ -736,6 +822,28 @@ struct TaskManagerAPI {
         }
         #endif
         #if canImport(Darwin)
+        if usesNativeTransport, let maxBytes {
+            let (bytes, response) = try await transport.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
+            guard allowedStatuses.contains(http.statusCode) else { throw Failure.http(http.statusCode) }
+            if http.expectedContentLength > Int64(maxBytes) { throw PlainTextTransport.Failure.bodyTooLarge }
+            guard fm.createFile(atPath: staging.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            else { throw Failure.invalidResponse }
+            let handle = try FileHandle(forWritingTo: staging)
+            defer { try? handle.close() }
+            var buffer = Data(); buffer.reserveCapacity(64 * 1024)
+            var size = 0
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                guard size < maxBytes else { throw PlainTextTransport.Failure.bodyTooLarge }
+                buffer.append(byte); size += 1
+                if buffer.count >= 64 * 1024 { try handle.write(contentsOf: buffer); buffer.removeAll(keepingCapacity: true) }
+            }
+            if !buffer.isEmpty { try handle.write(contentsOf: buffer) }
+            try handle.synchronize()
+            try fm.moveItem(at: staging, to: destination)
+            return
+        }
         if usesNativeTransport {
             let (url, response) = try await transport.download(for: request)
             defer { try? fm.removeItem(at: url) }
@@ -752,6 +860,7 @@ struct TaskManagerAPI {
         let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidResponse }
         guard allowedStatuses.contains(http.statusCode) else { throw Failure.http(http.statusCode) }
+        if let maxBytes, data.count > maxBytes { throw Failure.downloadTooLarge }
         try Task.checkCancellation()
         try data.write(to: staging)
         try Task.checkCancellation()
@@ -1350,6 +1459,7 @@ struct TaskManagerAPI {
 
     #if canImport(Darwin)
     func liveLines(_ sid: String) async throws -> LiveLines {
+        guard await currentRouteMode() == "connected" else { throw Failure.invalidResponse }
         guard var request = streamRequest(sid) else { throw Failure.invalidURL }
         request.timeoutInterval = 60
         #if canImport(Network)
@@ -1363,6 +1473,7 @@ struct TaskManagerAPI {
     }
 
     func pluginLogLines(_ id: String) async throws -> LiveLines {
+        guard await currentRouteMode() == "connected" else { throw Failure.invalidResponse }
         let cap = 256 * 1024
         guard var request = makeRequest(["api", "plugins", id, "logs", "stream"], query: [], body: nil, streaming: true)
         else { throw Failure.invalidURL }
@@ -1478,10 +1589,21 @@ struct TaskManagerAPI {
                                status: rawStatus.flatMap { known.contains($0) ? $0 : nil })
     }
 
-    private func resourceResponse(
+    func resourceResponse(
         _ segments: [String], query: [URLQueryItem], method: String?, body: Data?,
         contentType: String?, headers: [String: String], rawText: Bool, timeout: TimeInterval = 15, includeToken: Bool = true
-    ) async throws -> (status: Int, data: Data, headers: [String: String]) {
+    ) async throws -> ResourceResult {
+        let call = ResourceCall(segments: segments, query: query, method: method, body: body,
+                                contentType: contentType, headers: headers, rawText: rawText,
+                                timeout: timeout, includeToken: includeToken)
+        if let resourceRouter { return try await resourceRouter(call) }
+        return try await directResourceResponse(call)
+    }
+
+    func directResourceResponse(_ call: ResourceCall) async throws -> ResourceResult {
+        let (segments, query, method, body, contentType, headers, rawText, timeout, includeToken) =
+            (call.segments, call.query, call.method, call.body, call.contentType, call.headers,
+             call.rawText, call.timeout, call.includeToken)
         guard var request = makeRequest(segments, query: query, body: body) else { throw Failure.invalidURL }
         if !includeToken { request.setValue(nil, forHTTPHeaderField: "Authorization") }
         request.timeoutInterval = timeout
@@ -1537,6 +1659,7 @@ struct TaskManagerAPI {
     }
 
     private func makeRequest(_ segments: [String], query: [URLQueryItem], body: Data?, streaming: Bool = false) -> URLRequest? {
+        guard !hasDeferredNormalRoute else { return nil } // never send via the placeholder
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_~"))
         var path = ""
         for segment in segments {

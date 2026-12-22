@@ -1,0 +1,130 @@
+#if DEBUG
+import Foundation
+import CryptoKit
+import CloudKit
+import Security
+
+enum BridgeCloudSelfTest {
+    static func run(environment expected: String = "Development") async throws -> String {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let environment = SecTaskCopyValueForEntitlement(task,
+                  "com.apple.developer.icloud-container-environment" as CFString, nil) as? String,
+              environment == expected, ["Development", "Production"].contains(expected) else {
+            return "Self-test requires the explicitly selected signed CloudKit environment."
+        }
+        let container = CKContainer(identifier: BridgeCloudStore.proposedContainer)
+        guard try await container.accountStatus() == .available else {
+            return "Sign in to iCloud before testing."
+        }
+        let store = BridgeCloudStore(container: container)
+        try await store.prepare()
+        let scope = String(repeating: "a", count: 64)
+        let route = BridgeRouteIdentity(serverID: UUID(), credentialScope: scope)
+        let bridge = UUID()
+        let key = try BridgeSharedKeychain.createHostKey(bridge) // Fresh synthetic UUID only.
+        defer { try? BridgeSharedKeychain.removeSyntheticTestKey(bridge) }
+        guard let readKey = try BridgeSharedKeychain.bridgeKey(bridge),
+              key.withUnsafeBytes({ Data($0) }) == readKey.withUnsafeBytes({ Data($0) }) else {
+            throw BridgeCloudError.invalidKey
+        }
+        let fixtureZone = CKRecordZone.ID(zoneName: BridgeCloudStore.zoneName, ownerName: CKCurrentUserDefaultName)
+        let fixtureID = CKRecord.ID(recordName: "availability." + bridge.uuidString + "." + route.serverID.uuidString, zoneID: fixtureZone)
+        var fixtureRecords = [fixtureID]
+        func track(_ request: BridgeRequestEnvelope) {
+            fixtureRecords.append(CKRecord.ID(recordName: "request." + request.requestID.uuidString, zoneID: fixtureZone))
+        }
+        do {
+            var availability = BridgeAvailability(route: route, bridgeID: bridge, enabled: true,
+                        lastSeen: Date(), supported: [.health, .downloadFile], hostName: "Bridge schema fixture")
+            try await store.publish(availability)
+            let health = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .health)
+            track(health)
+            try await store.enqueue(health, key: key)
+            let otherRoute = BridgeRouteIdentity(serverID: route.serverID, credentialScope: String(repeating: "b", count: 64))
+            let otherAvailability = BridgeAvailability(route: otherRoute, bridgeID: bridge, enabled: true,
+                lastSeen: Date(), supported: [.health], hostName: "Synthetic alternate scope")
+            let other = BridgeRequestEnvelope(route: otherRoute, bridgeID: bridge, operation: .health)
+            track(other)
+            try await store.enqueue(other, key: key)
+            let firstQueue = try await store.queued(for: bridge, route: route, limit: 4)
+            let otherQueue = try await store.queued(for: bridge, route: otherRoute, limit: 4)
+            guard firstQueue.map(\.id) == [health.requestID], otherQueue.map(\.id) == [other.requestID] else {
+                throw BridgeCloudError.invalidRecord
+            }
+            // Expired and stale claims are recovered without re-executing; an
+            // active (simulated long-running) claim must be excluded.
+            let expired = BridgeRequestEnvelope(route: route, bridgeID: bridge,
+                created: Date().addingTimeInterval(-1000), operation: .health)
+            track(expired)
+            try await store.enqueue(expired, key: key)
+            _ = try await store.claim(other.requestID, availability: otherAvailability, key: key)
+            let hypotheticalLater = Date().addingTimeInterval(301)
+            try await store.expireAndRecover(otherAvailability, key: key, now: hypotheticalLater, excludingClaim: other.requestID)
+            guard try await store.result(for: BridgeTicket(other), key: key) == nil else { throw BridgeCloudError.invalidRecord }
+            try await store.expireAndRecover(otherAvailability, key: key, now: hypotheticalLater)
+            guard try await store.result(for: BridgeTicket(other), key: key)?.state == .uncertain else { throw BridgeCloudError.invalidRecord }
+            try await store.acknowledge(BridgeTicket(other), key: key)
+            try await store.expireAndRecover(availability, key: key)
+            guard try await store.result(for: BridgeTicket(expired), key: key)?.state == .expired else { throw BridgeCloudError.invalidRecord }
+            try await store.acknowledge(BridgeTicket(expired), key: key)
+            availability = BridgeAvailability(route: route, bridgeID: bridge, enabled: true, lastSeen: Date(), supported: [.health,.downloadFile], hostName: "Bridge schema fixture")
+            try await store.publish(availability)
+            _ = try await store.claim(health.requestID, availability: availability, key: key)
+            try await store.complete(.init(requestID: health.requestID, route: route, bridgeID: bridge,
+                 state: .succeeded, httpStatus: 200, response: Data("fixture health".utf8), completed: Date()), key: key)
+            guard let reply = try await store.result(for: BridgeTicket(health), key: key),
+                  reply.response == Data("fixture health".utf8) else { throw BridgeCloudError.invalidRecord }
+            try await store.acknowledge(BridgeTicket(health), key: key)
+            let file = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .downloadFile,
+                                             payload: .init(download: .init(source: .global, id: "synthetic")))
+            track(file)
+            try await store.enqueue(file, key: key)
+            _ = try await store.claim(file.requestID, availability: availability, key: key)
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                   attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let source = folder.appendingPathComponent("plain")
+            let encrypted = folder.appendingPathComponent("sealed")
+            let destination = folder.appendingPathComponent("recovered")
+            let fixture = Data("synthetic CloudKit asset".utf8)
+            try fixture.write(to: source)
+            var assetReply = BridgeReplyEnvelope(requestID: file.requestID, route: route, bridgeID: bridge,
+                        state: .succeeded, httpStatus: 200, response: nil, completed: Date())
+            let metadata = try BridgeFileCipher.encrypt(source: source, target: encrypted, key: key, binding: assetReply.binding)
+            assetReply.attachment = metadata
+            try await store.complete(assetReply, key: key, sealedAsset: encrypted)
+            try await store.fetchAttachment(BridgeTicket(file), receipt: metadata, key: key, destination: destination)
+            let recovered = try Data(contentsOf: destination)
+            guard recovered == fixture else { throw BridgeCloudError.invalidRecord }
+            try await store.acknowledge(BridgeTicket(file), key: key)
+            let retainedReceipts = BridgeRetention(receiptDays: .thirty, snapshotDays: .thirty, attachmentDays: .one)
+            let assetOnly = try await store.purge(availability, retention: retainedReceipts, now: Date().addingTimeInterval(2 * 86400))
+            guard assetOnly == 1,
+                  try await store.result(for: BridgeTicket(file), key: key)?.state == .succeeded else {
+                throw BridgeCloudError.invalidRecord
+            }
+            let missing = folder.appendingPathComponent("expired-asset")
+            do {
+                try await store.fetchAttachment(BridgeTicket(file), receipt: metadata, key: key, destination: missing)
+                throw BridgeCloudError.invalidTransition
+            } catch BridgeCloudError.invalidRecord { }
+            try await store.publish(.init(route: route, bridgeID: bridge, enabled: false, lastSeen: Date(), supported: []))
+            let found = try await store.discover(serverID: route.serverID)
+            guard found.contains(where: { $0.bridgeID == bridge && !$0.enabled }) else { throw BridgeCloudError.invalidRecord }
+            let count = try await store.purge(availability, retention: .init(), clearAcknowledged: true)
+            guard count == 3 else { throw BridgeCloudError.invalidRecord }
+            let otherCount = try await store.purge(otherAvailability, retention: .init(), clearAcknowledged: true)
+            guard otherCount == 1 else { throw BridgeCloudError.invalidRecord }
+            // Remove only the disabled, freshly created synthetic availability.
+            _ = try await container.privateCloudDatabase.deleteRecord(withID: fixtureID)
+            return "\(expected) CloudKit scoped queue, stale claim exclusion/recovery, expiry, encrypted asset, shared Keychain and exact cleanup passed."
+        } catch {
+            // These UUIDs were freshly and exclusively generated by this test.
+            // Never delete a production user's records on a failed fixture.
+            for id in fixtureRecords { _ = try? await container.privateCloudDatabase.deleteRecord(withID: id) }
+            throw error
+        }
+    }
+}
+#endif

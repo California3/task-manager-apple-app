@@ -53,8 +53,13 @@ import Network
             var resource = URLResourceValues()
             resource.isExcludedFromBackup = true
             try directory.setResourceValues(resource)
+            #if os(macOS)
+            let hostName = "task-manager-bridge"
+            #else
+            let hostName = "task-manager"
+            #endif
             let created = try TailscaleNode(config: TailscaleKit.Configuration(
-                hostName: "task-manager", path: directory.path, authKey: nil, controlURL: control, ephemeral: ephemeral
+                hostName: hostName, path: directory.path, authKey: nil, controlURL: control, ephemeral: ephemeral
             ), logger: nil)
             node = created
             let id = UUID()

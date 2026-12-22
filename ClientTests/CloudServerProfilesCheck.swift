@@ -7,6 +7,26 @@ import Foundation
         let variant = CloudServerProfile(address: direct.address, route: .socks5, proxy: proxy)
         precondition(direct.credentialScope != variant.credentialScope)
         precondition(direct.key == variant.key)
+        precondition(direct.resolvedServerUUID == variant.resolvedServerUUID)
+        var identified = direct
+        identified.serverUUID = UUID()
+        precondition(identified.credentialScope == direct.credentialScope)
+        precondition(identified.resolvedServerUUID == identified.serverUUID)
+        let identifiedBytes = try JSONEncoder().encode(identified)
+        let decodedIdentity = try JSONDecoder().decode(CloudServerProfile.self, from: identifiedBytes)
+        precondition(decodedIdentity.serverUUID == identified.serverUUID)
+        let grants = [direct.resolvedServerUUID.uuidString: direct.credentialScope]
+        precondition(CloudServerProfile.permitsHostGrant(direct, current: [direct], grants: grants,
+                                                        currentAccount: "fixture", grantAccount: "fixture"))
+        precondition(!CloudServerProfile.permitsHostGrant(direct, current: [variant], grants: grants,
+                                                         currentAccount: "fixture", grantAccount: "fixture"))
+        precondition(!CloudServerProfile.permitsHostGrant(direct, current: [identified], grants: grants,
+                                                         currentAccount: "fixture", grantAccount: "fixture"))
+        precondition(!CloudServerProfile.permitsHostGrant(direct, current: [], grants: grants,
+                                                         currentAccount: "fixture", grantAccount: "fixture"))
+        precondition(!CloudServerProfile.permitsHostGrant(direct, current: [direct], grants: grants,
+                                                         currentAccount: "new-account", grantAccount: "fixture"))
+
         let sample = CloudServerCredentialSet(token: "token-sentinel", proxyPassword: "proxy-sentinel",
                                               executorPassword: "lock-sentinel", gatewayToken: "gateway-sentinel")
         precondition(sample.forRoute(.direct) == CloudServerCredentialSet(token: "token-sentinel"))

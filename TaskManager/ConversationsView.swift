@@ -1665,6 +1665,8 @@ private struct TranscriptView: View {
     @State private var actionError: String?
     @State private var generation = 0
     @State private var liveConfirmed = false
+    @State private var bridgeRunningConfirmed = false
+    @State private var bridgePolling = false
     @State private var resuming = false
     @State private var serverStopped = false
     @State private var showsSessionDetails = false
@@ -1675,7 +1677,7 @@ private struct TranscriptView: View {
     @State private var selectedMemoryNote: SessionMemoryRoute?
     @State private var pendingTimelineDate: Date?
 
-    private var paused: Bool { !liveConfirmed && (conversation.running != true || serverStopped) }
+    private var paused: Bool { !(liveConfirmed || bridgeRunningConfirmed) && (conversation.running != true || serverStopped) }
 
     private var hasLiveAwaitingInput: Bool {
         guard liveConfirmed, !serverStopped, conversation.locked != true else { return false }
@@ -2092,7 +2094,7 @@ private struct TranscriptView: View {
         // Keep the existing composer/keyboard viewport and scroll anchor.
         // Text notices use their own glass backing independently of that layout.
         let showsLookup = history.loaded && navigation.target != nil && hasTranscriptContent
-        let hasFooterNotice = showsLookup || menuNotice != nil || actionError != nil || reconnecting
+        let hasFooterNotice = showsLookup || menuNotice != nil || actionError != nil || reconnecting || bridgePolling
         let glassOverlap: CGFloat = tabletopDivision == nil && !hasFooterNotice && !paused && supportsComposer
             && (canChooseMode || !usesDuoOuterToolbar) ? 48 : 0
         let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
@@ -2418,6 +2420,10 @@ private struct TranscriptView: View {
                     }
                     if let actionError {
                         WorkspaceStatusNotice(actionError, icon: "exclamationmark.circle")
+                    }
+                    if bridgePolling && !reconnecting {
+                        WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
+                                              identifier: "chat-bridge-sync")
                     }
                     if reconnecting {
                         WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
@@ -3497,6 +3503,8 @@ private struct TranscriptView: View {
         runnerRetry = nil
         streamBusy = nil
         streamReplyPhase = nil
+        bridgePolling = false
+        bridgeRunningConfirmed = false
         if !history.loaded { initialHistoryError = nil }
         if !history.loaded, navigation.target == nil, let readingAnchor {
             navigation.locate(.restore(readingAnchor))
@@ -3521,6 +3529,29 @@ private struct TranscriptView: View {
                 // Resume: read lifecycle state before opening any stream.
                 let state = try await api.sessionState(conversation.id, runner: runner)
                 try Task.checkCancellation()
+                if await api.currentRouteMode() == "bridged" {
+                    // Poll canonical history instead of opening or faking a
+                    // live SSE feed. Only an actual live direct stream can
+                    // expose pending permission/runner approval controls.
+                    bridgePolling = true
+                    liveConfirmed = false
+                    resetPermissions(); resetRunnerQuestions()
+                    guard !state.locked, state.running else {
+                        bridgeRunningConfirmed = false; serverStopped = true; resuming = false
+                        reconnecting = false
+                        if explicit { actionError = "Resume requires the normal server connection." }
+                        return
+                    }
+                    bridgeRunningConfirmed = true; serverStopped = false
+                    resuming = false; reconnecting = false; attempt = 0
+                    streamBusy = state.replying
+                    onReplyState(state.replying)
+                    try await refreshHistory()
+                    try await Task.sleep(for: .seconds(10))
+                    continue
+                }
+                bridgePolling = false
+                bridgeRunningConfirmed = false
                 guard !state.locked, state.running || explicit else {
                     if explicit { throw ChatFailure.resume }
                     liveConfirmed = false
@@ -3638,6 +3669,7 @@ private struct TranscriptView: View {
                 resetRunnerQuestions()
             } catch {
                 if Task.isCancelled { return }
+                bridgeRunningConfirmed = false
                 if explicit && resuming {
                     resuming = false
                     liveConfirmed = false

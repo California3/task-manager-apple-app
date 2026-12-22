@@ -489,8 +489,10 @@ struct PluginWebPage: View {
     @State private var manualAdminKey = ""
     @State private var adminUnlockError: String?
     @State private var unlockingAdmin = false
+    @State private var bridgeWebReady = false
     var body: some View {
         NavigationStack {
+            BridgeDirectOnlyGate(api: api, ready: $bridgeWebReady) {
             ZStack {
                 PluginWebContainer(route: route, api: api, loading: $loading, error: $error, outside: $outside, canvas: $canvas).id(reload)
                 if loading { ProgressView().controlSize(.large) }
@@ -500,8 +502,10 @@ struct PluginWebPage: View {
                     }.background(Color(uiColor: .systemBackground))
                 }
             }
+            }
             .modifier(FullPageWebViewport(canvas: canvas, title: route.title,
-                openConfiguration: route.configurationPluginID == nil ? nil : { showPluginConfiguration = true }))
+                openConfiguration: route.configurationPluginID == nil || (api.hasResourceRouter && !bridgeWebReady)
+                    ? nil : { showPluginConfiguration = true }))
             .navigationBarTitleDisplayMode(.inline)
             .fullScreenCover(isPresented: $showPluginConfiguration) {
                 if let id = route.configurationPluginID {
@@ -511,11 +515,15 @@ struct PluginWebPage: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
-                    if route.supportsAdminAuthentication {
+                    if route.supportsAdminAuthentication && (!api.hasResourceRouter || bridgeWebReady) {
                         Button("Admin Authentication", systemImage: "lock.shield") { showAdminUnlock = true }
                     }
                 }
-                ToolbarItem(placement: .primaryAction) { Button("Reload", systemImage: "arrow.clockwise") { refresh() } }
+                ToolbarItem(placement: .primaryAction) {
+                    if !api.hasResourceRouter || bridgeWebReady {
+                        Button("Reload", systemImage: "arrow.clockwise") { refresh() }
+                    }
+                }
             }
             .sheet(isPresented: $showAdminUnlock, onDismiss: { manualAdminKey = ""; adminUnlockError = nil }) {
                 NavigationStack {

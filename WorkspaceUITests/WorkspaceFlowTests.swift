@@ -520,6 +520,49 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testBridgeDiscoveryUsesExactSavedProfile() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_CLOUD_PROFILES"] = "1"
+        app.launchEnvironment["TM_UI_BRIDGE_FIXTURE"] = "1"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let sync = app.switches["server-icloud-sync"]
+        for _ in 0..<5 where !sync.isHittable { app.swipeUp() }
+        XCTAssertTrue(sync.waitForExistence(timeout: 10))
+        sync.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("1", in: sync)
+        let menu = app.buttons["Saved servers"]
+        for _ in 0..<5 where !menu.isHittable { app.swipeDown() }
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        menu.tap()
+        let profile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "cloud-fixture.invalid:7729")).firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        profile.tap()
+        let fallback = app.switches["server-bridge-fallback"]
+        for _ in 0..<8 where !fallback.isHittable { app.swipeUp() }
+        XCTAssertTrue(fallback.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Mac Bridge QA Fixture"].waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertTrue(app.descendants(matching: .any)["server-bridge-availability"].firstMatch.exists)
+        XCTAssertEqual(fallback.value as? String, "1")
+        capture("iCloud Bridge availability and fallback")
+        fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("0", in: fallback)
+        // Switching to another address must not retain this Bridge grant.
+        let address = app.textFields["Server URL"]
+        for _ in 0..<8 where !address.isHittable { app.swipeDown() }
+        address.tap()
+        if let previous = address.value as? String {
+            address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: previous.count))
+        }
+        address.typeText("https://different-fixture.invalid")
+        for _ in 0..<6 { app.swipeUp() }
+        XCTAssertFalse(app.switches["server-bridge-fallback"].exists)
+        #endif
+    }
+
+    @MainActor
     func testConnectionFormPreservesAddressAfterValidationError() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]

@@ -88,8 +88,10 @@ struct ArtifactWebView: View {
     @State private var loading = true
     @State private var attempt = 0
     @State private var canvas = UIColor.systemBackground
+    @State private var bridgeWebReady = false
 
     var body: some View {
+        BridgeDirectOnlyGate(api: api, ready: $bridgeWebReady) {
         Group {
             if let url = api.artifactViewerURL(session: sessionID, artifact: artifactID) {
                 ArtifactBrowser(url: url, proxy: api.scopedProxy,
@@ -118,6 +120,7 @@ struct ArtifactWebView: View {
             } else {
                 ContentUnavailableView("Artifact unavailable", systemImage: "doc")
             }
+        }
         }
         .modifier(FullPageWebViewport(canvas: canvas, title: title))
         .navigationBarTitleDisplayMode(.inline)
