@@ -600,10 +600,14 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(8)
         catalog_session = chats.get(query.get("sid", [""])[0])
         if path == ["claudes", "runner-models", "sdk"] or (catalog_session and path == ["claudes", "runner-models", catalog_session.runner]):
+            providers = [{"id": "test", "name": "Test", "models": [{"model": "orbit", "label": "Orbit"},
+                                                                    {"model": "harbor", "label": "Harbor"}]}]
+            if instance.endswith("00000000-0000-4000-8000-000000000196"):
+                providers.extend({"id": f"provider-{n}", "name": f"Provider {n}", "models": [
+                    {"model": f"fixture-{n}-{m:02}", "label": f"Catalog {n} Model {m:02}"}
+                    for m in range(1, 16)]} for n in range(1, 4))
             return self.reply(200, {"configured_default": "orbit", "default_source": "Fixture runner settings",
-                "default_group": "test", "supports_1m": path[-1] == "sdk", "providers": [
-                {"id": "test", "name": "Test", "models": [{"model": "orbit", "label": "Orbit"},
-                                                        {"model": "harbor", "label": "Harbor"}]}]})
+                "default_group": "test", "supports_1m": path[-1] == "sdk", "providers": providers})
         if len(path) < 2 or path[0] != "claudes" or path[1] not in chats:
             return self.reply(404, {})
         chat = chats[path[1]]

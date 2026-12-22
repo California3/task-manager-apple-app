@@ -529,6 +529,41 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testWideModelCatalogScrollKeepsRowsClearOfFixedHeader() throws {
+        let app = try openChat(landscape: true, fixture: "00000000-0000-4000-8000-000000000196")
+        let window = app.windows.firstMatch
+        guard window.frame.width >= 900 else { throw XCTSkip("Use a wide landscape simulator.") }
+        openControls(app)
+        app.buttons["session-model-picker"].firstMatch.tap()
+        let search = app.searchFields["model-browser-search"].firstMatch
+        let scope = app.segmentedControls["model-browser-scope"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 8))
+        let first = app.buttons["model-browser-choice-fixture-1-01"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 8))
+        let list = app.collectionViews.firstMatch
+        XCTAssertTrue(list.exists)
+        list.swipeUp(velocity: .slow)
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "model-browser-choice-fixture-"))
+        let visible = rows.allElementsBoundByIndex.filter { $0.isHittable && $0.frame.minY >= scope.frame.maxY + 8
+            && $0.frame.maxY <= window.frame.maxY - 8 }
+        XCTAssertGreaterThan(visible.count, 2, "The fixed search/scope header must leave a usable scrolling catalog.")
+        let headers = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "model-browser-provider-"))
+        for header in headers.allElementsBoundByIndex where header.isHittable {
+            for row in visible {
+                XCTAssertFalse(header.frame.intersects(row.frame), "A provider heading must not overlap the scrollable model label.")
+            }
+        }
+        capture("Long model catalog scrolled below fixed controls")
+        let candidate = try XCTUnwrap(visible.first)
+        let selectedName = candidate.label
+        candidate.tap()
+        let inspector = app.staticTexts["model-browser-inspector-title"].firstMatch
+        waitUntil("The visibly scrolled model can be selected.") { inspector.label == selectedName }
+        XCTAssertTrue(app.buttons["model-browser-use"].firstMatch.isHittable)
+        app.buttons["model-browser-close"].firstMatch.tap()
+    }
+
+    @MainActor
     func testControlActionsDisabledDuringReply() throws {
         let app = try openChat("working")
         openControls(app)

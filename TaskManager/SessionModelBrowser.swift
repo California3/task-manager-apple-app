@@ -164,6 +164,7 @@ struct SessionModelBrowser: View {
                 }
             }
             .listStyle(.plain)
+            .modifier(ModelCatalogScrollEdge())
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .refreshable { await refresh() }
@@ -184,7 +185,8 @@ struct SessionModelBrowser: View {
                        icon: searchTerm.isEmpty ? "star" : "magnifyingglass",
                        detail: searchTerm.isEmpty ? "Star a model in All Models to find it here." : "Search another name or switch to All Models.")
         } else {
-            Section("Favorites on this device") {
+            Section {
+                catalogSectionLabel("Favorites on this device")
                 ForEach(favoriteEntries, id: \.self) { id in
                     if let model = modelIndex[id] {
                         modelRow(model, favoriteCollection: true)
@@ -208,6 +210,7 @@ struct SessionModelBrowser: View {
 
     private var defaultSection: some View {
         Section {
+            catalogSectionLabel(runnerLabel)
             Button { select("") } label: {
                 choiceRow("Runner default", note: catalog.configuredDefault, chosen: !custom && choice.base.isEmpty,
                           applied: current?.base == "", icon: "sparkles", detail: defaultProvenance)
@@ -215,13 +218,16 @@ struct SessionModelBrowser: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("model-browser-default")
             .listRowBackground(Color.clear)
-        } header: {
-            Text(runnerLabel)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(nil)
-                .listRowBackground(palette.grouped)
         }
+    }
+
+    private func catalogSectionLabel(_ title: String) -> some View {
+        Text(title)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
+            .listRowBackground(palette.grouped)
+            .listRowSeparator(.hidden)
     }
 
     private var defaultProvenance: String? {
@@ -232,10 +238,6 @@ struct SessionModelBrowser: View {
     private func provider(_ group: SessionModelCatalog.Group) -> some View {
         let expanded = searchTerm.isEmpty ? !closedGroups.contains(group.id) : true
         return Section {
-            if expanded {
-                ForEach(group.models) { model in modelRow(model) }
-            }
-        } header: {
             Button {
                 if !closedGroups.insert(group.id).inserted { closedGroups.remove(group.id) }
             } label: {
@@ -259,8 +261,12 @@ struct SessionModelBrowser: View {
             .disabled(!searchTerm.isEmpty)
             .accessibilityAddTraits(.isHeader)
             .accessibilityValue(searchTerm.isEmpty ? (expanded ? "Expanded" : "Collapsed") : "")
-            .textCase(nil)
+            .accessibilityIdentifier("model-browser-provider-" + group.id)
             .listRowBackground(palette.grouped)
+            .listRowSeparator(.hidden)
+            if expanded {
+                ForEach(group.models) { model in modelRow(model) }
+            }
         }
     }
 
@@ -327,6 +333,7 @@ struct SessionModelBrowser: View {
 
     private var customSection: some View {
         Section {
+            catalogSectionLabel("Advanced")
             Button {
                 custom = true
                 editingCustom = true
@@ -347,8 +354,6 @@ struct SessionModelBrowser: View {
                         .listRowBackground(Color.clear)
                 }
             }
-        } header: {
-            Text("Advanced").textCase(nil)
         } footer: {
             if custom { Text("Custom IDs are not validated by the catalog.") }
         }
@@ -558,6 +563,21 @@ struct SessionModelBrowser: View {
             }
         } catch {
             if !Task.isCancelled { refreshFailed = true }
+        }
+    }
+}
+
+
+// Search and the segmented control already occupy a dedicated, non-scrolling
+// header. The system top-edge effect can extend far into the catalog on wide
+// windows, blurring real rows even though they are below the fixed header.
+// Keep the native List and controls; remove only its redundant top-edge effect.
+private struct ModelCatalogScrollEdge: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            content
         }
     }
 }
