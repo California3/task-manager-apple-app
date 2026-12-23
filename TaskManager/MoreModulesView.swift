@@ -3,6 +3,7 @@ import SwiftUI
 struct MoreModulesView: View {
     let api: TaskManagerAPI
     @Binding var usesReadingSurface: Bool
+    @Binding var requestedNotification: WorkspaceNotification?
     let openSettings: () -> Void
     @State private var search = ""
     @State private var selectedModule: Module?
@@ -147,6 +148,9 @@ struct MoreModulesView: View {
                 }
             }
         }
+        .onChange(of: requestedNotification?.id, initial: true) { _, id in
+            if id != nil { selectedModule = .notifications }
+        }
         .onChange(of: selectedModule.map(moduleSurfaceIsReading) ?? false, initial: true) { _, reading in
             usesReadingSurface = reading
         }
@@ -168,7 +172,7 @@ struct MoreModulesView: View {
         case .plugins: return AnyView(NativePluginsView(api: api))
         case .settings: return AnyView(NativeWorkspaceSettingsView(api: api))
         case .updates: return AnyView(NativeUpdatesView(api: api))
-        case .notifications: return AnyView(NativeNotificationsView(api: api))
+        case .notifications: return AnyView(NativeNotificationsView(api: api, requestedNotification: $requestedNotification))
         case .systemStatus: return AnyView(NativeSystemStatusView(api: api))
         }
     }

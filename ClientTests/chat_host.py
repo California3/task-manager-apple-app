@@ -194,6 +194,21 @@ class Chat:
             self.used = 50
             self.frames.extend([{"type": "sdk_busy", "busy": True}, {"type": "sdk_busy", "busy": False}])
             self.condition.notify_all()
+        elif text == "fixture history-only echo":
+            # Reply arrives over SSE before the user is visible in history.
+            # The user event is never emitted on SSE, even after it persists.
+            user = self.turn("user", text)
+            reply = self.turn("assistant", "First reply arrived before user echo")
+            self.turns.append(reply)
+            self.frames.extend([{"type": "jsonl", "events": [reply]},
+                                {"type": "sdk_busy", "busy": False}, {"type": "sdk_turn_done"}])
+            self.condition.notify_all()
+            def persist_user():
+                time.sleep(6)
+                with self.condition:
+                    self.turns.insert(self.turns.index(reply), user)
+                    self.condition.notify_all()
+            threading.Thread(target=persist_user, daemon=True).start()
         elif self.script == "echo":
             threading.Thread(target=self._scripted_echo, args=(text,), daemon=True).start()
         elif self.script == "drop":
@@ -439,12 +454,29 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("hours") != ["12"]:
                 return self.reply(400, {})
             ts = time.time()
-            return self.reply(200, {"events": [
-                {"id": 41, "ts": ts - 600, "event": "completed", "heading": "Earlier fixture notice",
+            with self.server.store_lock:
+                if not hasattr(self.server, "notice_baselines"):
+                    self.server.notice_baselines = {}
+                baseline = self.server.notice_baselines.setdefault(instance, ts)
+            events = [
+                {"id": 41, "ts": baseline - 600, "event": "completed", "heading": "Earlier fixture notice",
                  "body": "Older event", "bark": 0, "webhook": 0},
-                {"id": 42, "ts": ts - 30, "event": "attention", "heading": "Question is waiting",
+                {"id": 42, "ts": baseline - 30, "event": "attention", "heading": "Question is waiting",
                  "body": "Fixture notification details", "bark": 1, "webhook": 2},
-            ]})
+            ]
+            if instance.endswith("-000000000115"):
+                with self.server.store_lock:
+                    if not hasattr(self.server, "notice_arrivals"):
+                        self.server.notice_arrivals = {}
+                    chat = self.server.instances[instance].get("sample")
+                    if chat and chat.stream_requests > 0:
+                        self.server.notice_arrivals.setdefault(instance, ts + 2)
+                    arrival = self.server.notice_arrivals.get(instance)
+                if arrival is not None and ts >= arrival:
+                    events.append({"id": 43, "ts": arrival, "event": "attention",
+                                   "heading": "New foreground notification", "body": "Banner fixture body",
+                                   "bark": 0, "webhook": 0})
+            return self.reply(200, {"events": events})
         if path == ["health"]:
             return self.reply(200, {"ok": True, "known_statuses": []})
         if path == ["skills"]:

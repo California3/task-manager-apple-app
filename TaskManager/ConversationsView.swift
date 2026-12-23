@@ -1664,6 +1664,7 @@ private struct TranscriptView: View {
     @State private var viewportRevision = 0
     @State private var lastAnchoredViewport: TailViewport?
     @State private var finishedPreview: UUID?
+    @State private var receiptRefreshRevision = 0
     @State private var historyIdle = true
     @State private var historyAtTop = false
     @State private var bufferedOlder: (cursor: String, page: ChatPage)?
@@ -2004,7 +2005,7 @@ private struct TranscriptView: View {
     }
 
     private var transcriptRows: TranscriptRows {
-        TranscriptRows(turns: history.turns, preview: livePreview.isEmpty ? nil :
+        TranscriptRows(turns: history.presentedTurns, preview: livePreview.isEmpty ? nil :
             ChatEvent(id: livePreviewID, uuid: nil, timestamp: "", role: "assistant",
                       text: livePreview.text, model: livePreview.model ?? conversation.model),
                        settledIDs: settledPreviewIDs)
@@ -2291,10 +2292,7 @@ private struct TranscriptView: View {
                     .padding(.horizontal, 16)
                     .accessibilityIdentifier("chat-viewport-recovery-notice")
                 } else if waitingForInitialHistory && initialProgressVisible {
-                    ProgressView("Loading conversation")
-                        .font(.footnote)
-                        .accessibilityIdentifier("chat-initial-progress")
-                        .allowsHitTesting(false)
+                    ChatHistorySkeleton(wide: wideWorkspace, bottomClearance: glassOverlap)
                 } else if history.loaded && !hasTranscriptContent, let target = navigation.target {
                     VStack(spacing: 10) {
                         ProgressView(lookupTitle(target))
@@ -2885,6 +2883,20 @@ private struct TranscriptView: View {
         }
         .task(id: finishedPreview) {
             if finishedPreview != nil { await reconcilePreview() }
+        }
+        .task(id: [receiptRefreshRevision, scenePhase == .active ? 1 : 0]) {
+            guard receiptRefreshRevision > 0, scenePhase == .active else { return }
+            // A successful send may have no SSE user event at all. Read back
+            // authoritative history regardless of stream readiness, without
+            // blocking the composer or resending the POST.
+            for delay in [0, 600, 1_400, 3_000, 6_000] {
+                if delay > 0 {
+                    do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+                }
+                guard !Task.isCancelled else { return }
+                try? await refreshHistory()
+                if delay >= 600 && !history.hasAcceptedEcho { return }
+            }
         }
         .task(id: streamBusy == true) { await refreshComposerArtifacts() }
         .task(id: [scenePhase == .active, paused, streamBusy == true,
@@ -3807,7 +3819,7 @@ private struct TranscriptView: View {
                     case "sdk_turn_done":
                         if runnerQuestionStreamOwner == runnerOwner { runnerQuestions.removeAll() }
                         runnerRetry = nil
-                        finishedPreview = livePreview.isEmpty ? nil : UUID()
+                        finishedPreview = UUID()
                     case "exit":
                         runnerRetry = nil
                         streamBusy = nil
@@ -3852,7 +3864,10 @@ private struct TranscriptView: View {
     /// turn. Never hide preview text just because a timer or status expired.
     @MainActor private func reconcilePreview() async {
         let snapshot = livePreview.text
-        guard !snapshot.isEmpty else { return }
+        if snapshot.isEmpty {
+            try? await refreshHistory()
+            return
+        }
         for delay in [350, 850, 1_600] {
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
             guard !Task.isCancelled, livePreview.text == snapshot else { return }
@@ -4027,9 +4042,10 @@ private struct TranscriptView: View {
             try await api.send(text, to: conversation.id)
             uncertainOutgoing.remove(clientID)
             actionError = nil
-            // The POST can succeed before any streams have attached; fetch
-            // its canonical receipt without waiting for the first SSE frame.
-            if !liveConfirmed { try? await refreshHistory() }
+            history.markAccepted(clientID)
+            // Acknowledged is not the same as canonical, but must no longer
+            // show Sending. Reconciliation is read-only and asynchronous.
+            receiptRefreshRevision += 1
         } catch {
             if TaskManagerAPI.sendResultIsUncertain(error) {
                 // A timed-out response can conceal a successful POST. First

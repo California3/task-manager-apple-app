@@ -1,19 +1,5 @@
 import SwiftUI
 
-struct WorkspaceNotification: Decodable, Identifiable {
-    let id: Int
-    let ts: Double
-    let event: String
-    let heading: String
-    let body: String?
-    let bark: Int?
-    let webhook: Int?
-
-    var date: Date { Date(timeIntervalSince1970: ts) }
-    var title: String { heading.isEmpty ? "Untitled notification" : heading }
-    var kind: String { event.replacingOccurrences(of: "_", with: " ").capitalized }
-}
-
 extension TaskManagerAPI {
     func notificationHistory() async throws -> [WorkspaceNotification] {
         struct Reply: Decodable { let events: [WorkspaceNotification] }
@@ -25,7 +11,10 @@ extension TaskManagerAPI {
 
 struct NativeNotificationsView: View {
     let api: TaskManagerAPI
+    @Binding var requestedNotification: WorkspaceNotification?
     @Environment(\.workspacePanePalette) private var palette
+    @State private var launchNotice: WorkspaceNotification?
+    @State private var compactDetail: WorkspaceNotification?
     @State private var notifications: [WorkspaceNotification]?
     @State private var failed = false
     @State private var selectedID: Int?
@@ -57,14 +46,22 @@ struct NativeNotificationsView: View {
 
     private var isFiltered: Bool { eventFilter != nil || channelFilter != .all }
 
+    private var visibleNotifications: [WorkspaceNotification]? {
+        guard let launchNotice else { return notifications }
+        let rows = notifications ?? []
+        guard !rows.contains(where: { $0.id == launchNotice.id }) else { return rows }
+        return ([launchNotice] + rows).sorted { ($0.ts, $0.id) > ($1.ts, $1.id) }
+    }
+
     private var filtered: [WorkspaceNotification] {
-        (notifications ?? []).filter {
+        (visibleNotifications ?? []).filter {
             (eventFilter == nil || $0.event == eventFilter) && channelFilter.matches($0)
         }
     }
 
     var body: some View {
         ModuleSplitViewport { layout in
+            Group {
             if layout.split {
                 layout.columns(detailCanvas: palette.grouped) {
                     history(split: true)
@@ -88,6 +85,22 @@ struct NativeNotificationsView: View {
                 }
             } else {
                 history(split: false)
+                    .navigationDestination(item: $compactDetail) { item in
+                        detail(item, embedded: false)
+                    }
+            }
+            }
+            .onChange(of: requestedNotification?.id, initial: true) { _, _ in
+                guard let notice = requestedNotification else { return }
+                // The notification may be newer than the history view's last
+                // fetch. Its authenticated banner snapshot is enough to open
+                // the actual detail immediately, before the list refreshes.
+                launchNotice = notice
+                eventFilter = nil
+                channelFilter = .all
+                selectedID = notice.id
+                if !layout.split { compactDetail = notice }
+                requestedNotification = nil
             }
         }
         .workspacePaneCanvas(palette.grouped)
@@ -113,7 +126,7 @@ struct NativeNotificationsView: View {
     }
 
     @ViewBuilder private func history(split: Bool) -> some View {
-        if let notifications {
+        if let notifications = visibleNotifications {
             List {
                 if failed {
                     Label("Couldn’t refresh. Showing previous notifications.", systemImage: "exclamationmark.circle")
@@ -156,8 +169,19 @@ struct NativeNotificationsView: View {
                                 .accessibilityIdentifier("notification-\(item.id)")
                                 .workspaceSplitDirectoryRow()
                             } else {
-                                NavigationLink { detail(item, embedded: false) } label: { notificationRow(item) }
-                                    .accessibilityIdentifier("notification-\(item.id)")
+                                Button { compactDetail = item } label: {
+                                    HStack {
+                                        notificationRow(item)
+                                        Spacer(minLength: 8)
+                                        Image(systemName: "chevron.forward")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                            .accessibilityHidden(true)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("notification-\(item.id)")
                             }
                         }
                     } header: {
@@ -267,6 +291,10 @@ struct NativeNotificationsView: View {
             let result = try await api.notificationHistory()
             guard !Task.isCancelled else { return }
             notifications = result
+            if let launchNotice, result.contains(where: { $0.id == launchNotice.id }) ||
+                launchNotice.date.timeIntervalSinceNow < -43_200 {
+                self.launchNotice = nil
+            }
             failed = false
         } catch {
             guard !Task.isCancelled else { return }

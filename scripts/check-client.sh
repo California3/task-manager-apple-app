@@ -24,6 +24,8 @@ fi
 "$work/check-admin-settings"
 "$work/check-update-catalog"
 "$compiler" "${args[@]}" TaskManager/TaskTranscriptCard.swift ClientTests/TranscriptCards.swift -o "$work/check-transcript-cards"
+"$compiler" "${args[@]}" TaskManager/WorkspaceNotification.swift ClientTests/NotificationArrivals.swift -o "$work/check-notification-arrivals"
+"$work/check-notification-arrivals"
 "$work/check-transcript-cards"
 "$compiler" "${args[@]}" TaskManager/AskUserQuestionCard.swift TaskManager/RunnerQuestionCard.swift ClientTests/AskUserQuestion.swift -o "$work/check-agent-question"
 "$work/check-agent-question"

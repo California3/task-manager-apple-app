@@ -88,6 +88,7 @@ private struct AppWindow: View {
     @State private var chatsUsesGroupedSurface = false
     @State private var wikiUsesGroupedSurface = false
     @State private var moreUsesReadingSurface = false
+    @State private var requestedNotification: WorkspaceNotification?
     @Environment(\.colorScheme) private var colorScheme
 
     private var wideViewport: Bool {
@@ -127,6 +128,10 @@ private struct AppWindow: View {
                                 surface.ignoresSafeArea(.container)
                             }
                         }
+                        .modifier(WorkspaceLiveNotificationBanner(api: api, enabled: !showingSettings) { item in
+                            requestedNotification = item
+                            selectedTab = .more
+                        })
                         .modifier(InternalPluginLinkRouter(api: api))
                     } else {
                         WorkspaceView(api: nil) { showingSettings = true }
@@ -304,6 +309,7 @@ private struct AppWindow: View {
     @MainActor private func detachTailnetServer(message: String) {
         api?.transport.invalidateAndCancel()
         api = nil
+        requestedNotification = nil
         restoringTailnet = false
         restoreMessage = message
     }
@@ -377,7 +383,7 @@ private struct AppWindow: View {
         case .tasks:
             WorkspaceView(api: api, kind: .tasks) { showingSettings = true }
         case .more:
-            MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface) { showingSettings = true }
+            MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface, requestedNotification: $requestedNotification) { showingSettings = true }
         }
     }
 
@@ -397,6 +403,7 @@ private struct AppWindow: View {
             savedDemo = false
             showingDemo = false
             api = client
+            requestedNotification = nil
             workspaceID = UUID()
         } onDemo: {
             if activeRoute != .direct { api?.transport.invalidateAndCancel() }
@@ -407,6 +414,7 @@ private struct AppWindow: View {
             savedDemo = true
             showingDemo = true
             api = nil
+            requestedNotification = nil
             workspaceID = UUID()
         }
     }

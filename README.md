@@ -158,3 +158,18 @@ Diagnostics category. No diagnostic log is uploaded by the Bridge.
   original text. Existing specialized cards take precedence. Malformed, huge
   or over-deep envelopes and ordinary code examples keep the original prose
   path. No XML entities, HTML or script execution.
+
+### Apple Build 114: chat receipt order and foreground notifications
+- Successful message POST acknowledges the local bubble immediately; the
+  transcript retains the send position until the matching canonical user
+  event arrives. Read-only catch-up runs even when SSE is connected, and
+  overlapping authoritative history repairs a delayed user's row order
+  without duplication or resending.
+- A first-load chat skeleton replaces the spinner after the existing brief
+  anti-flicker delay. Existing cached or real content, empty conversations,
+  and errors retain their own presentation.
+- New server Notifications appear as a native foreground top banner, silent
+  on the initial history baseline; tap to open the exact event, dismiss or
+  let it expire. The existing authenticated read is polled every five
+  seconds on a direct route (Bridge reads less frequently). No OS push
+  permission is requested.

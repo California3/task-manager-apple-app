@@ -1462,6 +1462,95 @@ final class WorkspaceFlowTests: XCTestCase {
         capture("Single row per turn after the formal message")
     }
 
+    @MainActor
+    func testAcknowledgedUserEchoPrecedesReplyWhenSSEOmitsUser() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000116"
+        let app = try openChat(fixture: fixture)
+        let composer = app.textViews["chat-composer"]
+        let first = "fixture history-only echo"
+        composer.tap()
+        composer.typeText(first)
+        let send = app.buttons["chat-send"]
+        let firstRows = chatRows(app, containing: first).matching(NSPredicate(format: "label BEGINSWITH %@", "You,"))
+        waitUntil("First send is ready above the keyboard.") {
+            composer.value as? String == first && send.isEnabled && send.isHittable
+                && (!app.keyboards.firstMatch.exists || send.frame.maxY <= app.keyboards.firstMatch.frame.minY)
+        }
+        send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        // Simulator keyboard layout can consume a tap. Retry only if the
+        // untouched draft and absent optimistic row prove it never sent.
+        if !firstRows.firstMatch.waitForExistence(timeout: 3), composer.value as? String == first,
+           send.isEnabled, send.isHittable {
+            send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        let firstReply = chatRows(app, containing: "First reply arrived before user echo").firstMatch
+        XCTAssertTrue(firstReply.waitForExistence(timeout: 10))
+        XCTAssertTrue(firstRows.firstMatch.waitForExistence(timeout: 3))
+        XCTAssertEqual(firstRows.count, 1)
+        XCTAssertFalse(app.staticTexts["Sending"].exists, "Successful POST must not keep Showing Sending")
+        XCTAssertLessThan(firstRows.firstMatch.frame.minY, firstReply.frame.minY,
+                          "First user row must precede first reply even without the SSE user event")
+        waitUntil("History must replace, rather than append, the acknowledged user echo.") {
+            firstRows.count == 1 && !firstRows.firstMatch.identifier.contains("local-")
+        }
+        XCTAssertLessThan(firstRows.firstMatch.frame.minY, firstReply.frame.minY)
+        composer.tap()
+        composer.typeText("Next prompt")
+        let secondRows = chatRows(app, containing: "Next prompt").matching(NSPredicate(format: "label BEGINSWITH %@", "You,"))
+        waitUntil("Next turn is ready to send after receipt merge.") {
+            composer.value as? String == "Next prompt" && send.isEnabled && send.isHittable
+                && (!app.keyboards.firstMatch.exists || send.frame.maxY <= app.keyboards.firstMatch.frame.minY)
+        }
+        send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        if !secondRows.firstMatch.waitForExistence(timeout: 3), composer.value as? String == "Next prompt",
+           send.isEnabled, send.isHittable {
+            send.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
+        let secondReply = chatRows(app, containing: "Received Next prompt").firstMatch
+        XCTAssertTrue(secondReply.waitForExistence(timeout: 12))
+        XCTAssertLessThan(firstReply.frame.minY, secondReply.frame.minY)
+        XCTAssertEqual(firstRows.count, 1)
+        XCTAssertFalse(app.staticTexts["Sending"].exists)
+        capture("History-only user receipt in original position")
+    }
+
+    @MainActor
+    func testForegroundNotificationBannerOpensExactDetail() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000115"
+        let app = try openChat(fixture: fixture)
+        let banner = app.descendants(matching: .any).matching(identifier: "workspace-notification-banner").firstMatch
+        XCTAssertFalse(banner.exists, "Historical notifications must establish a silent baseline")
+        XCTAssertTrue(banner.waitForExistence(timeout: 22), "New notification should arrive automatically in Chats")
+        let open = app.buttons["workspace-notification-open"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 3))
+        XCTAssertTrue(open.label.contains("New foreground notification"))
+        capture("New notification in Chats")
+        open.tap()
+        let detail = app.descendants(matching: .any).matching(identifier: "notification-detail-body").firstMatch
+        XCTAssertTrue(detail.waitForExistence(timeout: 10))
+        XCTAssertTrue(detail.label.contains("Banner fixture body"), "Banner opens its own event, not the first history row")
+        XCTAssertTrue(banner.waitForNonExistence(timeout: 3))
+        capture("Notification detail from banner")
+    }
+
+    @MainActor
+    func testInitialChatSkeletonRetiresWhenHistoryArrives() throws {
+        let app = try openChat(fixture: "00000000-0000-4000-8000-000000000001", needsLive: false)
+        let skeleton = app.descendants(matching: .any).matching(identifier: "chat-initial-progress").firstMatch
+        let history = app.scrollViews["chat-history"]
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(skeleton.waitForExistence(timeout: 6))
+        XCTAssertTrue(editor.exists && history.exists)
+        XCTAssertGreaterThan(skeleton.frame.width, 160, "Not a small spinner: skeleton should occupy the transcript")
+        XCTAssertGreaterThan(skeleton.frame.height, 90)
+        XCTAssertLessThan(skeleton.frame.minY, editor.frame.minY)
+        XCTAssertFalse(app.staticTexts["No messages yet"].exists)
+        capture("Native chat loading skeleton")
+        XCTAssertTrue(chatRows(app, containing: "Ready for a message").firstMatch.waitForExistence(timeout: 15))
+        XCTAssertTrue(skeleton.waitForNonExistence(timeout: 4))
+        capture("Chat history replaces skeleton")
+    }
+
     /// 原会话内看见部分回复 (latency-echo deltas → preview → retire).
     @MainActor
     func testStreamPreviewAppearsAndRetiresOnFormalReply() throws {

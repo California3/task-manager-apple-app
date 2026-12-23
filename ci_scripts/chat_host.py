@@ -194,6 +194,21 @@ class Chat:
             self.used = 50
             self.frames.extend([{"type": "sdk_busy", "busy": True}, {"type": "sdk_busy", "busy": False}])
             self.condition.notify_all()
+        elif text == "fixture history-only echo":
+            # Reply arrives over SSE before the user is visible in history.
+            # The user event is never emitted on SSE, even after it persists.
+            user = self.turn("user", text)
+            reply = self.turn("assistant", "First reply arrived before user echo")
+            self.turns.append(reply)
+            self.frames.extend([{"type": "jsonl", "events": [reply]},
+                                {"type": "sdk_busy", "busy": False}, {"type": "sdk_turn_done"}])
+            self.condition.notify_all()
+            def persist_user():
+                time.sleep(6)
+                with self.condition:
+                    self.turns.insert(self.turns.index(reply), user)
+                    self.condition.notify_all()
+            threading.Thread(target=persist_user, daemon=True).start()
         elif self.script == "echo":
             threading.Thread(target=self._scripted_echo, args=(text,), daemon=True).start()
         elif self.script == "drop":
@@ -271,7 +286,7 @@ CHAT_PHOTO_FIXTURE = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x18\x00\x
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        if self.path.startswith("/qa-artifact/") or "000000000113/" in self.path:
+        if self.path.startswith("/qa-artifact/") or any(suffix in self.path for suffix in ("000000000113/", "000000000115/", "000000000116/")):
             print(fmt % args, flush=True)
 
     def reply(self, status, payload):
@@ -606,12 +621,29 @@ document.querySelector('#write').onclick=async()=>{
             if query.get("hours") != ["12"]:
                 return self.reply(400, {})
             ts = time.time()
-            return self.reply(200, {"events": [
-                {"id": 41, "ts": ts - 600, "event": "completed", "heading": "Earlier fixture notice",
+            with self.server.store_lock:
+                if not hasattr(self.server, "notice_baselines"):
+                    self.server.notice_baselines = {}
+                baseline = self.server.notice_baselines.setdefault(instance, ts)
+            events = [
+                {"id": 41, "ts": baseline - 600, "event": "completed", "heading": "Earlier fixture notice",
                  "body": "Older event", "bark": 0, "webhook": 0},
-                {"id": 42, "ts": ts - 30, "event": "attention", "heading": "Question is waiting",
+                {"id": 42, "ts": baseline - 30, "event": "attention", "heading": "Question is waiting",
                  "body": "Fixture notification details", "bark": 1, "webhook": 2},
-            ]})
+            ]
+            if instance.endswith("-000000000115"):
+                with self.server.store_lock:
+                    if not hasattr(self.server, "notice_arrivals"):
+                        self.server.notice_arrivals = {}
+                    chat = self.server.instances[instance].get("sample")
+                    if chat and chat.stream_requests > 0:
+                        self.server.notice_arrivals.setdefault(instance, ts + 2)
+                    arrival = self.server.notice_arrivals.get(instance)
+                if arrival is not None and ts >= arrival:
+                    events.append({"id": 43, "ts": arrival, "event": "attention",
+                                   "heading": "New foreground notification", "body": "Banner fixture body",
+                                   "bark": 0, "webhook": 0})
+            return self.reply(200, {"events": events})
         if path == ["health"]:
             return self.reply(200, {"ok": True, "known_statuses": []})
         if path == ["skills"]:

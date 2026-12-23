@@ -305,6 +305,8 @@ struct ChatRetryPresentation: Equatable {
 enum DeliveryState: Equatable {
     case canonical
     case sending
+    // The server acknowledged POST; canonical history may still lag. Never retry.
+    case accepted
     case failed(String?)
 }
 
@@ -459,7 +461,7 @@ struct ChatEvent: Decodable, Identifiable, Equatable {
 
     /// Optimistic user bubble shown before the server echoes the turn back.
     static func pendingEcho(_ text: String, clientID: String) -> ChatEvent {
-        ChatEvent(id: "local-" + clientID, uuid: nil, timestamp: "", role: "user",
+        ChatEvent(id: "local-" + clientID, uuid: nil, timestamp: Date().ISO8601Format(), role: "user",
                   text: text, delivery: .sending, clientID: clientID)
     }
 
@@ -680,6 +682,8 @@ struct TranscriptNavigation {
 struct ConversationHistory {
     private(set) var turns: [ChatEvent] = []
     private var indices: [String: Int] = [:]
+    private struct SendAnchor { var previousID: String? }
+    private var sendAnchors: [String: SendAnchor] = [:]
     private(set) var toolResults: [String: ChatToolResult] = [:]
     private(set) var before: String?
     private(set) var loaded = false
@@ -697,7 +701,11 @@ struct ConversationHistory {
                 continue
             }
             if turns.last?.isLocalEcho == true, event.role == "user", let local = firstLocal(matching: event.trimmedText) {
-                turns.remove(at: local)
+                let echo = turns.remove(at: local)
+                if let clientID = echo.clientID { sendAnchors.removeValue(forKey: clientID) }
+                for key in Array(sendAnchors.keys) where sendAnchors[key]?.previousID == echo.id {
+                    sendAnchors[key]?.previousID = event.id
+                }
                 reindex()
             }
             let boundary = canonicalEnd
@@ -710,15 +718,64 @@ struct ConversationHistory {
             }
             added.append(event)
         }
+        // A live feed can deliver the assistant before its user event. A
+        // complete history page (or batch) defines their true relative order.
+        // Repair inversions, including events already known from SSE.
+        var following: String?
+        for event in events.reversed() where event.visible && event.delivery == .canonical {
+            guard let index = indices[event.id] else { continue }
+            if let following, let next = indices[following], index > next {
+                let row = turns.remove(at: index)
+                turns.insert(row, at: next)
+                reindex()
+            }
+            following = event.id
+        }
         return added
     }
+
+    /// Render optimistic and acknowledged rows at their original send position,
+    /// not after a reply that happened to arrive first. Failed sends stay at
+    /// the end for recovery; canonical storage retains server ordering.
+    var presentedTurns: [ChatEvent] {
+        guard canonicalEnd < turns.count else { return turns }
+        var result = Array(turns[..<canonicalEnd])
+        var failures: [ChatEvent] = []
+        for echo in turns[canonicalEnd...] {
+            if case .failed = echo.delivery { failures.append(echo); continue }
+            let anchor = echo.clientID.flatMap { sendAnchors[$0]?.previousID }
+            if let anchor, let index = result.firstIndex(where: { $0.id == anchor }) {
+                result.insert(echo, at: index + 1)
+            } else if let sent = echo.messageDate, let index = result.lastIndex(where: {
+                $0.messageDate.map { $0 <= sent } == true
+            }) {
+                result.insert(echo, at: index + 1)
+            } else {
+                result.insert(echo, at: 0)
+            }
+        }
+        return result + failures
+    }
+
+    var hasAcceptedEcho: Bool { turns[canonicalEnd...].contains { $0.delivery == .accepted } }
 
     /// Optimistic echo for a send that is still in flight.
     mutating func appendPending(_ text: String, clientID: String) {
         let event = ChatEvent.pendingEcho(text, clientID: clientID)
         guard indices[event.id] == nil else { return }
+        sendAnchors[clientID] = SendAnchor(previousID: presentedTurns.last(where: {
+            if case .failed = $0.delivery { return false }
+            return true
+        })?.id)
         indices[event.id] = turns.endIndex
         turns.append(event)
+    }
+
+    /// The POST itself is a delivery acknowledgement, even if the user event
+    /// was missed by SSE. Keep its row until authoritative history replaces it.
+    mutating func markAccepted(_ clientID: String) {
+        guard let index = turns.firstIndex(where: { $0.clientID == clientID && $0.delivery == .sending }) else { return }
+        turns[index].delivery = .accepted
     }
 
     /// Flip a still-sending echo to a retryable failed row.
@@ -731,7 +788,8 @@ struct ConversationHistory {
     /// Put a failed (or stale sending) echo back into the in-flight state for a retry.
     mutating func markSending(_ clientID: String) {
         guard let index = turns.firstIndex(where: { $0.clientID == clientID }) else { return }
-        if case .canonical = turns[index].delivery { return }
+        guard case .failed = turns[index].delivery else { return }
+        sendAnchors[clientID] = SendAnchor(previousID: turns[..<canonicalEnd].last?.id)
         turns[index].delivery = .sending
     }
 
@@ -752,7 +810,12 @@ struct ConversationHistory {
     /// Drop a local echo (retry was abandoned and the text is back in the composer).
     mutating func removeLocal(_ clientID: String) {
         guard let index = turns.firstIndex(where: { $0.clientID == clientID && $0.isLocalEcho }) else { return }
+        guard turns[index].delivery != .accepted else { return }
         let removed = turns.remove(at: index)
+        let previous = sendAnchors.removeValue(forKey: clientID)?.previousID
+        for key in Array(sendAnchors.keys) where sendAnchors[key]?.previousID == removed.id {
+            sendAnchors[key]?.previousID = previous
+        }
         indices.removeValue(forKey: removed.id)
         reindex()
     }

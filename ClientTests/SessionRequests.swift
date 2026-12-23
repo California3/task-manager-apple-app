@@ -887,6 +887,36 @@ extension SessionRequests {
         try check(history.turns.map(\.id) == ["base", "uM1", "aM1", "uM2", "aM2"],
                   "catch-up claims every pending in server order")
 
+        // Missing SSE user receipt: the acknowledged first user message stays
+        // at its send position while the assistant and later turns arrive.
+        history = ConversationHistory()
+        history.receiveLatest(ChatPage(messages: [], hasMore: false, oldestTs: nil))
+        history.appendPending("你好", clientID: "first")
+        history.append([try event("answer1", "assistant", "你好！")])
+        history.markAccepted("first")
+        try check(history.hasAcceptedEcho && history.presentedTurns.map(\.id) == ["local-first", "answer1"],
+                  "accepted echo stays before its reply, without Sending")
+        try check(history.presentedTurns[0].delivery == .accepted, "confirmed POST retires spinner")
+        history.appendPending("没有啦", clientID: "second")
+        history.append([try event("user2", "user", "没有啦"), try event("answer2", "assistant", "好的")])
+        try check(history.presentedTurns.map(\.id) == ["local-first", "answer1", "user2", "answer2"],
+                  "second turn does not push first echo to transcript tail")
+        history.receiveLatest(ChatPage(messages: [try event("user1", "user", "你好"),
+            try event("answer1", "assistant", "你好！"), try event("user2", "user", "没有啦"),
+            try event("answer2", "assistant", "好的")], hasMore: false, oldestTs: nil))
+        try check(!history.hasAcceptedEcho && history.turns.map(\.id) == ["user1", "answer1", "user2", "answer2"],
+                  "late canonical first turn is merged before its already-rendered reply")
+        history.receiveLatest(ChatPage(messages: [try event("user1", "user", "你好"), try event("answer1", "assistant", "你好！")],
+                                       hasMore: false, oldestTs: nil))
+        try check(history.turns.map(\.id) == ["user1", "answer1", "user2", "answer2"], "stale page cannot duplicate or move later turns")
+
+        // Also repair an already known, independently delayed SSE user event.
+        history = ConversationHistory()
+        history.append([try event("answer", "assistant", "reply"), try event("user", "user", "prompt")])
+        history.receiveLatest(ChatPage(messages: [try event("user", "user", "prompt"), try event("answer", "assistant", "reply")],
+                                       hasMore: false, oldestTs: nil))
+        try check(history.turns.map(\.id) == ["user", "answer"], "known rows repaired by authoritative page order")
+
         // Failure -> Retry -> canonical collapse to exactly one row.
         history = ConversationHistory()
         history.appendPending("hello", clientID: "c1")
