@@ -6,9 +6,12 @@ struct WikiWorkspaceView: View {
     @Environment(\.workspacePanePalette) private var palette
     let api: TaskManagerAPI?
     @Binding var usesGroupedSurface: Bool
-    init(api: TaskManagerAPI?, usesGroupedSurface: Binding<Bool> = .constant(false)) {
+    @Binding var requestedEntity: WorkspaceNotificationNavigation?
+    init(api: TaskManagerAPI?, usesGroupedSurface: Binding<Bool> = .constant(false),
+         requestedEntity: Binding<WorkspaceNotificationNavigation?> = .constant(nil)) {
         self.api = api
         _usesGroupedSurface = usesGroupedSurface
+        _requestedEntity = requestedEntity
     }
 
     @State private var query = ""
@@ -76,6 +79,15 @@ struct WikiWorkspaceView: View {
         }
         .onChange(of: configuration || (showsInputs ? inputUsesGroupedSurface : pageEditing), initial: true) { _, grouped in
             usesGroupedSurface = grouped
+        }
+        .onChange(of: requestedEntity?.id, initial: true) { _, _ in
+            guard let request = requestedEntity,
+                  case .wiki(let id) = request.destination else { return }
+            showsAsk = false
+            showsInputs = false
+            configuration = false
+            selectedPage = .init(id: id)
+            requestedEntity = nil
         }
         .onChange(of: selectedPage) { _, _ in pageEditing = false }
         .onChange(of: showsInputs) { _, presented in

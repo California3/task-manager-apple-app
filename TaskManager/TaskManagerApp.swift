@@ -89,6 +89,8 @@ private struct AppWindow: View {
     @State private var wikiUsesGroupedSurface = false
     @State private var moreUsesReadingSurface = false
     @State private var requestedNotification: WorkspaceNotification?
+    @State private var requestedEntity: WorkspaceNotificationNavigation?
+    @State private var notificationWebPage: ScopedPluginRoute?
     @Environment(\.colorScheme) private var colorScheme
 
     private var wideViewport: Bool {
@@ -129,10 +131,17 @@ private struct AppWindow: View {
                             }
                         }
                         .modifier(WorkspaceLiveNotificationBanner(api: api, enabled: !showingSettings) { item in
-                            requestedNotification = item
-                            selectedTab = .more
+                            if let target = item.destination(base: api.baseURL) {
+                                openNotificationEntity(target, api: api)
+                            } else {
+                                requestedNotification = item
+                                selectedTab = .more
+                            }
                         })
                         .modifier(InternalPluginLinkRouter(api: api))
+                        .fullScreenCover(item: $notificationWebPage) { route in
+                            PluginWebPage(route: route, api: api)
+                        }
                     } else {
                         WorkspaceView(api: nil) { showingSettings = true }
                     }
@@ -310,6 +319,8 @@ private struct AppWindow: View {
         api?.transport.invalidateAndCancel()
         api = nil
         requestedNotification = nil
+        requestedEntity = nil
+        notificationWebPage = nil
         restoringTailnet = false
         restoreMessage = message
     }
@@ -336,6 +347,31 @@ private struct AppWindow: View {
             restoreMessage = nil
         } catch {
             if api == nil { restoreMessage = error.localizedDescription }
+        }
+    }
+
+    private func openNotificationEntity(_ target: WorkspaceNotificationDestination, api: TaskManagerAPI) {
+        guard self.api?.baseURL == api.baseURL else { return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        switch target {
+        case .session:
+            requestedEntity = .init(destination: target)
+            selectedTab = .chats
+        case .task:
+            requestedEntity = .init(destination: target)
+            selectedTab = .tasks
+        case .wiki:
+            requestedEntity = .init(destination: target)
+            selectedTab = .wiki
+        case .web(let url):
+            // Known scoped server pages keep the active connection and its
+            // authentication. Other explicit HTTP(S) links open normally,
+            // without native credentials or app proxy privileges.
+            if let route = ScopedPluginRoute.recognize(url, base: api.baseURL) {
+                notificationWebPage = route
+            } else {
+                UIApplication.shared.open(url)
+            }
         }
     }
 
@@ -375,15 +411,15 @@ private struct AppWindow: View {
                 readingAnchors: Binding(get: { readingAnchors[api.baseURL] ?? [:] }, set: { readingAnchors[api.baseURL] = $0 }),
                 drafts: Binding(get: { drafts[api.baseURL] ?? [:] }, set: { drafts[api.baseURL] = $0 }),
                 draftFiles: Binding(get: { draftFiles[api.baseURL] ?? [:] }, set: { draftFiles[api.baseURL] = $0 }),
-                usesGroupedSurface: $chatsUsesGroupedSurface
+                usesGroupedSurface: $chatsUsesGroupedSurface, requestedEntity: $requestedEntity
             )
             .environment(\.chatContextTabVisible, selectedTab == .chats && !showingSettings)
         case .wiki:
-            WikiWorkspaceView(api: api, usesGroupedSurface: $wikiUsesGroupedSurface)
+            WikiWorkspaceView(api: api, usesGroupedSurface: $wikiUsesGroupedSurface, requestedEntity: $requestedEntity)
         case .tasks:
-            WorkspaceView(api: api, kind: .tasks) { showingSettings = true }
+            WorkspaceView(api: api, kind: .tasks, requestedEntity: $requestedEntity) { showingSettings = true }
         case .more:
-            MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface, requestedNotification: $requestedNotification) { showingSettings = true }
+            MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface, requestedNotification: $requestedNotification, openNotificationEntity: { openNotificationEntity($0, api: api) }) { showingSettings = true }
         }
     }
 
@@ -404,6 +440,8 @@ private struct AppWindow: View {
             showingDemo = false
             api = client
             requestedNotification = nil
+            requestedEntity = nil
+            notificationWebPage = nil
             workspaceID = UUID()
         } onDemo: {
             if activeRoute != .direct { api?.transport.invalidateAndCancel() }
@@ -415,6 +453,8 @@ private struct AppWindow: View {
             showingDemo = true
             api = nil
             requestedNotification = nil
+            requestedEntity = nil
+            notificationWebPage = nil
             workspaceID = UUID()
         }
     }

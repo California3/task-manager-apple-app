@@ -8,10 +8,75 @@ struct WorkspaceNotification: Decodable, Identifiable, Hashable {
     let body: String?
     let bark: Int?
     let webhook: Int?
+    var link: String? = nil
 
     var date: Date { Date(timeIntervalSince1970: ts) }
     var title: String { heading.isEmpty ? "Untitled notification" : heading }
     var kind: String { event.replacingOccurrences(of: "_", with: " ").capitalized }
+
+    /// The server stores the very same link in history and in webhook payloads.
+    /// Never infer an entity from the body/title or use the log's numeric ID.
+    func destination(base: URL) -> WorkspaceNotificationDestination? {
+        guard let raw = link?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw.utf8.count <= 8_192,
+              !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !raw.hasPrefix("//"), !raw.contains("\\"),
+              let url = URL(string: raw, relativeTo: base)?.absoluteURL,
+              let u = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let b = URLComponents(url: base, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(u.scheme?.lowercased() ?? ""),
+              u.host != nil, u.user == nil, u.password == nil else { return nil }
+        let sameOrigin = u.scheme?.lowercased() == b.scheme?.lowercased()
+            && u.host?.lowercased() == b.host?.lowercased()
+            && (u.port ?? (u.scheme == "https" ? 443 : 80)) == (b.port ?? (b.scheme == "https" ? 443 : 80))
+        let root = u.path.isEmpty || u.path == "/"
+        let mount = u.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            == b.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // The backend emits absolute root links from its last observed Web
+        // origin, which may be different from this device's saved address.
+        // Only its known session events may resolve that alias locally.
+        let sessionAlias = root && ["session_done", "claude-awaiting-user", "claude-session-exit"].contains(event)
+        if u.query == nil, ((sameOrigin && (root || mount)) || sessionAlias),
+           let fragment = u.percentEncodedFragment {
+            var parser = URLComponents()
+            parser.percentEncodedQuery = fragment
+            let pairs = parser.queryItems ?? []
+            let names = pairs.map(\.name)
+            if Set(names).count == names.count {
+                func value(_ key: String) -> String? {
+                    guard let id = pairs.first(where: { $0.name == key })?.value,
+                          !id.isEmpty, id.utf8.count <= 512,
+                          !id.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                          !id.contains("/"), !id.contains("\\"), id != ".", id != ".." else { return nil }
+                    return id
+                }
+                if value("tab") == "claudes",
+                   Set(names).isSubset(of: ["tab", "claude", "sid", "event"]),
+                   !(names.contains("claude") && names.contains("sid")),
+                   let sid = value("claude") ?? value("sid"),
+                   !names.contains("event") || value("event") != nil {
+                    return .session(sid, event: value("event"))
+                }
+                if sameOrigin, value("tab") == "tasks", Set(names) == ["tab", "task"],
+                   let id = value("task") { return .task(id) }
+                if sameOrigin, value("tab") == "wiki", Set(names) == ["tab", "page"],
+                   let id = value("page") { return .wiki(id) }
+            }
+        }
+        return .web(url)
+    }
+}
+
+enum WorkspaceNotificationDestination: Hashable {
+    case session(String, event: String?)
+    case task(String)
+    case wiki(String)
+    case web(URL)
+}
+
+struct WorkspaceNotificationNavigation: Equatable {
+    let id = UUID()
+    let destination: WorkspaceNotificationDestination
 }
 
 /// Tracks only notifications arriving during a foreground observation period.

@@ -12,6 +12,7 @@ extension TaskManagerAPI {
 struct NativeNotificationsView: View {
     let api: TaskManagerAPI
     @Binding var requestedNotification: WorkspaceNotification?
+    let openEntity: (WorkspaceNotificationDestination) -> Void
     @Environment(\.workspacePanePalette) private var palette
     @State private var launchNotice: WorkspaceNotification?
     @State private var compactDetail: WorkspaceNotification?
@@ -265,6 +266,15 @@ struct NativeNotificationsView: View {
                 if let body = notification.body, !body.isEmpty {
                     Text(verbatim: body).textSelection(.enabled)
                         .accessibilityIdentifier("notification-detail-body")
+                }
+            }
+            if let destination = notification.destination(base: api.baseURL) {
+                Section {
+                    Button { openEntity(destination) } label: {
+                        Label("Open", systemImage: "arrow.up.right")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .accessibilityIdentifier("notification-open-entity")
                 }
             }
             Section("Details") {

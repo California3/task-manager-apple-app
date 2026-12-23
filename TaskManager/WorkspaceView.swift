@@ -6,6 +6,8 @@ struct WorkspaceView: View {
     let fixedKind: WorkItem.Kind?
     let embedded: Bool
     let openSettings: () -> Void
+    @Binding var requestedEntity: WorkspaceNotificationNavigation?
+    @State private var notificationOpenError = false
 
     @Environment(\.isWideWorkspace) private var isWideWorkspace
     @State private var kind: WorkItem.Kind
@@ -26,11 +28,13 @@ struct WorkspaceView: View {
     @State private var demo = DemoWorkspace()
 
     init(api: TaskManagerAPI?, kind: WorkItem.Kind? = nil, embedded: Bool = false,
+         requestedEntity: Binding<WorkspaceNotificationNavigation?> = .constant(nil),
          openSettings: @escaping () -> Void) {
         self.api = api
         fixedKind = kind
         self.embedded = embedded
         self.openSettings = openSettings
+        _requestedEntity = requestedEntity
         _kind = State(initialValue: kind ?? .tasks)
     }
 
@@ -111,6 +115,33 @@ struct WorkspaceView: View {
             } else {
                 nativeWorkspaceNavigation
             }
+        }
+        .task(id: requestedEntity?.id) {
+            guard fixedKind == .tasks, let api, let request = requestedEntity,
+                  case .task(let value) = request.destination else { return }
+            let id = WorkItem.ID(kind: .tasks, value: value)
+            do {
+                let item: WorkItem
+                if let cached = cache[id] { item = cached }
+                else { item = try await api.detail(id) }
+                try Task.checkCancellation()
+                guard requestedEntity?.id == request.id, item.id == id else { return }
+                cache[id] = item
+                showsArchivedTasks = item.archived == true
+                query = ""
+                selection = id
+                preferredColumn = .detail
+                requestedEntity = nil
+            } catch {
+                guard !Task.isCancelled, requestedEntity?.id == request.id else { return }
+                requestedEntity = nil
+                notificationOpenError = true
+            }
+        }
+        .alert("Couldn’t open linked task", isPresented: $notificationOpenError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The task may no longer exist or be reachable on this server.")
         }
         .task(id: listRequest) {
             let request = listRequest

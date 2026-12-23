@@ -23,6 +23,27 @@ import Foundation
         var empty = WorkspaceNotificationArrivals(startedAt: now)
         precondition(empty.receive([], now: now).isEmpty)
         precondition(empty.receive([item(1, -1000), item(2, 2)], now: now.addingTimeInterval(3)).map(\.id) == [2])
+        let base = URL(string: "https://saved.example/api/proxy/executor/7729/")!
+        func target(_ link: String?, event: String = "session_done") -> WorkspaceNotificationDestination? {
+            var notice = item(1, 0)
+            notice = .init(id: notice.id, ts: notice.ts, event: event, heading: notice.heading,
+                           body: nil, bark: 0, webhook: 0, link: link)
+            return notice.destination(base: base)
+        }
+        precondition(target(nil) == nil && target("") == nil)
+        precondition(target("https://old-web-origin.example/#tab=claudes&claude=session-17") == .session("session-17", event: nil))
+        precondition(target("#tab=claudes&claude=session%2B17&event=message%201") == .session("session+17", event: "message 1"))
+        precondition(target("#tab=tasks&task=task-1") == .task("task-1"))
+        precondition(target("#tab=wiki&page=page-1") == .wiki("page-1"))
+        precondition(target("javascript:alert(1)") == nil && target("//other.example/") == nil)
+        precondition(target("https://user:password@other.example/") == nil)
+        precondition(target("https://other.example/#tab=claudes&claude=foreign", event: "webhook") == .web(URL(string: "https://other.example/#tab=claudes&claude=foreign")!))
+        precondition(target("#tab=claudes&claude=first&claude=second") == .web(URL(string: "#tab=claudes&claude=first&claude=second", relativeTo: base)!.absoluteURL))
+        precondition(target("#tab=claudes&claude=%2F") == .web(URL(string: "#tab=claudes&claude=%2F", relativeTo: base)!.absoluteURL))
+        let wire = Data(#"{"id":12,"ts":10000,"event":"claude-awaiting-user","heading":"Waiting","link":"https://old-web-origin.example/#tab=claudes&claude=abc"}"#.utf8)
+        let decoded = try! JSONDecoder().decode(WorkspaceNotification.self, from: wire)
+        precondition(decoded.destination(base: base) == .session("abc", event: nil))
+        print("Notification links: webhook parity, alias, mount, exact entities and unsafe inputs passed")
         print("Notification arrivals: foreground baseline, new event order/dedup, stale cache and resume checks passed")
     }
 }

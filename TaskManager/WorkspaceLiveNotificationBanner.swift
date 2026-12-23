@@ -29,7 +29,7 @@ struct WorkspaceLiveNotificationBanner: ViewModifier {
         content
             .overlay(alignment: .top) {
                 if active, let item = queue.first {
-                    WorkspaceNotificationBannerCard(item: item, open: {
+                    WorkspaceNotificationBannerCard(item: item, hasDestination: item.destination(base: api.baseURL) != nil, open: {
                         dismiss(item.id)
                         open(item)
                     }, dismiss: { dismiss(item.id) })
@@ -83,6 +83,7 @@ struct WorkspaceLiveNotificationBanner: ViewModifier {
 
 private struct WorkspaceNotificationBannerCard: View {
     let item: WorkspaceNotification
+    let hasDestination: Bool
     let open: () -> Void
     let dismiss: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -136,6 +137,11 @@ private struct WorkspaceNotificationBannerCard: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
                         }
+                        if hasDestination {
+                            Label("Open", systemImage: "arrow.up.right")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -143,7 +149,7 @@ private struct WorkspaceNotificationBannerCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Open notification details")
+            .accessibilityHint(hasDestination ? "Open the linked item" : "Open notification details")
             .accessibilityIdentifier("workspace-notification-open")
 
             Button(action: dismiss) {

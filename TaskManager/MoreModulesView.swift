@@ -4,6 +4,7 @@ struct MoreModulesView: View {
     let api: TaskManagerAPI
     @Binding var usesReadingSurface: Bool
     @Binding var requestedNotification: WorkspaceNotification?
+    let openNotificationEntity: (WorkspaceNotificationDestination) -> Void
     let openSettings: () -> Void
     @State private var search = ""
     @State private var selectedModule: Module?
@@ -172,7 +173,7 @@ struct MoreModulesView: View {
         case .plugins: return AnyView(NativePluginsView(api: api))
         case .settings: return AnyView(NativeWorkspaceSettingsView(api: api))
         case .updates: return AnyView(NativeUpdatesView(api: api))
-        case .notifications: return AnyView(NativeNotificationsView(api: api, requestedNotification: $requestedNotification))
+        case .notifications: return AnyView(NativeNotificationsView(api: api, requestedNotification: $requestedNotification, openEntity: openNotificationEntity))
         case .systemStatus: return AnyView(NativeSystemStatusView(api: api))
         }
     }

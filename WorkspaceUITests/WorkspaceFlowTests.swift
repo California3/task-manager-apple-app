@@ -1534,6 +1534,39 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNotificationOpenUsesLinkedSessionFromBannerAndHistory() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000116"
+        let app = try openChat(fixture: fixture)
+        let open = app.buttons["workspace-notification-open"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 22))
+        XCTAssertTrue(open.label.contains("Open"))
+        open.tap()
+        XCTAssertTrue(app.buttons["chat-resume"].waitForExistence(timeout: 12),
+                      "Open must navigate to the linked paused session without waking it")
+        XCTAssertFalse(app.descendants(matching: .any)["notification-detail-body"].exists)
+        capture("Banner opens linked paused session")
+        if app.buttons["workspace-side-tab-more"].exists {
+            app.buttons["workspace-side-tab-more"].tap()
+        } else { app.tabBars.buttons["More"].tap() }
+        let notifications = app.buttons["more-module-notifications"].firstMatch
+        XCTAssertTrue(notifications.waitForExistence(timeout: 8))
+        if !notifications.isHittable { app.swipeUp() }
+        notifications.tap()
+        let row = app.buttons["notification-42"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let entity = app.buttons["notification-open-entity"].firstMatch
+        XCTAssertTrue(entity.waitForExistence(timeout: 5))
+        entity.tap()
+        waitUntil("History Open returns to the exact linked Sample chat.") {
+            app.buttons["fixed-chat-title"].firstMatch.label.contains("Sample chat") &&
+            app.textViews["chat-composer"].exists
+        }
+        XCTAssertFalse(app.buttons["chat-resume"].exists)
+        capture("History Open navigates to linked chat")
+    }
+
+    @MainActor
     func testInitialChatSkeletonRetiresWhenHistoryArrives() throws {
         let app = try openChat(fixture: "00000000-0000-4000-8000-000000000001", needsLive: false)
         let skeleton = app.descendants(matching: .any).matching(identifier: "chat-initial-progress").firstMatch

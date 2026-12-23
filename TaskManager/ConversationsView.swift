@@ -125,6 +125,8 @@ struct ConversationsView: View {
     @Binding var drafts: [String: String]
     @Binding var draftFiles: [String: [DraftChatAttachment]]
     @Binding var usesGroupedSurface: Bool
+    @Binding var requestedEntity: WorkspaceNotificationNavigation?
+    @State private var notificationOpenError = false
     @Environment(\.workspacePanePalette) private var palette
     @State private var groupedSurfaceSession: String?
     @State private var search = ""
@@ -278,6 +280,37 @@ struct ConversationsView: View {
             // Carry the active chat into the two-column layout. Presenting
             // Groups over it would intercept the first gesture after unfolding.
             if opened, selected != nil { visibility = .doubleColumn }
+        }
+        .task(id: requestedEntity?.id) {
+            guard let request = requestedEntity,
+                  case .session(let sid, let event) = request.destination else { return }
+            do {
+                let session: Conversation
+                if let existing = sessions.first(where: { $0.id == sid }) {
+                    session = existing
+                } else {
+                    session = try await api.request(["api", "claudes", sid])
+                }
+                try Task.checkCancellation()
+                guard requestedEntity?.id == request.id, session.id == sid else { return }
+                // Reading an old session is not an explicit Resume.
+                newSessionStart = nil
+                if let event { searchDestination = .init(sessionID: sid, eventID: event) }
+                else { searchDestination = nil }
+                open(session)
+                bookShowsGroups = false
+                if collapsesGroupsAfterPicking { visibility = .doubleColumn }
+                requestedEntity = nil
+            } catch {
+                guard !Task.isCancelled, requestedEntity?.id == request.id else { return }
+                requestedEntity = nil
+                notificationOpenError = true
+            }
+        }
+        .alert("Couldn’t open linked conversation", isPresented: $notificationOpenError) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("The session may no longer exist or be reachable on this server.")
         }
         .onChange(of: selected) { _, sid in
             if newSessionStart != sid { newSessionStart = nil }

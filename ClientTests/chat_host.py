@@ -464,7 +464,11 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": 42, "ts": baseline - 30, "event": "attention", "heading": "Question is waiting",
                  "body": "Fixture notification details", "bark": 1, "webhook": 2},
             ]
-            if instance.endswith("-000000000115"):
+            linked = instance.endswith("-000000000116")
+            if linked:
+                events[1]["event"] = "claude-awaiting-user"
+                events[1]["link"] = "https://previous-web-host.invalid/#tab=claudes&claude=sample"
+            if linked or instance.endswith("-000000000115"):
                 with self.server.store_lock:
                     if not hasattr(self.server, "notice_arrivals"):
                         self.server.notice_arrivals = {}
@@ -476,6 +480,9 @@ class Handler(BaseHTTPRequestHandler):
                     events.append({"id": 43, "ts": arrival, "event": "attention",
                                    "heading": "New foreground notification", "body": "Banner fixture body",
                                    "bark": 0, "webhook": 0})
+                    if linked:
+                        events[-1]["event"] = "claude-session-exit"
+                        events[-1]["link"] = "https://previous-web-host.invalid/#tab=claudes&claude=paused"
             return self.reply(200, {"events": events})
         if path == ["health"]:
             return self.reply(200, {"ok": True, "known_statuses": []})
