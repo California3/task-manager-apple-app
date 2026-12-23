@@ -140,6 +140,14 @@ struct CloudServerCredentialSet: Codable, Equatable {
         return merged
     }
 
+    /// Stable material for a keyed proof inside the encrypted read snapshot.
+    /// No credential or unkeyed password digest is published.
+    func bridgeSnapshotMaterial(for route: ServerRoute) -> Data? {
+        let value = forRoute(route)
+        return try? JSONEncoder().encode([value.token, value.proxyPassword,
+                                         value.executorPassword, value.gatewayToken])
+    }
+
     func forRoute(_ route: ServerRoute) -> Self {
         Self(token: token, proxyPassword: route.isProxy ? proxyPassword : "",
              executorPassword: route == .executorLock ? executorPassword : "",

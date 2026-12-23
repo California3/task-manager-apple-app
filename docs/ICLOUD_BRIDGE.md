@@ -144,3 +144,30 @@ less frequently. A verified successful response (not a queued submission)
 establishes Bridged mode; pending/failed transport cannot claim success.
 The bridge status row uses a compact horizontal layout, and the availability
 window allows small clock skew while rejecting stale or far-future heartbeats.
+
+
+### Build 108: browse-first Bridge
+
+- Normal configured transport remains preferred. Following a proven network
+  outage, recent browse results are served instantly and refreshed in a
+  deduplicated background task. The original route is retried periodically.
+  The bounded per-coordinator in-memory cache holds at most 64 entries / 8 MiB,
+  refreshes after 15 seconds, and refuses entries older than five minutes.
+  It is not a persistent offline database; restarting the app can require a
+  new CloudKit read. Control/health/edit preflight and write requests stay live.
+- Mac warms five default list calls (light Chats roster, groups, Tasks, Todos,
+  Wiki index) about every 30 seconds. An authenticated encrypted snapshot is
+  replaced in the existing per-host/server heartbeat, not appended to the
+  request queue. Maximum raw payload 300 KiB, with per-entry timestamps and a
+  75-second acceptance window. It is bound to the exact route, host and
+  keyed credential proof. Any missing/oversized snapshot falls back to the
+  normal typed request. No new CloudKit production schema is required.
+- Queue polling runs every four seconds; health/warm publication is separately
+  throttled. The client coalesces host discovery, avoids per-row background
+  preview requests while bridged, and acknowledges successful browse results
+  asynchronously. Explicit history/preview remains available.
+- Account/profile credential change, fallback disable, auth/TLS rejection, or
+  a write invalidates the local read cache; pre-write warm snapshots cannot
+  serve a post-write refresh. Pending/uncertain write reconciliation is unchanged.
+  Mac clearing completed data also removes the warm snapshot; scheduled sync
+  can refill it. Original server data remains untouched.

@@ -100,7 +100,7 @@ final class BridgeHost {
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(4))
             }
         }
     }
@@ -138,6 +138,13 @@ final class BridgeHost {
         let availability = BridgeAvailability(route: profile.bridgeIdentity, bridgeID: device,
             enabled: false, lastSeen: Date(), supported: [])
         do {
+            // Remove the replace-in-place warm list as well as historical
+            // acknowledged receipts. A future scheduled sync may repopulate it.
+            if var current = published[id.uuidString], current.route == profile.bridgeIdentity {
+                current.sealedReadSnapshot = nil
+                try await store.publish(current)
+                published[id.uuidString] = current
+            }
             var total = 0
             for _ in 0..<10 {
                 guard isEnabled(profile), profiles.bridgeAccountIdentity == identity else { return }
@@ -388,6 +395,42 @@ final class BridgeHost {
         } catch { handleCloudFailure(error) }
     }
 
+    /// Warm only the small, default browse lists; no background downloads,
+    /// searches, message bodies or authorization/control endpoints.
+    private func warmLists(client: TaskManagerAPI, route: BridgeRouteIdentity,
+                           credentialMaterial: Data, key: SymmetricKey) async -> Data? {
+        let reads = BridgeReadCachePolicy.warmReads
+        let entries = await withTaskGroup(of: (Int, BridgeReadSnapshot.Entry?).self) { group in
+            for (index, read) in reads.enumerated() {
+                group.addTask { @MainActor in
+                    let started = Date()
+                    guard let segments = read.segments,
+                          let cacheKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
+                          let result = try? await client.resourceResponse(segments,
+                            query: read.query.map { URLQueryItem(name: $0.name, value: $0.value) },
+                            method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 8),
+                          (200..<300).contains(result.status), !Task.isCancelled,
+                          result.data.count <= BridgeReadSnapshot.maximumBytes else { return (index, nil) }
+                    return (index, .init(key: cacheKey, data: result.data, collected: started))
+                }
+            }
+            var collected: [(Int, BridgeReadSnapshot.Entry)] = []
+            for await (index, entry) in group {
+                if let entry { collected.append((index, entry)) }
+            }
+            return collected.sorted { $0.0 < $1.0 }.map(\.1)
+        }
+        var bytes = 0
+        let bounded = entries.filter {
+            guard bytes + $0.data.count + $0.key.count < BridgeReadSnapshot.maximumBytes else { return false }
+            bytes += $0.data.count + $0.key.count
+            return true
+        }
+        guard !bounded.isEmpty, !Task.isCancelled else { return nil }
+        return try? BridgeReadSnapshot(route: route, bridgeID: device,
+            credentialProof: BridgeReadSnapshot.proof(credentialMaterial, key: key), entries: bounded).seal(key: key)
+    }
+
     private func refreshAvailability(_ profile: CloudServerProfile, identity: String,
                                      store: BridgeCloudStore) async {
         let id = profile.resolvedServerUUID.uuidString
@@ -399,7 +442,11 @@ final class BridgeHost {
             }
             let client: TaskManagerAPI
             if let current = clients[id], clientCredentials[id] == credentials,
-               published[id]?.route == profile.bridgeIdentity {
+               let previous = published[id], previous.route == profile.bridgeIdentity {
+                // Queue polling is fast; heartbeat and list prefetch have a
+                // separate cadence to avoid CloudKit churn.
+                if previous.available(at: Date(), for: .health),
+                   Date().timeIntervalSince(previous.lastSeen) < 30 { return }
                 client = current
             } else {
                 client = try await connect(profile, credentials: credentials)
@@ -409,9 +456,28 @@ final class BridgeHost {
                   profiles.credentials(for: profile) == credentials else { return }
             clients[id] = client
             clientCredentials[id] = credentials
-            let availability = BridgeAvailability(route: profile.bridgeIdentity, bridgeID: device,
+            var availability = BridgeAvailability(route: profile.bridgeIdentity, bridgeID: device,
                 enabled: true, lastSeen: Date(), supported: supported,
                 hostName: Host.current().localizedName.map { String($0.prefix(128)) })
+            // Publish the first healthy heartbeat immediately so queue work
+            // never waits for a slow browse endpoint on cold start.
+            if published[id] == nil {
+                try await store.publish(availability)
+                guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity,
+                      profiles.credentials(for: profile) == credentials else { return }
+                published[id] = availability
+            }
+            if !purging.contains(profile.resolvedServerUUID), let key,
+               let material = credentials.bridgeSnapshotMaterial(for: profile.route) {
+                availability.sealedReadSnapshot = await warmLists(client: client, route: profile.bridgeIdentity,
+                    credentialMaterial: material, key: key)
+            }
+            guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity,
+                  profiles.credentials(for: profile) == credentials else { return }
+            if purging.contains(profile.resolvedServerUUID) { availability.sealedReadSnapshot = nil }
+            availability = BridgeAvailability(route: profile.bridgeIdentity, bridgeID: device,
+                enabled: true, lastSeen: Date(), supported: supported, hostName: availability.hostName,
+                sealedReadSnapshot: availability.sealedReadSnapshot)
             try await store.publish(availability)
             guard profiles.bridgeAccountIdentity == identity else { return }
             guard !Task.isCancelled, isEnabled(profile), profiles.credentials(for: profile) == credentials else {

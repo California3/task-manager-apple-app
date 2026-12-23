@@ -19,6 +19,7 @@ struct WorkspaceView: View {
     @State private var loading = false
     @State private var lastLoad = UUID()
     @State private var listError: String?
+    @State private var bridgeCached = false
     @State private var todoDraft = TodoDraft()
     @State private var showingNewTodo = false
     @State private var showingTodoSettings = false
@@ -120,6 +121,11 @@ struct WorkspaceView: View {
             }
             await reload(request)
         }
+        .modifier(BridgeCacheModeMonitor(api: api, cached: $bridgeCached))
+        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
+            guard api?.matchesBridgeCacheUpdate(event, resources: [kind == .tasks ? "tasks" : "todos"]) == true else { return }
+            Task { await reload(listRequest) }
+        }
         .sheet(isPresented: $showingNewTodo) {
             NewTodoView(isDemo: api == nil, draft: $todoDraft, save: create)
                 .modifier(WorkspaceSearchHost())
@@ -197,6 +203,7 @@ struct WorkspaceView: View {
             }
 
             List(selection: embedded || splitTasks ? nil : $selection) {
+                if bridgeCached { BridgeCachedListNotice() }
                 if listRequest.archivedOnly {
                     Label("Archived tasks", systemImage: "archivebox.fill")
                         .font(.subheadline.weight(.semibold))
@@ -396,6 +403,32 @@ struct WorkspaceView: View {
         if let index = rows.firstIndex(where: { $0.id == id }) { rows[index] = item }
         await reload(listRequest)
         return item
+    }
+}
+
+/// An offline cache is explicitly indicated without adding a permanent bar
+/// or changing the normal immersive layout. This only reads local route state.
+struct BridgeCachedListNotice: View {
+    var body: some View {
+        Label("Showing cached data", systemImage: "icloud.slash")
+            .font(.caption).foregroundStyle(.secondary)
+            .accessibilityIdentifier("bridge-cached-data")
+    }
+}
+
+struct BridgeCacheModeMonitor: ViewModifier {
+    let api: TaskManagerAPI?
+    @Binding var cached: Bool
+    @Environment(\.scenePhase) private var scenePhase
+
+    func body(content: Content) -> some View {
+        content.task(id: scenePhase) {
+            guard let api, api.hasResourceRouter, scenePhase == .active else { cached = false; return }
+            while !Task.isCancelled {
+                cached = await api.currentRouteMode() == "cached"
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
     }
 }
 

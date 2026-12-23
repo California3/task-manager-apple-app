@@ -251,6 +251,10 @@ actor ServerPrivilegeSession {
     }
 }
 
+extension Notification.Name {
+    static let bridgeReadCacheUpdated = Notification.Name("TaskManager.bridgeReadCacheUpdated")
+}
+
 struct TaskManagerAPI {
     struct ResourceCall {
         let segments: [String]
@@ -277,6 +281,7 @@ struct TaskManagerAPI {
     typealias ResourceResult = (status: Int, data: Data, headers: [String: String])
     private var resourceRouter: ((ResourceCall) async throws -> ResourceResult)? = nil
     private var routeMode: (() async -> String)? = nil
+    private(set) var bridgeCacheID: UUID? = nil
     private var normalRouteProbe: (() async -> Bool)? = nil
     private var normalRouteResolver: (() async -> TaskManagerAPI?)? = nil
     private(set) var hasDeferredNormalRoute = false
@@ -289,15 +294,23 @@ struct TaskManagerAPI {
                             download: ((DownloadCall) async throws -> Void)? = nil,
                             probeNormalRoute: (() async -> Bool)? = nil,
                             deferred: Bool = false,
-                            resolveNormalRoute: (() async -> TaskManagerAPI?)? = nil) -> Self {
+                            resolveNormalRoute: (() async -> TaskManagerAPI?)? = nil,
+                            cacheID: UUID? = nil) -> Self {
         var copy = self
         copy.resourceRouter = router
         copy.routeMode = mode
+        copy.bridgeCacheID = cacheID
         copy.downloadRouter = download
         copy.normalRouteProbe = probeNormalRoute
         copy.hasDeferredNormalRoute = deferred
         copy.normalRouteResolver = resolveNormalRoute
         return copy
+    }
+
+    func matchesBridgeCacheUpdate(_ notification: Notification, resources: Set<String>) -> Bool {
+        guard let bridgeCacheID, notification.object as? UUID == bridgeCacheID,
+              let resource = notification.userInfo?["resource"] as? String else { return false }
+        return resources.contains(resource)
     }
 
     var hasResourceRouter: Bool { resourceRouter != nil }
@@ -313,6 +326,7 @@ struct TaskManagerAPI {
         var result = resolved
         result.resourceRouter = resourceRouter
         result.routeMode = routeMode
+        result.bridgeCacheID = bridgeCacheID
         result.downloadRouter = downloadRouter
         result.normalRouteProbe = normalRouteProbe
         result.normalRouteResolver = nil

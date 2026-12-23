@@ -50,6 +50,22 @@ private actor FakeBridge: BridgeClientTransport {
     private(set) var reads = 0
     private(set) var writes = 0
     private var pending = false
+    private var readBody = Data(#"{"sessions":[]}"#.utf8)
+    private var readDelay: TimeInterval = 0
+    private var warmed: BridgeReadSnapshot.Entry?
+    private(set) var warmHits = 0
+
+    func setRead(_ value: String, delay: TimeInterval = 0) {
+        readBody = Data(value.utf8); readDelay = delay
+    }
+    func setWarm(_ entry: BridgeReadSnapshot.Entry) { warmed = entry }
+    func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                  collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
+        guard let warmed, warmed.collected >= collectedAfter,
+              warmed.key == (try? BridgeReadCachePolicy.key(operation, payload)) else { return nil }
+        warmHits += 1
+        return warmed
+    }
     private var onResult: (@MainActor @Sendable () -> Void)?
     private var onDownload: (@MainActor @Sendable () -> Void)?
 
@@ -74,9 +90,12 @@ private actor FakeBridge: BridgeClientTransport {
     func awaitResult(_ handle: BridgePendingHandle, wait: TimeInterval) async throws -> BridgeReplyEnvelope {
         let req = handle.request
         if pending { throw BridgeClientIssue.resultPending(req.requestID) }
+        if !req.operation.isMutation, readDelay > 0 {
+            try await Task.sleep(for: .seconds(readDelay))
+        }
         var reply = BridgeReplyEnvelope(requestID: req.requestID, route: req.route, bridgeID: req.bridgeID,
                         state: .succeeded, httpStatus: 200,
-                        response: Data((req.operation.isMutation ? #"{"ok":true}"# : #"{"sessions":[]}"#).utf8), completed: Date())
+                        response: req.operation.isMutation ? Data(#"{"ok":true}"#.utf8) : readBody, completed: Date())
         if req.operation == .downloadFile {
             reply.attachment = BridgeAttachmentReceipt(bytes: 7, chunks: 1, sha256: String(repeating: "a", count: 64))
         }
@@ -131,6 +150,37 @@ private actor FakeBridge: BridgeClientTransport {
         let bridgedCount = await f.1.count()
         let mode = await f.0.currentMode()
         precondition(bridgedCount == 1 && mode == "bridged")
+        // A warm list is returned without creating a request; stale reads
+        // return immediately, then a delayed refresh updates the cache.
+        let cacheJournal = BridgeJournal(file: temporary.appendingPathComponent("cache"))
+        let cachedBridge = FakeBridge(journal: cacheJournal)
+        let cached = BridgeRouteCoordinator(route: route, direct: client, cloud: cachedBridge,
+            journal: cacheJournal, identity: identity, identityCheck: { identity },
+            fallbackCheck: { true }, cacheRefreshInterval: 0.1)
+        let mapping = BridgeCallMapping.operation(read)!
+        let warmKey = try BridgeReadCachePolicy.key(mapping.0, mapping.1)
+        await cachedBridge.setWarm(.init(key: warmKey, data: Data("warm".utf8), collected: Date()))
+        let warm = try await cached.perform(read)
+        let initialSubmissions = await cachedBridge.count()
+        precondition(warm.data == Data("warm".utf8) && initialSubmissions == 0)
+        // Mutation invalidates all previous warm/cache entries.
+        _ = try await cached.perform(send)
+        await cachedBridge.setRead("first")
+        let first = try await cached.perform(read)
+        precondition(first.data == Data("first".utf8))
+        await cachedBridge.setRead("second", delay: 0.4)
+        try await Task.sleep(for: .milliseconds(120))
+        let clock = ContinuousClock()
+        let start = clock.now
+        let stale = try await cached.perform(read)
+        precondition(stale.data == Data("first".utf8) && start.duration(to: clock.now) < .milliseconds(200))
+        _ = try await cached.perform(read)
+        try await Task.sleep(for: .milliseconds(430))
+        let refreshed = try await cached.perform(read)
+        precondition(refreshed.data == Data("second".utf8))
+        let cachedSubmissions = await cachedBridge.count()
+        precondition(cachedSubmissions == 3, "one mutation + two reads; no duplicate refresh")
+        print("PASS warm snapshot, mutation invalidation, cache-first refresh and deduplication")
         f = fixture("auth")
         RouteFixture.reset(.unauthorized)
         let forbidden = try await f.0.perform(read)

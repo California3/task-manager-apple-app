@@ -35,17 +35,28 @@ enum BridgeCloudSelfTest {
         }
         do {
             var availability = BridgeAvailability(route: route, bridgeID: bridge, enabled: true,
-                        lastSeen: Date(), supported: [.health, .downloadFile], hostName: "Bridge schema fixture")
+                        lastSeen: Date(), supported: [.health, .downloadFile, .nativeRead], hostName: "Bridge schema fixture")
+            let payload = BridgePayload(nativeRead: BridgeReadCachePolicy.warmReads[0])
+            let snapshotMaterial = Data("synthetic snapshot credential".utf8)
+            let snapshotEntry = BridgeReadSnapshot.Entry(key: try BridgeReadCachePolicy.key(.nativeRead, payload),
+                data: Data(#"{"sessions":[{"id":"synthetic"}]}"#.utf8), collected: Date())
+            availability.sealedReadSnapshot = try BridgeReadSnapshot(route: route, bridgeID: bridge,
+                credentialProof: BridgeReadSnapshot.proof(snapshotMaterial, key: key), entries: [snapshotEntry]).seal(key: key)
             try await store.publish(availability)
             // CloudKit query indexes are eventually consistent after a new write.
             var foundExact = false
             for _ in 0..<15 {
                 let exact = try await store.discover(serverID: route.serverID)
-                foundExact = exact.contains { $0.route == route && $0.bridgeID == bridge && $0.enabled }
-                if foundExact { break }
+                if let host = exact.first(where: { $0.route == route && $0.bridgeID == bridge && $0.enabled }),
+                   let warm = try BridgeReadSnapshot.entry(in: host, credentialMaterial: snapshotMaterial,
+                            operation: .nativeRead, payload: payload, key: key),
+                   warm.data == snapshotEntry.data {
+                    foundExact = true
+                    break
+                }
                 try await Task.sleep(for: .seconds(2))
             }
-            print("Indexed exact synthetic discovery: \(foundExact)")
+            print("Indexed exact synthetic discovery and encrypted warm list: \(foundExact)")
             guard foundExact else { throw BridgeCloudError.invalidRecord }
             // Diagnose the old Build 106 wildcard status query on a freshly
             // published fixture. Do not print any real availability metadata.

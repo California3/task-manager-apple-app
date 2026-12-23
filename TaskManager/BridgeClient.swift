@@ -26,6 +26,8 @@ struct BridgePendingHandle: Codable, Sendable {
 /// Transport protocol enables deterministic routing and recovery tests with
 /// an in-memory queue; no live account or developer capability is needed.
 protocol BridgeClientTransport: Sendable {
+    func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                  collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry?
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload) async throws -> BridgePendingHandle
     func submit(_ handle: BridgePendingHandle) async throws
     func awaitResult(_ handle: BridgePendingHandle, wait: TimeInterval) async throws -> BridgeReplyEnvelope
@@ -34,17 +36,50 @@ protocol BridgeClientTransport: Sendable {
     func reconcile(_ ticket: BridgeTicket) async throws -> BridgeReplyEnvelope?
 }
 
+extension BridgeClientTransport {
+    func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                  collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? { nil }
+}
+
 actor BridgeClient: BridgeClientTransport {
     private let store: BridgeCloudStore
     private let journal: BridgeJournal
+    private let snapshotCredential: Data?
+    private var discovered: [BridgeRouteIdentity: (at: Date, hosts: [BridgeAvailability])] = [:]
+    private var discovering: [BridgeRouteIdentity: Task<[BridgeAvailability], Error>] = [:]
 
-    init(container: CKContainer, journal: BridgeJournal) {
+    init(container: CKContainer, journal: BridgeJournal, snapshotCredential: Data? = nil) {
         store = BridgeCloudStore(container: container)
         self.journal = journal
+        self.snapshotCredential = snapshotCredential
     }
 
     func availability(for route: BridgeRouteIdentity) async throws -> [BridgeAvailability] {
-        try await store.discover(serverID: route.serverID).filter { $0.route == route }
+        if let previous = discovered[route], Date().timeIntervalSince(previous.at) < 12,
+           previous.hosts.contains(where: { $0.available(at: Date(), for: .health) }) { return previous.hosts }
+        if let task = discovering[route] { return try await task.value }
+        let task = Task { try await store.discover(serverID: route.serverID).filter { $0.route == route } }
+        discovering[route] = task
+        defer { discovering[route] = nil }
+        let hosts = try await task.value
+        discovered[route] = (Date(), hosts)
+        return hosts
+    }
+
+    func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                  collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
+        guard let material = snapshotCredential, BridgeReadCachePolicy.permits(operation, payload),
+              let read = payload.nativeRead, BridgeReadCachePolicy.warmReads.contains(read) else { return nil }
+        let hosts = try await availability(for: route)
+        var entries: [BridgeReadSnapshot.Entry] = []
+        for host in hosts where host.available(at: Date(), for: operation) {
+            guard let key = try? BridgeSharedKeychain.bridgeKey(host.bridgeID),
+                  let entry = try? BridgeReadSnapshot.entry(in: host, credentialMaterial: material,
+                      operation: operation, payload: payload, key: key),
+                  entry.collected >= collectedAfter else { continue }
+            entries.append(entry)
+        }
+        return entries.max { $0.collected < $1.collected }
     }
 
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation,

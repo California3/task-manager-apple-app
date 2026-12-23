@@ -34,6 +34,50 @@ enum BridgeCipher {
     }
 }
 
+/// One bounded, replace-in-place encrypted snapshot per existing heartbeat.
+/// The credential proof is keyed and only inside the ciphertext. A profile
+/// password rotation must never expose snapshots collected with old credentials.
+struct BridgeReadSnapshot: Codable, Sendable {
+    struct Entry: Codable, Sendable {
+        let key: Data
+        let data: Data
+        let collected: Date
+    }
+    let route: BridgeRouteIdentity
+    let bridgeID: UUID
+    let credentialProof: Data
+    let entries: [Entry]
+
+    static let maximumBytes = 300 * 1024
+    static let maximumAge: TimeInterval = 75
+
+    static func proof(_ material: Data, key: SymmetricKey) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: material, using: key))
+    }
+    static func binding(_ route: BridgeRouteIdentity, _ bridgeID: UUID) -> String {
+        "tmbridge.v1.snapshot." + route.serverID.uuidString + "." + route.credentialScope + "." + bridgeID.uuidString
+    }
+    func seal(key: SymmetricKey) throws -> Data {
+        try BridgeCipher.seal(self, key: key, binding: Self.binding(route, bridgeID))
+    }
+    static func entry(in host: BridgeAvailability, credentialMaterial: Data,
+                      operation: BridgeOperation, payload: BridgePayload,
+                      key: SymmetricKey, now: Date = Date()) throws -> Entry? {
+        guard BridgeReadCachePolicy.permits(operation, payload),
+              host.available(at: now, for: operation), let sealed = host.sealedReadSnapshot else { return nil }
+        let snapshot = try BridgeCipher.open(Self.self, data: sealed, key: key,
+                                            binding: binding(host.route, host.bridgeID))
+        guard snapshot.route == host.route, snapshot.bridgeID == host.bridgeID,
+              snapshot.entries.count <= BridgeReadCachePolicy.warmReads.count,
+              snapshot.credentialProof == proof(credentialMaterial, key: key) else { return nil }
+        let cacheKey = try BridgeReadCachePolicy.key(operation, payload)
+        return snapshot.entries.first {
+            $0.key == cacheKey && $0.collected <= now.addingTimeInterval(10) &&
+            now.timeIntervalSince($0.collected) <= maximumAge && $0.data.count <= maximumBytes
+        }
+    }
+}
+
 struct BridgeReplyEnvelope: Codable, Equatable, Sendable {
     let requestID: UUID
     let route: BridgeRouteIdentity

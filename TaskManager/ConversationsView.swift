@@ -20,6 +20,7 @@ struct ConversationsView: View {
     let api: TaskManagerAPI
     let settings: () -> Void
     @State private var sessions: [Conversation] = []
+    @State private var bridgeCached = false
     @State private var groups: [ConversationGroup] = []
     @State private var scope: ConversationScope = .all
     @State private var chosenScope: ConversationScope?
@@ -351,6 +352,11 @@ struct ConversationsView: View {
             loadRememberedCompletions()
             await reload()
         }
+        .modifier(BridgeCacheModeMonitor(api: api, cached: $bridgeCached))
+        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
+            guard api.matchesBridgeCacheUpdate(event, resources: ["sessions", "groups"]) else { return }
+            Task { await reload() }
+        }
         .onChange(of: unreadCompletions) { _, _ in saveRememberedCompletions() }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
@@ -604,6 +610,7 @@ struct ConversationsView: View {
 
     private var sessionList: some View {
         List(selection: isCompactNavigation || usesDuoBookLayout ? nil : splitSessionSelection) {
+            if bridgeCached { BridgeCachedListNotice() }
             if let error { Text(error).foregroundStyle(.red) }
             ForEach(ConversationListStatus.allCases) { status in
                 let rows = matches.filter {
@@ -1011,6 +1018,9 @@ struct ConversationsView: View {
     // cap concurrent tail requests instead of fetching all session histories.
     @MainActor private func loadPreview(for session: Conversation, version: RowPreviewKey) async {
         guard session.locked != true, previews[session.id]?.version != version else { return }
+        // A Bridge has high per-request latency. Do not create a CloudKit
+        // job for each visible list row; explicit history preview still works.
+        if api.hasResourceRouter, await api.currentRouteMode() != "connected" { return }
         do {
             try await Task.sleep(for: .milliseconds(120))
             while loadingPreviews.count >= 4 || loadingPreviews.contains(session.id) {
@@ -1018,6 +1028,7 @@ struct ConversationsView: View {
             }
             try Task.checkCancellation()
             guard previews[session.id]?.version != version, listRevision == version.revision else { return }
+            if api.hasResourceRouter, await api.currentRouteMode() != "connected" { return }
             loadingPreviews.insert(session.id)
             defer { loadingPreviews.remove(session.id) }
             let preview = try await api.conversationPreview(session.id)
@@ -2770,6 +2781,12 @@ private struct TranscriptView: View {
                 if !history.loaded && history.turns.isEmpty { initialHistoryError = error.localizedDescription }
                 else { actionError = error.localizedDescription }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
+            guard paused, api.matchesBridgeCacheUpdate(event, resources: ["messages"]),
+                  event.userInfo?["ids"] as? [String] == [conversation.id],
+                  event.userInfo?["isLatestHistory"] as? Bool == true else { return }
+            Task { try? await refreshHistory() }
         }
         .task(id: generation) { await connect() }
         .onChange(of: hasLiveAwaitingInput) { _, awaiting in onAwaitingState(awaiting) }

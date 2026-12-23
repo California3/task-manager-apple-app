@@ -169,7 +169,7 @@ struct ServerSettings: View {
                     .accessibilityIdentifier("server-bridge-pending")
                 }
             } header: { Text("iCloud Bridge") }
-            footer: { Text("Use your configured connection method first, then a Mac Bridge when the network is unreachable. Bridge responses are asynchronous.") }
+            footer: { Text("Use your configured connection first. Bridge lists reuse recent cached data and refresh asynchronously. Cached means the server or Bridge is temporarily unavailable; writes still wait for a server acknowledgement.") }
         }
     }
 

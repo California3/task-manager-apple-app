@@ -37,21 +37,23 @@ enum BridgeMobileConnection {
                      sync: ServerProfileSync) throws -> TaskManagerAPI {
         guard !debugFixture, !direct.hasResourceRouter,
               let selected = eligibleProfile(profile, sync: sync),
-              let identity = sync.bridgeAccountIdentity else { return direct }
+              let identity = sync.bridgeAccountIdentity,
+              let credential = sync.credentials(for: selected) else { return direct }
         let journal = try BridgeJournal.local(identity: identity)
         let container = CKContainer(identifier: BridgeCloudStore.proposedContainer)
-        let cloud = BridgeClient(container: container, journal: journal)
+        let cloud = BridgeClient(container: container, journal: journal,
+            snapshotCredential: credential.bridgeSnapshotMaterial(for: selected.route))
         let coordinator = BridgeRouteCoordinator(route: selected.bridgeIdentity, direct: direct,
             cloud: cloud, journal: journal, identity: identity,
             identityCheck: { sync.bridgeAccountIdentity },
             fallbackCheck: {
                 sync.bridgeProfile(matching: selected)?.bridgeIdentity == selected.bridgeIdentity &&
-                fallbackEnabled(for: selected)
+                sync.credentials(for: selected) == credential && fallbackEnabled(for: selected)
             })
         return direct.withResourceRouter({ call in try await coordinator.perform(call) },
                                          mode: { await coordinator.currentMode() },
                                          download: { call in try await coordinator.download(call) },
-                                         probeNormalRoute: { await coordinator.checkNormalRoute() })
+                                         probeNormalRoute: { await coordinator.checkNormalRoute() }, cacheID: coordinator.cacheID)
     }
 
     /// For routes with a bootstrap handshake (Executor Lock), permit an
@@ -71,7 +73,8 @@ enum BridgeMobileConnection {
                   let selected = eligibleProfile(profile, sync: sync), fallbackEnabled(for: selected),
                   let identity = sync.bridgeAccountIdentity else { throw error }
             let journal = try BridgeJournal.local(identity: identity)
-            let cloud = BridgeClient(container: CKContainer(identifier: BridgeCloudStore.proposedContainer), journal: journal)
+            let cloud = BridgeClient(container: CKContainer(identifier: BridgeCloudStore.proposedContainer), journal: journal,
+                snapshotCredential: proposed.bridgeSnapshotMaterial(for: selected.route))
             let coordinator = BridgeRouteCoordinator(route: selected.bridgeIdentity, normalProvider: {
                     guard sync.bridgeAccountIdentity == identity,
                           credentialsMatch(selected, sync: sync, proposed: proposed) else {
@@ -89,7 +92,7 @@ enum BridgeMobileConnection {
             return placeholder.withResourceRouter({ try await coordinator.perform($0) },
                 mode: { await coordinator.currentMode() }, download: { try await coordinator.download($0) },
                 probeNormalRoute: { await coordinator.checkNormalRoute() }, deferred: true,
-                resolveNormalRoute: { await coordinator.resolvedNormalClient() })
+                resolveNormalRoute: { await coordinator.resolvedNormalClient() }, cacheID: coordinator.cacheID)
         }
     }
 

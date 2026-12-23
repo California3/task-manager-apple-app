@@ -14,6 +14,7 @@ struct WikiWorkspaceView: View {
     @State private var query = ""
     @State private var tag: String? = nil
     @State private var pages: WikiPageIndex?
+    @State private var bridgeCached = false
     @State private var tags: [WikiPageIndex.Tag] = []
     @State private var error: String?
     @State private var configuration = false
@@ -80,6 +81,11 @@ struct WikiWorkspaceView: View {
         .onChange(of: showsInputs) { _, presented in
             if !presented { inputUsesGroupedSurface = false }
         }
+        .modifier(BridgeCacheModeMonitor(api: api, cached: $bridgeCached))
+        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
+            guard api?.matchesBridgeCacheUpdate(event, resources: ["wikiPages", "wikiSearch"]) == true else { return }
+            Task { await load() }
+        }
         .task(id: Search(text: query, tag: tag)) {
             if !query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
@@ -100,6 +106,7 @@ struct WikiWorkspaceView: View {
 
     private func directory(isSplit: Bool) -> some View {
         let index = List {
+            if bridgeCached { BridgeCachedListNotice() }
             if api != nil {
                 Section {
                     Button {

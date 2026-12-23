@@ -56,6 +56,8 @@ struct BridgeAvailability: Codable, Equatable, Sendable {
     let lastSeen: Date
     let supported: Set<BridgeOperation>
     var hostName: String? = nil
+    // Optional, encrypted list snapshot; older clients ignore this field.
+    var sealedReadSnapshot: Data? = nil
 
     func available(at now: Date, for operation: BridgeOperation, maxAge: TimeInterval = 120) -> Bool {
         enabled && route.valid && supported.contains(operation) &&
@@ -191,6 +193,40 @@ enum BridgeReadResource: String, Codable, CaseIterable, Sendable {
     static let reservedIDs: Set<String> = ["settings", "unlock", "lock", "token", "config",
         "credentials", "admin", "groups", "runners", "runner-models", "search",
         "notify", "browse-dirs", "download", "preview", "exec", "terminal", "command"]
+}
+
+/// Only presentation reads may reuse cached data. Health, lifecycle state,
+/// control queues, authorization, attachments and mutation preflights stay live.
+enum BridgeReadCachePolicy {
+    static func permits(_ operation: BridgeOperation, _ payload: BridgePayload) -> Bool {
+        guard operation == .nativeRead, let read = payload.nativeRead, read.validated else { return false }
+        switch read.resource {
+        case .sessions, .groups, .tasks, .todos, .wikiPages, .wikiSearch, .messages,
+             .messageSearch, .files, .skills, .metricsSheets:
+            return true
+        default: return false
+        }
+    }
+
+    static func key(_ operation: BridgeOperation, _ payload: BridgePayload) throws -> Data {
+        struct Key: Encodable { let operation: BridgeOperation; let payload: BridgePayload }
+        var normalized = payload
+        if let read = payload.nativeRead {
+            normalized.nativeRead = .init(resource: read.resource, ids: read.ids,
+                query: read.query.sorted { $0.name < $1.name })
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(Key(operation: operation, payload: normalized))
+    }
+
+    static let warmReads: [BridgeNativeRead] = [
+        .init(resource: .sessions, ids: [], query: [.init(name: "light", value: "true")]),
+        .init(resource: .groups, ids: [], query: []),
+        .init(resource: .tasks, ids: [], query: []),
+        .init(resource: .todos, ids: [], query: []),
+        .init(resource: .wikiPages, ids: [], query: [.init(name: "fields", value: "meta")])
+    ]
 }
 
 struct BridgeQueryValue: Codable, Equatable, Sendable {
