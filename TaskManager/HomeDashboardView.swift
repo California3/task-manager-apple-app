@@ -1,0 +1,664 @@
+import SwiftUI
+
+// The shell owns tab/module navigation so Home never presents duplicate copies
+// of the same workspace module or opens a web view for a native destination.
+enum HomeModuleShortcut: String, Equatable {
+    case todos, files, mails, notifications, systemStatus, notebook
+}
+
+enum HomeDestination {
+    case chats, wiki, tasks, more
+    case module(HomeModuleShortcut)
+    case entity(WorkspaceNotificationDestination)
+    case notification(WorkspaceNotification)
+}
+
+struct HomeDashboardView: View {
+    let api: TaskManagerAPI
+    let isVisible: Bool
+    let open: (HomeDestination) -> Void
+    let openSettings: () -> Void
+
+    @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var slices: [Section: Snapshot] = [:]
+    @State private var failed: Set<Section> = []
+    @State private var running = false
+    @State private var lastSecondary: Date?
+    @State private var cacheMode = ""
+    @State private var lastSuccess: Date?
+    @State private var partiallyOpen = false
+    @State private var horizontalDivision: CGRect?
+
+    private enum Section: String, CaseIterable {
+        case chats, tasks, wiki, notifications, todos, files, mail, notebook, system
+
+        var title: String {
+            switch self {
+            case .chats: "Chats"
+            case .tasks: "Tasks"
+            case .wiki: "Wiki"
+            case .notifications: "Notifications"
+            case .todos: "Todos"
+            case .files: "Files"
+            case .mail: "Mail"
+            case .notebook: "Notebook"
+            case .system: "System status"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .chats: "bubble.left.and.bubble.right.fill"
+            case .tasks: "checklist"
+            case .wiki: "book.fill"
+            case .notifications: "bell.fill"
+            case .todos: "checkmark.circle.fill"
+            case .files: "folder.fill"
+            case .mail: "envelope.fill"
+            case .notebook: "note.text"
+            case .system: "gauge.with.dots.needle.67percent"
+            }
+        }
+        var tint: Color {
+            switch self {
+            case .chats: .blue
+            case .tasks: .teal
+            case .wiki: .indigo
+            case .notifications: .orange
+            case .todos: .green
+            case .files: .blue
+            case .mail: .purple
+            case .notebook: .orange
+            case .system: .secondary
+            }
+        }
+        var destination: HomeDestination {
+            switch self {
+            case .chats: .chats
+            case .tasks: .tasks
+            case .wiki: .wiki
+            case .notifications: .module(.notifications)
+            case .todos: .module(.todos)
+            case .files: .module(.files)
+            case .mail: .module(.mails)
+            case .notebook: .module(.notebook)
+            case .system: .module(.systemStatus)
+            }
+        }
+    }
+
+    private struct Entry: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        var date: Date? = nil
+        var tint: Color = .secondary
+        var icon: String = "circle.fill"
+        var progress: Double? = nil
+        let destination: HomeDestination
+    }
+
+    private struct Snapshot {
+        var detail: String
+        var rows: [Entry]
+        var attention: [Entry] = []
+        var primaryCount: Int? = nil
+        var secondaryCount: Int? = nil
+        var gauges: [GaugeValue] = []
+    }
+
+    private struct GaugeValue: Identifiable {
+        let title: String
+        let value: Double?
+        var id: String { title }
+    }
+
+    // Only aggregate metadata is decoded. Home never loads message bodies,
+    // attachments, admin keys, executor credentials, or protected values.
+    private struct MailboxIndex: Decodable {
+        struct Account: Decodable { let id: String }
+        let accounts: [Account]
+    }
+
+    private struct MailIndex: Decodable {
+        struct Message: Decodable {
+            let id: String
+            let subject: String?
+            let datetimeReceived: Double?
+        }
+        let messages: [Message]
+    }
+
+    var body: some View {
+        if #available(iOS 27.1, *) {
+            dashboard.onHingeChange { _, context in
+                partiallyOpen = context.hinge?.status == .partiallyOpen
+            }
+        } else {
+            dashboard
+        }
+    }
+
+    private var dashboard: some View {
+        NavigationStack {
+            GeometryReader { viewport in
+                let width = viewport.size.width
+                let height = viewport.size.height
+                let columns = typeSize.isAccessibilitySize || width < 650 ? 1 : (width >= 1130 ? 3 : 2)
+                let inset: CGFloat = width < 650 ? 16 : 24
+                if let division = horizontalDivision, division.minY > 48, division.maxY < height - 48 {
+                    // Portrait half-fold has an actual reserved horizontal
+                    // division. Keep both panes independently scrollable.
+                    VStack(spacing: 0) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                overview(width: width)
+                                attentionSection
+                            }
+                            .padding(inset)
+                        }
+                        .refreshable { await refresh(force: true) }
+                        .frame(height: max(0, division.minY - 8))
+                        .accessibilityIdentifier("home-tabletop-summary")
+                        Color.clear.frame(height: division.height + 16)
+                            .accessibilityHidden(true)
+                        ScrollView {
+                            cardGrid(Section.allCases, columns: columns)
+                                .padding(inset)
+                        }
+                        .frame(maxHeight: .infinity)
+                        .accessibilityIdentifier("home-tabletop-modules")
+                    }
+                    .workspacePaneCanvas(palette.grouped)
+                } else if bookFixtureOrHinge && width >= 590 && width > height {
+                    // Align a deliberate gap to the book hinge in window
+                    // coordinates, compensating for the asymmetric system rail.
+                    let hinge = ((width + viewport.safeAreaInsets.trailing - viewport.safeAreaInsets.leading) / 2)
+                    let leading = min(width - 220, max(220, hinge - 8))
+                    HStack(spacing: 16) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                overview(width: leading)
+                                attentionSection
+                                cardGrid([.chats, .tasks, .wiki], columns: 1)
+                            }
+                            .padding(12)
+                        }
+                        .refreshable { await refresh(force: true) }
+                        .frame(width: leading)
+                        .accessibilityIdentifier("home-book-primary")
+                        ScrollView {
+                            cardGrid([.notifications, .todos, .files, .mail, .notebook, .system], columns: 1)
+                                .padding(12)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("home-book-secondary")
+                    }
+                    .workspacePaneCanvas(palette.grouped)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 22) {
+                            overview(width: width)
+                            attentionSection
+                            cardGrid(Section.allCases, columns: columns)
+                        }
+                        .padding(.horizontal, inset)
+                        .padding(.top, 12)
+                        .padding(.bottom, 22)
+                        .frame(maxWidth: 1220)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .refreshable { await refresh(force: true) }
+                    .accessibilityIdentifier("home-dashboard")
+                    .workspacePaneCanvas(palette.grouped)
+                }
+            }
+            .background {
+                if #available(iOS 27.1, *) {
+                    DuoHorizontalDivisionProbe(observesHinge: partiallyOpen) { horizontalDivision = $0 }
+                }
+            }
+            .navigationTitle("Home")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button("Refresh Home", systemImage: "arrow.clockwise") {
+                        Task { await refresh(force: true) }
+                    }
+                    .disabled(running)
+                    .accessibilityIdentifier("home-refresh")
+                    Button("Connection Settings", systemImage: "gearshape", action: openSettings)
+                        .accessibilityIdentifier("home-settings")
+                }
+            }
+        }
+        .task(id: isVisible && scenePhase == .active) {
+            guard isVisible && scenePhase == .active else { return }
+            // Lifecycle-bound, read-only polling. Other tabs and background
+            // scenes do not keep the dashboard querying the server.
+            while !Task.isCancelled {
+                await refresh(force: lastSecondary == nil)
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+    }
+
+    private var bookFixtureOrHinge: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        let fixture = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] != nil
+            && ProcessInfo.processInfo.environment["TM_UI_DUO_BOOK"] == "1"
+        #else
+        let fixture = false
+        #endif
+        return partiallyOpen || fixture
+    }
+
+    private func cardGrid(_ sections: [Section], columns: Int) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 14, alignment: .top),
+                                  count: columns), alignment: .leading, spacing: 14) {
+            ForEach(sections, id: \.self) { section in
+                moduleCard(section)
+            }
+        }
+    }
+
+    private func overview(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Workspace").font(.title.bold())
+                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: 6) {
+                        Image(systemName: cacheMode == "cached" ? "clock.arrow.circlepath" :
+                                cacheMode == "bridged" ? "icloud" : "server.rack")
+                            .foregroundStyle(.secondary)
+                        Text(api.baseURL.host ?? "Task Manager")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if cacheMode == "bridged" || cacheMode == "cached" {
+                            Text(cacheMode == "cached" ? "Cached" : "Bridged")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.subheadline)
+                    .accessibilityIdentifier("home-server")
+                }
+                Spacer(minLength: 0)
+                if running { ProgressView().controlSize(.small).accessibilityLabel("Refreshing") }
+            }
+            let columns = typeSize.isAccessibilitySize || width < 295 ? 1 : (width >= 650 ? 4 : 2)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10), count: columns), spacing: 10) {
+                summaryTile("Awaiting", count: slices[.chats]?.primaryCount,
+                            icon: "questionmark.bubble", tint: .orange, destination: .chats)
+                summaryTile("Active chats", count: slices[.chats]?.secondaryCount,
+                            icon: "bubble.left.and.bubble.right", tint: .blue, destination: .chats)
+                summaryTile("Active tasks", count: slices[.tasks]?.primaryCount,
+                            icon: "checklist", tint: .teal, destination: .tasks)
+                summaryTile("Events · 12h", count: slices[.notifications]?.primaryCount,
+                            icon: "bell", tint: .purple, destination: .module(.notifications))
+            }
+            if let lastSuccess {
+                HStack(spacing: 4) {
+                    Text("Last checked")
+                    Text(lastSuccess, style: .time)
+                    if !failed.isEmpty { Text("· Some updates unavailable") }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("home-last-updated")
+            }
+        }
+    }
+
+    private func summaryTile(_ label: String, count: Int?, icon: String, tint: Color,
+                             destination: HomeDestination) -> some View {
+        Button { open(destination) } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                Image(systemName: icon).font(.subheadline.weight(.semibold))
+                    .foregroundStyle(tint)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(count.map { $0.formatted() } ?? "—")
+                        .font(.title2.bold().monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text(label)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(count.map { $0.formatted() } ?? "Not available")
+        .accessibilityIdentifier("home-overview-" + label.lowercased().replacingOccurrences(of: " ", with: "-"))
+    }
+
+    @ViewBuilder private var attentionSection: some View {
+        let entries = [Section.chats, .tasks, .todos].flatMap { slices[$0]?.attention ?? [] }
+            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Needs attention", systemImage: "exclamationmark.circle")
+                    .font(.headline)
+                    .foregroundStyle(Color.orange)
+                    .accessibilityAddTraits(.isHeader)
+                VStack(spacing: 0) {
+                    ForEach(Array(entries.prefix(4).enumerated()), id: \.element.id) { index, entry in
+                        if index > 0 { Divider().padding(.leading, 34) }
+                        activityRow(entry)
+                            .padding(.vertical, 10)
+                    }
+                    if entries.count > 4 {
+                        Text("More in Chats, Tasks and Todos")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
+                    }
+                }
+                .padding(14)
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .accessibilityIdentifier("home-attention")
+            }
+        }
+    }
+
+    private func moduleCard(_ section: Section) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button { open(section.destination) } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: section.icon)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(section.tint)
+                        .frame(width: 32, height: 32)
+                        .background(section.tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityHidden(true)
+                    Text(section.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 3)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("home-module-" + section.rawValue)
+            if let data = slices[section] {
+                Text(data.detail)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("home-summary-" + section.rawValue)
+                if failed.contains(section) {
+                    Label("Update unavailable · last loaded snapshot", systemImage: "clock.arrow.circlepath")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !data.gauges.isEmpty {
+                    ForEach(data.gauges) { metric in
+                        gauge(metric)
+                    }
+                }
+                if data.rows.isEmpty && data.gauges.isEmpty {
+                    Text(section == .notifications ? "No events in the last 12 hours" : "No recent items")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                } else {
+                    ForEach(Array(data.rows.prefix(3).enumerated()), id: \.element.id) { index, row in
+                        Divider()
+                        activityRow(row)
+                    }
+                }
+            } else if failed.contains(section) {
+                Label("Unavailable", systemImage: "exclamationmark.circle")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 10)
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading…").font(.footnote).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 10)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func activityRow(_ entry: Entry) -> some View {
+        Button { open(entry.destination) } label: {
+            HStack(alignment: .top, spacing: 9) {
+                Image(systemName: entry.icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(entry.tint)
+                    .frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(entry.title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if !entry.detail.isEmpty {
+                            Text(entry.detail)
+                                .foregroundStyle(entry.tint)
+                        }
+                        if let date = entry.date {
+                            Text(date, style: .relative)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption)
+                    if let progress = entry.progress {
+                        ProgressView(value: min(100, max(0, progress)), total: 100)
+                            .tint(entry.tint)
+                            .accessibilityLabel("Progress")
+                    }
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("home-row-" + entry.id)
+    }
+
+    @ViewBuilder private func gauge(_ metric: GaugeValue) -> some View {
+        if let value = metric.value, value.isFinite {
+            Gauge(value: min(100, max(0, value)), in: 0...100) {
+                Text(metric.title).font(.caption)
+            } currentValueLabel: {
+                Text(value.formatted(.number.precision(.fractionLength(0))) + "%")
+                    .font(.caption.monospacedDigit())
+            }
+            .gaugeStyle(.linearCapacity)
+            .tint(value >= 90 ? .orange : .teal)
+        } else {
+            LabeledContent(metric.title, value: "Not reported")
+                .font(.caption)
+        }
+    }
+
+    @MainActor private func refresh(force: Bool) async {
+        guard !running, isVisible, scenePhase == .active, !Task.isCancelled else { return }
+        running = true
+        defer { running = false }
+
+        cacheMode = await api.currentRouteMode()
+        let secondary = force || lastSecondary.map { Date().timeIntervalSince($0) >= 180 } != false
+
+        // Three core requests at a time; never fan out across every module on
+        // every tick. Each section publishes independently, including failures.
+        async let chats: Void = update(.chats) { try await chatSnapshot() }
+        async let tasks: Void = update(.tasks) { try await workSnapshot(.tasks) }
+        async let notices: Void = update(.notifications) { try await noticeSnapshot() }
+        _ = await (chats, tasks, notices)
+        guard !Task.isCancelled else { return }
+        if secondary {
+            async let wiki: Void = update(.wiki) { try await wikiSnapshot() }
+            async let todos: Void = update(.todos) { try await workSnapshot(.todos) }
+            async let files: Void = update(.files) { try await fileSnapshot() }
+            _ = await (wiki, todos, files)
+            guard !Task.isCancelled else { return }
+            async let mail: Void = update(.mail) { try await mailSnapshot() }
+            async let system: Void = update(.system) { try await systemSnapshot() }
+            async let notebook: Void = update(.notebook) { try await notebookSnapshot() }
+            _ = await (mail, system, notebook)
+            if !Task.isCancelled { lastSecondary = Date() }
+        }
+    }
+
+    @MainActor private func update(_ section: Section, load: () async throws -> Snapshot) async {
+        do {
+            let data = try await load()
+            guard !Task.isCancelled else { return }
+            slices[section] = data
+            failed.remove(section)
+            lastSuccess = Date()
+        } catch {
+            guard !Task.isCancelled else { return }
+            failed.insert(section)
+        }
+    }
+
+    private func date(_ epoch: Double?) -> Date? {
+        guard let epoch, epoch.isFinite, epoch > 0 else { return nil }
+        return Date(timeIntervalSince1970: epoch)
+    }
+
+    private func chatSnapshot() async throws -> Snapshot {
+        let sessions = try await api.conversations().filter { $0.locked != true }
+        let ordered = sessions.sorted { ($0.updatedAt ?? $0.createdAt ?? 0) > ($1.updatedAt ?? $1.createdAt ?? 0) }
+        let awaiting = ordered.filter { $0.running != false && $0.awaitingUserQuestion == true }
+        let active = ordered.filter { $0.listStatus(unreadCompletion: false) != .ended }
+        func entry(_ chat: Conversation) -> Entry {
+            let status = chat.listStatus(unreadCompletion: false)
+            let tint: Color = status == .awaiting ? .orange :
+                ([.attending, .working, .watching].contains(status) ? .blue : .secondary)
+            return Entry(id: "chat-" + chat.id, title: chat.displayTitle, detail: status.title,
+                         date: date(chat.updatedAt ?? chat.createdAt), tint: tint,
+                         icon: status == .awaiting ? "questionmark.bubble" : "bubble.left",
+                         destination: .entity(.session(chat.id, event: nil)))
+        }
+        return Snapshot(detail: "\(active.count) active · \(awaiting.count) awaiting",
+                        rows: ordered.prefix(3).map(entry), attention: awaiting.prefix(4).map(entry),
+                        primaryCount: awaiting.count, secondaryCount: active.count)
+    }
+
+    private func workSnapshot(_ kind: WorkItem.Kind) async throws -> Snapshot {
+        let rows = try await api.items(kind).filter { $0.archived != true }.sorted { $0.updated > $1.updated }
+        let inProgress = Set(["running", "working", "waiting_user", "paused", "blocked"])
+        let completed = Set(["done", "success", "completed", "failed", "error", "cancelled", "canceled", "skipped", "archived"])
+        let issues = Set(["waiting_user", "blocked", "failed", "error"])
+        let active = rows.filter { inProgress.contains($0.status) }
+        let terminalBoundary = Date().addingTimeInterval(-86400)
+        let attention = rows.filter {
+            issues.contains($0.status) && (!completed.contains($0.status) || $0.updated >= terminalBoundary)
+        }
+        func entry(_ item: WorkItem) -> Entry {
+            let tint: Color = issues.contains(item.status) ? .orange :
+                inProgress.contains(item.status) ? .teal : .secondary
+            return Entry(id: kind.rawValue + "-" + item.id.value, title: item.title,
+                         detail: item.statusLabel, date: item.updated.timeIntervalSince1970 > 946684800 ? item.updated : nil, tint: tint,
+                         icon: issues.contains(item.status) ? "exclamationmark.circle" :
+                            (completed.contains(item.status) ? "checkmark.circle" : "circle.dashed"),
+                         progress: item.progress.flatMap { $0.isFinite && inProgress.contains(item.status) ? $0 : nil },
+                         destination: kind == .tasks ? .entity(.task(item.id.value)) : .module(.todos))
+        }
+        let queued = rows.filter { !completed.contains($0.status) && !inProgress.contains($0.status) }.count
+        return Snapshot(detail: "\(active.count) in progress · \(queued) queued",
+                        rows: rows.prefix(3).map(entry), attention: attention.prefix(4).map(entry),
+                        primaryCount: active.count, secondaryCount: queued)
+    }
+
+    private func wikiSnapshot() async throws -> Snapshot {
+        let index = try await api.wikiPages(query: "", tag: nil)
+        let ordered = index.rows.sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
+        let recent = ordered.filter { (date($0.updatedAt) ?? .distantPast) >= Date().addingTimeInterval(-86400) }.count
+        let text = index.bridgePartial == true ? "\(recent) updated · cached pages, last 24h" :
+            "\(recent) updated in the last 24h"
+        return Snapshot(detail: text, rows: ordered.prefix(3).map {
+            Entry(id: "wiki-" + $0.id, title: $0.title, detail: ($0.tags ?? []).prefix(2).joined(separator: " · "),
+                  date: date($0.updatedAt), icon: "doc.text", destination: .entity(.wiki($0.id)))
+        })
+    }
+
+    private func noticeSnapshot() async throws -> Snapshot {
+        let notices = try await api.notificationHistory()
+        return Snapshot(detail: "\(notices.count) events in the last 12 hours", rows: notices.prefix(3).map {
+            Entry(id: "notice-\($0.id)", title: $0.title, detail: $0.kind, date: $0.date,
+                  icon: "bell", destination: $0.destination(base: api.baseURL).map(HomeDestination.entity) ?? .notification($0))
+        }, primaryCount: notices.count)
+    }
+
+    private func fileSnapshot() async throws -> Snapshot {
+        let catalog = try await api.globalFiles(.init())
+        let rows = catalog.files.sorted { ($0.uploadedAt ?? .distantPast) > ($1.uploadedAt ?? .distantPast) }
+        return Snapshot(detail: "\(catalog.facets.totalCount) files · recent uploads", rows: rows.prefix(3).map {
+            Entry(id: "file-" + $0.id, title: $0.localName, detail: ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file),
+                  date: $0.uploadedAt, icon: "doc", destination: .module(.files))
+        })
+    }
+
+    private func mailSnapshot() async throws -> Snapshot {
+        // Use the same read-only accounts and inbox API/bridge route as Mail.
+        // No force sync, mailbox mutation, or fetching entire message bodies.
+        let accounts: MailboxIndex = try await api.request(["api", "mails", "accounts"])
+        guard !accounts.accounts.isEmpty else { return Snapshot(detail: "No configured accounts", rows: []) }
+        var entries: [Entry] = []
+        var success = 0
+        for account in accounts.accounts.prefix(4) {
+            try Task.checkCancellation()
+            if let page: MailIndex = try? await api.request(["api", "mails", "accounts", account.id, "messages"],
+                                                             query: [.init(name: "limit", value: "100")]) {
+                success += 1
+                entries += page.messages.map { message in
+                    Entry(id: "mail-" + account.id + ":" + message.id, title: message.subject.flatMap { $0.isEmpty ? nil : $0 } ?? "No subject",
+                          detail: "Received", date: date(message.datetimeReceived), icon: "envelope", destination: .module(.mails))
+                }
+            }
+        }
+        guard success > 0 else { throw TaskManagerAPI.Failure.invalidResponse }
+        let detail = "\(success) of \(accounts.accounts.count) inboxes checked"
+        return Snapshot(detail: detail, rows: entries.sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }.prefix(3).map { $0 })
+    }
+
+    private func notebookSnapshot() async throws -> Snapshot {
+        // Direct-only when the existing Notebook API is not available via the
+        // CloudKit bridge allow-list; do not fall back to a different server.
+        let notes = try await api.notebookEntries(query: "").sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
+        return Snapshot(detail: "\(notes.count) notes · recent edits", rows: notes.prefix(3).map {
+            Entry(id: "note-" + $0.id, title: $0.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled",
+                  detail: "Updated", date: date($0.updatedAt), icon: "note.text",
+                  destination: .module(.notebook))
+        })
+    }
+
+    private func systemSnapshot() async throws -> Snapshot {
+        let status = try await api.workspaceSystemStatus()
+        var detail = "Server resource usage"
+        if let measured = date(status.ts), Date().timeIntervalSince(measured) > 90 {
+            detail = "Last reported resource usage"
+        }
+        return Snapshot(detail: detail, rows: [], gauges: [
+            GaugeValue(title: "CPU", value: status.cpu?.percent),
+            GaugeValue(title: "Memory", value: status.memory?.virtual?.measuredPercent),
+            GaugeValue(title: "Disk", value: status.disk?.measuredPercent)
+        ])
+    }
+}

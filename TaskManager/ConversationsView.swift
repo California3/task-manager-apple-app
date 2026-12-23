@@ -111,11 +111,13 @@ struct ConversationsView: View {
     private enum SessionRowPanel: Identifiable {
         case preview(Conversation)
         case files(Conversation)
+        case notebook(Conversation)
 
         var id: String {
             switch self {
             case .preview(let session): "preview-" + session.id
             case .files(let session): "files-" + session.id
+            case .notebook(let session): "notebook-" + session.id
             }
         }
     }
@@ -328,6 +330,9 @@ struct ConversationsView: View {
             }
         }
         .fullScreenCover(item: $rowPanel) { panel in
+            if case .notebook(let session) = panel {
+                NotebookWorkspace(api: api, session: session) { rowPanel = nil }
+            } else {
             NavigationStack {
                 Group {
                     switch panel {
@@ -335,6 +340,8 @@ struct ConversationsView: View {
                         SessionHistoryPreview(api: api, session: session)
                     case .files(let session):
                         WorkspaceFilesScreen(api: api, sessionID: session.id)
+                    case .notebook:
+                        EmptyView()
                     }
                 }
                 .navigationBarTitleDisplayMode(.inline)
@@ -343,6 +350,7 @@ struct ConversationsView: View {
                         Button("Done") { rowPanel = nil }
                     }
                 }
+            }
             }
         }
         .alert("Fork conversation?", isPresented: Binding(
@@ -964,6 +972,8 @@ struct ConversationsView: View {
                     .disabled(forkingSession)
                 Button("Workspace files", systemImage: "folder") { rowPanel = .files(session) }
                     .accessibilityIdentifier("chat-session-action-files")
+                Button("Session Note", systemImage: "note.text") { rowPanel = .notebook(session) }
+                    .accessibilityIdentifier("chat-session-action-note")
                 Button("Rename", systemImage: "pencil") { editor = .rename(session) }
                 Divider()
                 if session.running == true {
@@ -1763,6 +1773,7 @@ private struct TranscriptView: View {
     @State private var resuming = false
     @State private var serverStopped = false
     @State private var showsSessionDetails = false
+    @State private var showsNotebook = false
     @State private var showsWorkspaceFiles = false
     @State private var deferredWorkspaceFiles = false
     @State private var detailPage: SessionPage = .chat
@@ -2599,7 +2610,7 @@ private struct TranscriptView: View {
         .navigationTitle(conversation.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .modifier(FixedChatTitle())
-        .onChange(of: panel == nil && inlineArtifactReference == nil && !showsSessionDetails && !showsWorkspaceFiles
+        .onChange(of: panel == nil && inlineArtifactReference == nil && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
                   && messageFork == nil && selectionMessage == nil && history.loaded
                   && visibleCompletionRow != nil && visibleCompletionRow == completionRow
                   && navigation.target == nil && !restoringSceneReadingPosition && scenePhase == .active,
@@ -2712,6 +2723,9 @@ private struct TranscriptView: View {
             // rather than tinting the glass itself or painting a new strip.
             onDetailSurface(presented)
             if !presented { revealTimelineAfterReturning() }
+        }
+        .fullScreenCover(isPresented: $showsNotebook) {
+            NotebookWorkspace(api: api, session: conversation) { showsNotebook = false }
         }
         .fullScreenCover(item: $inlineArtifactReference) { artifact in
             ArtifactFullPage(api: api, sessionID: conversation.id, artifactID: artifact.id,
@@ -3405,6 +3419,13 @@ private struct TranscriptView: View {
             }
                 .disabled(transcriptReloadRequest != nil)
                 .accessibilityIdentifier("chat-reload-messages")
+            if conversation.locked != true {
+                Button("Session Note", systemImage: "note.text") {
+                    dismissComposerKeyboard()
+                    showsNotebook = true
+                }
+                .accessibilityIdentifier("chat-session-note")
+            }
             Button("Copy session title", systemImage: "document.on.document") {
                 UIPasteboard.general.string = conversation.displayTitle
             }

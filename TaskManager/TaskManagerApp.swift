@@ -11,10 +11,11 @@ struct TaskManagerApp: App {
 }
 
 private enum WorkspaceTab: String, CaseIterable {
-    case chats = "Chats", wiki = "Wiki", tasks = "Tasks", more = "More"
+    case home = "Home", chats = "Chats", wiki = "Wiki", tasks = "Tasks", more = "More"
 
     var icon: String {
         switch self {
+        case .home: "house"
         case .chats: "bubble.left.and.bubble.right"
         case .wiki: "book"
         case .tasks: "checklist"
@@ -89,6 +90,7 @@ private struct AppWindow: View {
     @State private var wikiUsesGroupedSurface = false
     @State private var moreUsesReadingSurface = false
     @State private var requestedNotification: WorkspaceNotification?
+    @State private var requestedHomeModule: HomeModuleShortcut?
     @State private var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationWebPage: WorkspaceWebPresentation?
     @Environment(\.colorScheme) private var colorScheme
@@ -122,7 +124,7 @@ private struct AppWindow: View {
                             if usesSideTabs || wideViewport {
                                 // One surface underneath the whole window and
                                 // the glass rail, not a separately painted strip.
-                                let grouped = selectedTab == .tasks ||
+                                let grouped = selectedTab == .home || selectedTab == .tasks ||
                                     (selectedTab == .chats && chatsUsesGroupedSurface) ||
                                     (selectedTab == .wiki && wikiUsesGroupedSurface) ||
                                     (selectedTab == .more && !moreUsesReadingSurface)
@@ -329,6 +331,7 @@ private struct AppWindow: View {
         api?.transport.invalidateAndCancel()
         api = nil
         requestedNotification = nil
+        requestedHomeModule = nil
         requestedEntity = nil
         notificationWebPage = nil
         restoringTailnet = false
@@ -378,6 +381,23 @@ private struct AppWindow: View {
         }
     }
 
+    private func openHomeDestination(_ target: HomeDestination, api: TaskManagerAPI) {
+        guard self.api?.baseURL == api.baseURL else { return }
+        switch target {
+        case .chats: selectedTab = .chats
+        case .wiki: selectedTab = .wiki
+        case .tasks: selectedTab = .tasks
+        case .more: selectedTab = .more
+        case .module(let module):
+            requestedHomeModule = module
+            selectedTab = .more
+        case .entity(let entity): openNotificationEntity(entity, api: api)
+        case .notification(let item):
+            requestedNotification = item
+            selectedTab = .more
+        }
+    }
+
     @ViewBuilder
     private func workspaceTabs(_ api: TaskManagerAPI) -> some View {
         if usesSideTabs {
@@ -386,6 +406,9 @@ private struct AppWindow: View {
             }
         } else {
             TabView(selection: $selectedTab) {
+                Tab("Home", systemImage: WorkspaceTab.home.icon, value: .home) {
+                    AnyView(workspaceTab(.home, api: api).toolbar(.automatic, for: .tabBar))
+                }
                 Tab("Chats", systemImage: WorkspaceTab.chats.icon, value: .chats) {
                     AnyView(workspaceTab(.chats, api: api).toolbar(.automatic, for: .tabBar))
                 }
@@ -406,6 +429,10 @@ private struct AppWindow: View {
     @ViewBuilder
     private func workspaceTab(_ tab: WorkspaceTab, api: TaskManagerAPI) -> some View {
         switch tab {
+        case .home:
+            HomeDashboardView(api: api, isVisible: selectedTab == .home && !showingSettings,
+                              open: { openHomeDestination($0, api: api) },
+                              openSettings: { showingSettings = true })
         case .chats:
             ConversationsView(
                 api: api,
@@ -422,7 +449,7 @@ private struct AppWindow: View {
         case .tasks:
             WorkspaceView(api: api, kind: .tasks, requestedEntity: $requestedEntity) { showingSettings = true }
         case .more:
-            MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface, requestedNotification: $requestedNotification, openNotificationEntity: { openNotificationEntity($0, api: api) }) { showingSettings = true }
+            MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface, requestedNotification: $requestedNotification, requestedHomeModule: $requestedHomeModule, openNotificationEntity: { openNotificationEntity($0, api: api) }) { showingSettings = true }
         }
     }
 
@@ -443,6 +470,7 @@ private struct AppWindow: View {
             showingDemo = false
             api = client
             requestedNotification = nil
+            requestedHomeModule = nil
             requestedEntity = nil
             notificationWebPage = nil
             workspaceID = UUID()
@@ -456,6 +484,7 @@ private struct AppWindow: View {
             showingDemo = true
             api = nil
             requestedNotification = nil
+            requestedHomeModule = nil
             requestedEntity = nil
             notificationWebPage = nil
             workspaceID = UUID()

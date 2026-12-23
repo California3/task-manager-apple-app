@@ -453,7 +453,47 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.replace_header("Authorization", "Bearer simulator-only")
         return False
 
+    def notebook_fixture(self):
+        request = urlsplit(self.path)
+        instance, separator, suffix = request.path.partition("/plugins/notebook/api/")
+        if not separator or not instance.startswith("/test-"):
+            return False
+        if self.headers.get("Authorization") != "Bearer simulator-only":
+            self.reply(403, {})
+            return True
+        with self.server.store_lock:
+            if not hasattr(self.server, "notebook_fixtures"):
+                self.server.notebook_fixtures = {}
+            store = self.server.notebook_fixtures.setdefault(instance, {
+                "folders": [{"id": "work", "name": "Work notes"}],
+                "notes": {"sample": {"id":"sample","title":"Fixture Session Note","content":"## First note\nSynthetic content.","folder":"work","rev":1}}
+            })
+            notes = store["notes"]
+            if self.command == "GET" and suffix == "folders":
+                self.reply(200, {"folders":store["folders"]})
+            elif self.command == "GET" and suffix == "notes":
+                self.reply(200, {"notes":[dict(n, excerpt="Synthetic note", updated_at=1760000000) for n in notes.values()]})
+            elif suffix.startswith("notes/") and self.command == "GET":
+                note = notes.get(suffix.split("/")[1])
+                self.reply(200, note) if note else self.reply(404, {})
+            elif self.command == "PUT" and suffix.startswith("notes/"):
+                key = suffix.split("/")[1]
+                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                note = notes.get(key)
+                if not note:
+                    self.reply(404,{})
+                elif payload.get("rev") != note["rev"] or payload.get("base_content") != note["content"]:
+                    self.reply(409,{})
+                else:
+                    note.update(title=payload["title"], content=payload["content"], rev=note["rev"]+1)
+                    self.reply(200, note)
+            else:
+                self.reply(404,{})
+        return True
+
     def do_GET(self):
+        if self.notebook_fixture():
+            return
         if self.executor_lock_route():
             return
         request = urlsplit(self.path)
@@ -1080,6 +1120,8 @@ document.querySelector('#write').onclick=async()=>{
             pass
 
     def write_chat(self):
+        if self.notebook_fixture():
+            return
         if self.executor_lock_route():
             return
         request = urlsplit(self.path)

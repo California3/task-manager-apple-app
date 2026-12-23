@@ -1013,6 +1013,54 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNotebookGlobalLibraryShowsFolderAndEntry() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let moreSide = app.buttons["workspace-side-tab-more"]
+        let moreNative = app.tabBars.buttons["More"]
+        let more = moreSide.exists ? moreSide : moreNative
+        XCTAssertTrue(more.waitForExistence(timeout: 8))
+        more.tap()
+        let notebook = app.buttons["more-module-notebook"]
+        if !notebook.isHittable { app.swipeUp() }
+        XCTAssertTrue(notebook.waitForExistence(timeout: 8))
+        notebook.tap()
+        let folder = app.staticTexts["Work notes"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 12))
+        folder.tap()
+        let entry = app.descendants(matching: .any)["notebook-note-sample"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        entry.tap()
+        XCTAssertTrue(app.staticTexts["Fixture Session Note"].waitForExistence(timeout: 12))
+        capture("Notebook — folders, notes, and detail")
+    }
+
+    @MainActor
+    func testSessionNotebookReadsAndSavesSameServerNote() throws {
+        let app = try openChat()
+        let menu = app.buttons["Conversation actions"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        menu.tap()
+        let entry = app.buttons["chat-session-note"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        let edit = app.buttons["notebook-edit-note"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["Fixture Session Note"].exists)
+        capture("Session Note — native detail")
+        edit.tap()
+        let title = app.textFields["notebook-editor-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        title.tap()
+        title.typeText(" Revised")
+        let save = app.buttons["notebook-editor-save"]
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Fixture Session Note Revised"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["notebook-edit-note"].exists)
+        capture("Session Note — revision saved")
+    }
+
+    @MainActor
     func testConversationActionsDoNotDuplicateSessionTools() throws {
         let app = try openChat()
         let workers = app.buttons["composer-workers"]

@@ -442,6 +442,21 @@ struct SessionRequests {
         expect("POST", "", body: ["title":"Note heading","content":"## Note heading\nBody"],
                basePath: notesPath, reply: #"{"id":"new-note","title":"Note heading"}"#)
         try check(try await api.createNotebookNote(from: "## Note heading\nBody").id == "new-note", "create distinct notebook note")
+        expect("GET", "", query: ["q":"search"], basePath: notesPath, reply: #"{"notes":[{"id":"session-1","title":"Example","folder":"folder-1","excerpt":"Summary","updated_at":1760000000}]}"#)
+        try check(try await api.notebookEntries(query: "search").first?.folder == "folder-1", "Notebook search returns a folder-scoped note")
+        expect("GET", "", basePath: "/work/plugins/notebook/api/folders", reply: #"{"folders":[{"id":"folder-1","name":"Work"}]}"#)
+        try check(try await api.notebookFolders().first?.name == "Work", "Notebook folder index")
+        expect("GET", "/session-1", basePath: notesPath, reply: #"{"id":"session-1","title":"Example","content":"Original","rev":4}"#)
+        let originalNote = try await api.notebookNote("session-1")
+        expect("PUT", "/session-1", body: ["title":"Updated","content":"Edited","rev":4,"base_content":"Original"],
+               basePath: notesPath, reply: #"{"id":"session-1","title":"Updated","content":"Edited plus remote changes","rev":5,"merged":true}"#)
+        let editedNote = try await api.updateNotebookNote(originalNote, title: "Updated", content: "Edited")
+        try check(editedNote.rev == 5 && editedNote.content == "Edited plus remote changes" && editedNote.merged == true,
+                  "revision-aware Notebook edits retain server-merged content")
+        expect("POST", "/ensure-session", body: ["sid":"session-1","title":"Example","fallback_content":"Earlier notes"],
+               basePath: notesPath, reply: #"{"note":{"id":"session-1"}}"#)
+        expect("GET", "/session-1", basePath: notesPath, reply: #"{"id":"session-1","title":"Example","content":"Earlier notes","rev":1}"#)
+        try check(try await api.ensureSessionNotebook(source).content == "Earlier notes", "existing session fallback only sent to established ensure API")
         let worker = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"running"}"#
         expect("POST", "/session-1/spawn-subagent", body: [
             "fork_from_sid":"session-1", "fork_up_to_message_id":"turn-1", "prompt":"[mode:ask] Why?", "title":"Ask: Why?", "inject_result":false

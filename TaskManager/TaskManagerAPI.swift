@@ -1064,6 +1064,100 @@ struct TaskManagerAPI {
         let id: String?
         let title: String?
         let content: String?
+        var folder: String? = nil
+        var rev: Int? = nil
+        var merged: Bool? = nil
+    }
+
+    struct NotebookEntry: Decodable, Identifiable, Hashable {
+        let id: String
+        let title: String?
+        let folder: String?
+        let excerpt: String?
+        let updatedAt: Double?
+    }
+
+    struct NotebookFolder: Decodable, Identifiable, Hashable {
+        let id: String
+        let name: String
+    }
+
+    private var notebookRoot: [String] { ["plugins", "notebook", "api"] }
+
+    func notebookEntries(query: String) async throws -> [NotebookEntry] {
+        struct Reply: Decodable { let notes: [NotebookEntry] }
+        let reply: Reply = try await request(notebookRoot + ["notes"], query: [.init(name: "q", value: query)])
+        return reply.notes
+    }
+
+    func notebookFolders() async throws -> [NotebookFolder] {
+        struct Reply: Decodable { let folders: [NotebookFolder] }
+        let reply: Reply = try await request(notebookRoot + ["folders"])
+        return reply.folders
+    }
+
+    func notebookNote(_ id: String) async throws -> NotebookNote {
+        let note: NotebookNote = try await request(notebookRoot + ["notes", id])
+        guard note.id == id, note.content != nil else { throw Failure.invalidResponse }
+        return note
+    }
+
+    func ensureSessionNotebook(_ session: Conversation) async throws -> NotebookNote {
+        struct Reply: Decodable { let note: NotebookNote }
+        let reply: Reply = try await request(notebookRoot + ["notes", "ensure-session"], body: JSONEncoder().encode([
+            "sid": session.id, "title": session.displayTitle, "fallback_content": session.notes ?? ""
+        ]))
+        guard reply.note.id == session.id else { throw Failure.invalidResponse }
+        return try await notebookNote(session.id)
+    }
+
+    func updateNotebookNote(_ note: NotebookNote, title: String, content: String) async throws -> NotebookNote {
+        struct Edit: Encodable { let title: String; let content: String; let rev: Int; let base_content: String }
+        guard let id = note.id, let rev = note.rev, let base = note.content else { throw Failure.invalidResponse }
+        let edit = Edit(title: title, content: content, rev: rev, base_content: base)
+        let saved: NotebookNote = try await request(notebookRoot + ["notes", id], method: "PUT", body: JSONEncoder().encode(edit))
+        guard saved.id == id, saved.content != nil, saved.rev != nil else { throw Failure.invalidResponse }
+        return saved
+    }
+
+    func newNotebookNote(title: String, content: String, folder: String?) async throws -> NotebookNote {
+        struct Input: Encodable {
+            let title: String; let content: String; let folder: String?
+            enum CodingKeys: CodingKey { case title, content, folder }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(title, forKey: .title); try c.encode(content, forKey: .content)
+                if let folder { try c.encode(folder, forKey: .folder) } else { try c.encodeNil(forKey: .folder) }
+            }
+        }
+        let note: NotebookNote = try await request(notebookRoot + ["notes"], body: JSONEncoder().encode(Input(title: title, content: content, folder: folder)))
+        guard let id = note.id, !id.isEmpty else { throw Failure.invalidResponse }
+        return note
+    }
+
+    func moveNotebookNote(_ id: String, folder: String?) async throws {
+        struct Input: Encodable {
+            let folder: String?
+            enum CodingKeys: CodingKey { case folder }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                if let folder { try c.encode(folder, forKey: .folder) } else { try c.encodeNil(forKey: .folder) }
+            }
+        }
+        let _: NoContent = try await request(notebookRoot + ["notes", id, "folder"], method: "PUT", body: JSONEncoder().encode(Input(folder: folder)))
+    }
+
+    func deleteNotebookNote(_ id: String) async throws {
+        let _: NoContent = try await request(notebookRoot + ["notes", id], method: "DELETE")
+    }
+
+    func saveNotebookFolder(id: String?, name: String) async throws {
+        let _: NoContent = try await request(notebookRoot + ["folders"] + (id.map { [$0] } ?? []),
+                                             method: id == nil ? "POST" : "PUT", body: JSONEncoder().encode(["name": name]))
+    }
+
+    func deleteNotebookFolder(_ id: String) async throws {
+        let _: NoContent = try await request(notebookRoot + ["folders", id], method: "DELETE")
     }
 
     func prependMessageToSessionNotes(_ text: String, in session: Conversation) async throws {

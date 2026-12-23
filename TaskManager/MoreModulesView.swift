@@ -4,11 +4,13 @@ struct MoreModulesView: View {
     let api: TaskManagerAPI
     @Binding var usesReadingSurface: Bool
     @Binding var requestedNotification: WorkspaceNotification?
+    @Binding var requestedHomeModule: HomeModuleShortcut?
     let openNotificationEntity: (WorkspaceNotificationDestination) -> Void
     let openSettings: () -> Void
     @State private var search = ""
     @State private var selectedModule: Module?
     @State private var showsMailSettings = false
+    @State private var showsNotebook = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.isWideWorkspace) private var wideWorkspace
     @Environment(\.workspaceUsesSideTabs) private var sideWorkspace
@@ -19,7 +21,7 @@ struct MoreModulesView: View {
     private var gridInset: CGFloat { usesWideGrid ? 24 : 16 }
 
     private enum Module: String, CaseIterable, Identifiable {
-        case todos, files, skills, metrics, mails, executors, keyvalue, plugins, settings, updates, notifications, systemStatus
+        case todos, files, skills, metrics, mails, notebook, executors, keyvalue, plugins, settings, updates, notifications, systemStatus
 
         var id: String { rawValue }
 
@@ -39,6 +41,7 @@ struct MoreModulesView: View {
             case .skills: "Skills"
             case .metrics: "Metrics"
             case .mails: "Mail"
+            case .notebook: "Notebook"
             case .executors: "Executors"
             case .keyvalue: "Key–Value"
             case .plugins: "Plugins"
@@ -55,6 +58,7 @@ struct MoreModulesView: View {
             case .skills: "lightbulb.fill"
             case .metrics: "chart.bar.xaxis"
             case .mails: "envelope.fill"
+            case .notebook: "note.text"
             case .executors: "terminal.fill"
             case .keyvalue: "curlybraces"
             case .plugins: "powerplug.fill"
@@ -68,7 +72,7 @@ struct MoreModulesView: View {
             switch self {
             case .todos, .executors: .green
             case .files, .mails: .blue
-            case .skills, .notifications: .orange
+            case .skills, .notifications, .notebook: .orange
             case .metrics, .systemStatus: .indigo
             case .keyvalue, .settings: .purple
             case .plugins, .updates: .teal
@@ -149,6 +153,15 @@ struct MoreModulesView: View {
                 }
             }
         }
+        .fullScreenCover(isPresented: $showsNotebook) {
+            NotebookWorkspace(api: api) { showsNotebook = false }
+        }
+        .onChange(of: requestedHomeModule, initial: true) { _, module in
+            guard let module else { return }
+            if module.rawValue == "notebook" { showsNotebook = true }
+            else { selectedModule = Module(rawValue: module.rawValue) }
+            requestedHomeModule = nil
+        }
         .onChange(of: requestedNotification?.id, initial: true) { _, id in
             if id != nil { selectedModule = .notifications }
         }
@@ -168,6 +181,7 @@ struct MoreModulesView: View {
         case .skills: return AnyView(NativeSkillsView(api: api))
         case .metrics: return AnyView(NativeMetricsView(api: api))
         case .mails: return AnyView(NativeMailView(api: api, showsMailSettings: $showsMailSettings))
+        case .notebook: return AnyView(NotebookWorkspace(api: api) { selectedModule = nil })
         case .executors: return AnyView(NativeExecutorsView(api: api))
         case .keyvalue: return AnyView(NativeKeyValueView(api: api))
         case .plugins: return AnyView(NativePluginsView(api: api))
@@ -179,7 +193,7 @@ struct MoreModulesView: View {
     }
 
     private func moduleLink(_ module: Module, minHeight: CGFloat) -> some View {
-        Button { selectedModule = module } label: { tile(module, minHeight: minHeight) }
+        Button { if module == .notebook { showsNotebook = true } else { selectedModule = module } } label: { tile(module, minHeight: minHeight) }
             .buttonStyle(.plain)
             .accessibilityIdentifier("more-module-" + module.id)
     }
