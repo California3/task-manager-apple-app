@@ -26,6 +26,8 @@ struct BridgePendingHandle: Codable, Sendable {
 /// Transport protocol enables deterministic routing and recovery tests with
 /// an in-memory queue; no live account or developer capability is needed.
 protocol BridgeClientTransport: Sendable {
+    func activeRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                    collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry?
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry?
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload) async throws -> BridgePendingHandle
@@ -37,6 +39,8 @@ protocol BridgeClientTransport: Sendable {
 }
 
 extension BridgeClientTransport {
+    func activeRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                    collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? { nil }
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? { nil }
 }
@@ -47,6 +51,14 @@ actor BridgeClient: BridgeClientTransport {
     private let snapshotCredential: Data?
     private var discovered: [BridgeRouteIdentity: (at: Date, hosts: [BridgeAvailability])] = [:]
     private var discovering: [BridgeRouteIdentity: Task<[BridgeAvailability], Error>] = [:]
+    private struct ActiveHostFeed: Sendable {
+        let host: BridgeAvailability
+        let snapshot: BridgeActiveSnapshot
+    }
+    private var activeFeeds: [BridgeRouteIdentity: (at: Date, feeds: [ActiveHostFeed])] = [:]
+    private var fetchingActive: [BridgeRouteIdentity: Task<[ActiveHostFeed], Error>] = [:]
+    private var viewedHints: [BridgeRouteIdentity: [String: Date]] = [:]
+
 
     init(container: CKContainer, journal: BridgeJournal, snapshotCredential: Data? = nil) {
         store = BridgeCloudStore(container: container)
@@ -82,6 +94,54 @@ actor BridgeClient: BridgeClientTransport {
         return entries.max { $0.collected < $1.collected }
     }
 
+    func activeRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                    collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
+        guard let material = snapshotCredential,
+              let session = BridgeReadCachePolicy.activeSession(operation, payload) else { return nil }
+        let latestHistory = payload.nativeRead?.resource == .messages
+        if latestHistory, let previous = viewedHints[route]?[session],
+           Date().timeIntervalSince(previous) >= 120 {
+            // Renew a mobile-view priority hint through one ordinary read,
+            // rather than writing a CloudKit request every polling cycle.
+            return nil
+        }
+        let feeds = try await activeFeed(route)
+        var entries: [BridgeReadSnapshot.Entry] = []
+        for feed in feeds where feed.host.available(at: Date(), for: operation) {
+            guard let key = try? BridgeSharedKeychain.bridgeKey(feed.host.bridgeID),
+                  let entry = try? feed.snapshot.entry(operation: operation, payload: payload, material: material, key: key),
+                  entry.collected >= collectedAfter else { continue }
+            entries.append(entry)
+        }
+        let best = entries.max { $0.collected < $1.collected }
+        if latestHistory, best != nil, viewedHints[route]?[session] == nil {
+            viewedHints[route, default: [:]][session] = Date()
+        }
+        return best
+    }
+
+    private func activeFeed(_ route: BridgeRouteIdentity) async throws -> [ActiveHostFeed] {
+        if let cached = activeFeeds[route], Date().timeIntervalSince(cached.at) < 3 { return cached.feeds }
+        if let task = fetchingActive[route] { return try await task.value }
+        let task = Task {
+            let hosts = try await availability(for: route).filter { $0.available(at: Date(), for: .nativeRead) }
+                .sorted { $0.lastSeen > $1.lastSeen }
+            var values: [ActiveHostFeed] = []
+            for host in hosts.prefix(2) {
+                if let key = try? BridgeSharedKeychain.bridgeKey(host.bridgeID),
+                   let snapshot = try? await store.activeSnapshot(route: route, bridgeID: host.bridgeID, key: key) {
+                    values.append(.init(host: host, snapshot: snapshot))
+                }
+            }
+            return values
+        }
+        fetchingActive[route] = task
+        defer { fetchingActive[route] = nil }
+        let result = try await task.value
+        activeFeeds[route] = (Date(), result)
+        return result
+    }
+
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation,
                  payload: BridgePayload) async throws -> BridgePendingHandle {
         guard payload.valid(for: operation) else { throw BridgeCloudError.invalidRecord }
@@ -107,7 +167,14 @@ actor BridgeClient: BridgeClientTransport {
             try await journal.reserve(ticket)
             try await journal.markSubmitted(ticket.id)
         }
-        do { try await store.enqueue(request, key: key) }
+        do {
+            try await store.enqueue(request, key: key)
+            if request.payload.nativeRead?.resource == .messages,
+               let session = BridgeReadCachePolicy.activeSession(request.operation, request.payload) {
+                viewedHints[request.route, default: [:]][session] = Date()
+                viewedHints[request.route] = viewedHints[request.route]?.filter { Date().timeIntervalSince($0.value) < 600 }
+            }
+        }
         catch {
             // A failed save may already have reached CloudKit. Keep the
             // handle for reconciliation rather than reissuing the request.

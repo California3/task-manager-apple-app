@@ -208,6 +208,23 @@ enum BridgeReadCachePolicy {
         }
     }
 
+    /// The dedicated active feed contains only latest transcript pages and
+    /// display lifecycle state. Only the presentation path may read the latter.
+    static func activeSession(_ operation: BridgeOperation, _ payload: BridgePayload) -> String? {
+        guard operation == .nativeRead, let read = payload.nativeRead, read.validated,
+              read.ids.count == 1 else { return nil }
+        if read.resource == .session, read.query.isEmpty { return read.ids[0] }
+        if read.resource == .messages, read.query == [.init(name: "limit", value: "50")] { return read.ids[0] }
+        return nil
+    }
+
+    static func activeReads(_ sessionID: String) -> [BridgeNativeRead] {
+        [
+            .init(resource: .session, ids: [sessionID], query: []),
+            .init(resource: .messages, ids: [sessionID], query: [.init(name: "limit", value: "50")])
+        ].filter(\.validated)
+    }
+
     static func key(_ operation: BridgeOperation, _ payload: BridgePayload) throws -> Data {
         struct Key: Encodable { let operation: BridgeOperation; let payload: BridgePayload }
         var normalized = payload
@@ -227,6 +244,30 @@ enum BridgeReadCachePolicy {
         .init(resource: .todos, ids: [], query: []),
         .init(resource: .wikiPages, ids: [], query: [.init(name: "fields", value: "meta")])
     ]
+}
+
+/// A bounded priority scheduler: sessions recently opened on a mobile
+/// device get the first slot, other active sessions rotate by last sample.
+struct BridgeActiveFeedSchedule {
+    static let maximum = 3
+    private var sampled: [String: Date] = [:]
+    mutating func choose(viewed: [String: Date], active: [String], now: Date) -> [String] {
+        let recent = viewed.filter { now.timeIntervalSince($0.value) < 180 }
+            .sorted { $0.value > $1.value }.map(\.key)
+        let all = Set(recent + active)
+        sampled = sampled.filter { all.contains($0.key) }
+        var result = Array(recent.prefix(1))
+        let priority = Dictionary(active.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
+        let rest = all.subtracting(result).sorted {
+            let a = sampled[$0] ?? .distantPast, b = sampled[$1] ?? .distantPast
+            if a != b { return a < b }
+            let x = priority[$0] ?? Int.max, y = priority[$1] ?? Int.max
+            return x == y ? $0 < $1 : x < y
+        }
+        result += rest.prefix(Self.maximum - result.count)
+        for id in result { sampled[id] = now }
+        return result
+    }
 }
 
 struct BridgeQueryValue: Codable, Equatable, Sendable {

@@ -2783,7 +2783,7 @@ private struct TranscriptView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
-            guard paused, api.matchesBridgeCacheUpdate(event, resources: ["messages"]),
+            guard paused || bridgePolling, api.matchesBridgeCacheUpdate(event, resources: ["messages"]),
                   event.userInfo?["ids"] as? [String] == [conversation.id],
                   event.userInfo?["isLatestHistory"] as? Bool == true else { return }
             Task { try? await refreshHistory() }
@@ -3544,9 +3544,13 @@ private struct TranscriptView: View {
             do {
                 // The Web runner starts on stream open. A retry is not another
                 // Resume: read lifecycle state before opening any stream.
-                let state = try await api.sessionState(conversation.id, runner: runner)
+                let before = await api.currentRouteMode()
+                let isBridgePresentation = !explicit && (before == "bridged" || before == "cached")
+                let state = try await api.sessionState(conversation.id, runner: runner,
+                    bridgePresentationOnly: isBridgePresentation)
                 try Task.checkCancellation()
-                if await api.currentRouteMode() == "bridged" {
+                let currentRoute = await api.currentRouteMode()
+                if currentRoute == "bridged" || currentRoute == "cached" {
                     // Poll canonical history instead of opening or faking a
                     // live SSE feed. Only an actual live direct stream can
                     // expose pending permission/runner approval controls.
@@ -3559,12 +3563,12 @@ private struct TranscriptView: View {
                         if explicit { actionError = "Resume requires the normal server connection." }
                         return
                     }
-                    bridgeRunningConfirmed = true; serverStopped = false
-                    resuming = false; reconnecting = false; attempt = 0
+                    bridgeRunningConfirmed = currentRoute == "bridged"; serverStopped = false
+                    resuming = false; reconnecting = currentRoute == "cached"; attempt = 0
                     streamBusy = state.replying
                     onReplyState(state.replying)
                     try await refreshHistory()
-                    try await Task.sleep(for: .seconds(10))
+                    try await Task.sleep(for: .seconds(6))
                     continue
                 }
                 bridgePolling = false

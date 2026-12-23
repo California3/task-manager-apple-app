@@ -171,3 +171,27 @@ window allows small clock skew while rejecting stale or far-future heartbeats.
   serve a post-write refresh. Pending/uncertain write reconciliation is unchanged.
   Mac clearing completed data also removes the warm snapshot; scheduled sync
   can refill it. Original server data remains untouched.
+
+
+### Build 109: high-frequency active-session feed
+
+- The Mac samples active/replying sessions in its independent four-second
+  scheduler (up to three sessions per route, two routes concurrently).
+  Latest-history requests create a short-lived viewing hint; the most recently
+  viewed session gets priority and other active sessions rotate fairly.
+  Existing normal queue jobs and background roster sync are not blocked.
+- Each sample gets authorized display state and the latest canonical history
+  page (50 events). Locked or failed sessions are excluded. An encrypted
+  per-route active record is replaced in place, with a 25-second freshness
+  window. Unchanged data is refreshed at most every 16 seconds rather than
+  rewritten on every poll. The record uses the existing acknowledged-read
+  retention, is cleared on Bridge disable/cache clear, and cannot be claimed.
+- The mobile reads that exact record and coalesces its fetch for state and
+  history; active display cache refreshes after five seconds, and chat polls
+  every six seconds. A mobile viewing hint is renewed at most every two
+  minutes using an ordinary latest-history read. Unavailable/oversized/stale
+  data falls back to existing typed read requests.
+- Presentation-only session state has a distinct local cache key; actual
+  session control, explicit resume, authorization, and writes still use
+  verified live state. Historical paging remains on-demand. No SSE/Terminal
+  emulation and no backend API or schema changes.

@@ -179,13 +179,36 @@ actor BridgeRouteCoordinator {
         if rejectEarlierSnapshots { snapshotAfter = Date().addingTimeInterval(30) }
     }
 
-    private func cacheResult(_ result: TaskManagerAPI.ResourceResult, key: Data, collected: Date) {
+    private func isActivePresentation(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload) -> Bool {
+        guard BridgeReadCachePolicy.activeSession(operation, payload) != nil else { return false }
+        return payload.nativeRead?.resource == .messages || call.bridgePresentationOnly
+    }
+
+    private func cacheable(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload) -> Bool {
+        BridgeReadCachePolicy.permits(operation, payload) || isActivePresentation(call, operation: operation, payload: payload)
+    }
+
+    private func readKey(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload) throws -> Data {
+        var key = try BridgeReadCachePolicy.key(operation, payload)
+        if payload.nativeRead?.resource == .session && call.bridgePresentationOnly {
+            // A control-state caller never coalesces with display-only state.
+            key.append(contentsOf: ".presentation".utf8)
+        }
+        return key
+    }
+
+    private func allowedCacheAge(_ payload: BridgePayload) -> TimeInterval {
+        payload.nativeRead?.resource == .session ? BridgeActiveSnapshot.maximumAge : staleLifetime
+    }
+
+    private func cacheResult(_ result: TaskManagerAPI.ResourceResult, key: Data, collected: Date,
+                             active: Bool = false) {
         guard (200..<300).contains(result.status), result.data.count <= 350 * 1024 else { return }
         if let previous = readCache[key], previous.collected > collected { return }
         let now = Date()
         readCache = readCache.filter { now.timeIntervalSince($0.value.collected) < staleLifetime }
         readCache[key] = .init(collected: collected,
-            refreshAfter: now.addingTimeInterval(refreshInterval), result: result)
+            refreshAfter: now.addingTimeInterval(active ? min(5, refreshInterval) : refreshInterval), result: result)
         // Evict oldest entries rather than wiping the entire cache.
         while readCache.count > 64 || readCache.values.reduce(0, { $0 + $1.result.data.count }) > 8 * 1024 * 1024 {
             guard let oldest = readCache.min(by: { $0.value.collected < $1.value.collected })?.key else { break }
@@ -316,9 +339,9 @@ actor BridgeRouteCoordinator {
         // 15-second failed direct timeout for every native list poll. On the
         // next poll after the deadline, probe the normal route again.
         if mode != .connected, let (op, payload) = BridgeCallMapping.operation(call),
-           BridgeReadCachePolicy.permits(op, payload),
-           let key = try? BridgeReadCachePolicy.key(op, payload),
-           let cached = readCache[key], Date().timeIntervalSince(cached.collected) < staleLifetime,
+           cacheable(call, operation: op, payload: payload),
+           let key = try? readKey(call, operation: op, payload: payload),
+           let cached = readCache[key], Date().timeIntervalSince(cached.collected) < allowedCacheAge(payload),
            directProbeAfter != .distantPast {
             // A previously verified outage may be re-probed in the background.
             // An auth/TLS rejection resets the deadline and clears the cache.
@@ -356,9 +379,10 @@ actor BridgeRouteCoordinator {
             if response.status == 401 || response.status == 403 {
                 invalidateReads()
             } else if beforeRead == cacheGeneration, let (operation, payload) = BridgeCallMapping.operation(call),
-                      BridgeReadCachePolicy.permits(operation, payload),
-                      let key = try? BridgeReadCachePolicy.key(operation, payload) {
-                cacheResult(response, key: key, collected: readStarted)
+                      cacheable(call, operation: operation, payload: payload),
+                      let key = try? readKey(call, operation: operation, payload: payload) {
+                cacheResult(response, key: key, collected: readStarted,
+                    active: isActivePresentation(call, operation: operation, payload: payload))
             }
             return response
         } catch {
@@ -429,11 +453,11 @@ actor BridgeRouteCoordinator {
         guard !operation.isMutation else {
             return try await executeBridge(operation: operation, payload: payload, timeout: call.timeout)
         }
-        let key = try BridgeReadCachePolicy.key(operation, payload)
-        let cacheable = BridgeReadCachePolicy.permits(operation, payload)
+        let key = try readKey(call, operation: operation, payload: payload)
+        let cacheable = cacheable(call, operation: operation, payload: payload)
         let now = Date()
         let generation = cacheGeneration
-        if cacheable, let cached = readCache[key], now.timeIntervalSince(cached.collected) < staleLifetime {
+        if cacheable, let cached = readCache[key], now.timeIntervalSince(cached.collected) < allowedCacheAge(payload) {
             let probeDue = now >= directProbeAfter
             if (now >= cached.refreshAfter || probeDue), inFlightReads[key] == nil,
                (refreshBackoff[key] ?? .distantPast) <= now {
@@ -465,7 +489,8 @@ actor BridgeRouteCoordinator {
                     self.invalidateReads()
                     self.directProbeAfter = .distantPast
                 } else if cacheable {
-                    self.cacheResult(result, key: key, collected: collected)
+                    self.cacheResult(result, key: key, collected: collected,
+                        active: self.isActivePresentation(call, operation: operation, payload: payload))
                 }
                 if let read = payload.nativeRead, let cached,
                    result.status != cached.result.status || result.data != cached.result.data {
@@ -508,6 +533,13 @@ actor BridgeRouteCoordinator {
                     mode = .offline; directProbeAfter = .distantPast; invalidateReads(); throw error
                 }
             }
+        }
+        if isActivePresentation(call, operation: operation, payload: payload),
+           let snapshot = try? await cloud.activeRead(route: route, operation: operation, payload: payload,
+                    collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)) {
+            try await ensureBridgeStillAuthorized()
+            mode = .bridged
+            return ((200, snapshot.data, [:]), snapshot.collected)
         }
         if cacheable, let snapshot = try? await cloud.warmRead(route: route, operation: operation, payload: payload,
                        collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)) {

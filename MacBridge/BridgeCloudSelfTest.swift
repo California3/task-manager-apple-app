@@ -66,6 +66,21 @@ enum BridgeCloudSelfTest {
             } catch let error as CKError {
                 print("Legacy wildcard discovery CKError code: \(error.code.rawValue)")
             } catch { print("Legacy wildcard discovery failed") }
+            let activePayload = BridgePayload(nativeRead: BridgeReadCachePolicy.activeReads("fixture")[1])
+            let activeEntry = BridgeReadSnapshot.Entry(key: try BridgeReadCachePolicy.key(.nativeRead, activePayload),
+                data: Data("synthetic active history".utf8), collected: Date())
+            let active = BridgeActiveSnapshot(route: route, bridgeID: bridge,
+                credentialProof: BridgeReadSnapshot.proof(snapshotMaterial, key: key), entries: [activeEntry], published: Date())
+            let activeID = CKRecord.ID(recordName: "active." + bridge.uuidString + "." + route.serverID.uuidString + "." + route.credentialScope, zoneID: fixtureZone)
+            fixtureRecords.append(activeID)
+            try await store.publishActive(active, key: key)
+            guard let downloaded = try await store.activeSnapshot(route: route, bridgeID: bridge, key: key),
+                  try downloaded.entry(operation: .nativeRead, payload: activePayload, material: snapshotMaterial, key: key)?.data == activeEntry.data else {
+                throw BridgeCloudError.invalidRecord
+            }
+            print("Encrypted active feed exact record round trip passed")
+            try await store.clearActive(route: route, bridgeID: bridge)
+            fixtureRecords.removeAll { $0 == activeID }
             let health = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .health)
             track(health)
             try await store.enqueue(health, key: key)

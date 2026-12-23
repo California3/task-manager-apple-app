@@ -53,12 +53,20 @@ private actor FakeBridge: BridgeClientTransport {
     private var readBody = Data(#"{"sessions":[]}"#.utf8)
     private var readDelay: TimeInterval = 0
     private var warmed: BridgeReadSnapshot.Entry?
+    private var active: BridgeReadSnapshot.Entry?
     private(set) var warmHits = 0
 
     func setRead(_ value: String, delay: TimeInterval = 0) {
         readBody = Data(value.utf8); readDelay = delay
     }
     func setWarm(_ entry: BridgeReadSnapshot.Entry) { warmed = entry }
+    func setActive(_ entry: BridgeReadSnapshot.Entry) { active = entry }
+    func activeRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
+                    collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
+        guard let active, active.collected >= collectedAfter,
+              active.key == (try? BridgeReadCachePolicy.key(operation, payload)) else { return nil }
+        return active
+    }
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
         guard let warmed, warmed.collected >= collectedAfter,
@@ -181,6 +189,24 @@ private actor FakeBridge: BridgeClientTransport {
         let cachedSubmissions = await cachedBridge.count()
         precondition(cachedSubmissions == 3, "one mutation + two reads; no duplicate refresh")
         print("PASS warm snapshot, mutation invalidation, cache-first refresh and deduplication")
+        // A display-only state can be served from the active feed, but a
+        // control/preflight read of the same endpoint MUST create a live job.
+        let feedFixture = fixture("active-feed")
+        let stateCall = TaskManagerAPI.ResourceCall(segments: ["api","claudes","fixture"], query: [],
+            method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 1,
+            includeToken: true, bridgePresentationOnly: true)
+        let stateMapping = BridgeCallMapping.operation(stateCall)!
+        await feedFixture.1.setActive(.init(key: try BridgeReadCachePolicy.key(stateMapping.0, stateMapping.1),
+            data: Data("active state".utf8), collected: Date()))
+        let displayed = try await feedFixture.0.perform(stateCall)
+        let feedCount = await feedFixture.1.count()
+        precondition(displayed.data == Data("active state".utf8) && feedCount == 0)
+        var liveStateCall = stateCall
+        liveStateCall.bridgePresentationOnly = false
+        _ = try await feedFixture.0.perform(liveStateCall)
+        let liveCount = await feedFixture.1.count()
+        precondition(liveCount == 1, "control state must never reuse the presentation feed")
+        print("PASS active session display feed never serves live control state")
         f = fixture("auth")
         RouteFixture.reset(.unauthorized)
         let forbidden = try await f.0.perform(read)

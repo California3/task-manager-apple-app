@@ -52,6 +52,26 @@ import CryptoKit
         precondition(!BridgeReadCachePolicy.permits(.health, .init()))
         precondition(!BridgeReadCachePolicy.permits(.nativeRead, .init(nativeRead: .init(
             resource: .session, ids: ["session"], query: []))))
+        let activePayload = BridgePayload(nativeRead: BridgeReadCachePolicy.activeReads("fixture")[1])
+        let activeKey = try BridgeReadCachePolicy.key(.nativeRead, activePayload)
+        let activeEntry = BridgeReadSnapshot.Entry(key: activeKey, data: Data("latest transcript".utf8), collected: now)
+        let active = BridgeActiveSnapshot(route: route, bridgeID: hostID,
+            credentialProof: BridgeReadSnapshot.proof(material, key: key), entries: [activeEntry], published: now)
+        let verifiedActive = try active.entry(operation: .nativeRead, payload: activePayload, material: material, key: key, now: now)
+        precondition(verifiedActive?.data == activeEntry.data)
+        let activeExpired = try active.entry(operation: .nativeRead, payload: activePayload, material: material, key: key, now: now.addingTimeInterval(26))
+        precondition(activeExpired == nil)
+        let activeWrong = try active.entry(operation: .nativeRead, payload: activePayload, material: Data("other".utf8), key: key, now: now)
+        precondition(activeWrong == nil)
+        var scheduler = BridgeActiveFeedSchedule()
+        let viewed = ["selected": now]
+        let candidates = ["a","b","c","d","e"]
+        let one = scheduler.choose(viewed: viewed, active: candidates, now: now)
+        let two = scheduler.choose(viewed: viewed, active: candidates, now: now.addingTimeInterval(4))
+        let three = scheduler.choose(viewed: viewed, active: candidates, now: now.addingTimeInterval(8))
+        precondition(one.first == "selected" && two.first == "selected" && three.first == "selected")
+        precondition(Set(one + two + three) == Set(candidates + ["selected"]))
+        print("Bridge active feed expiry, credential check and fair recently-viewed priority passed")
         print("Bridge snapshot encryption, credential binding, expiry and read-only policy passed")
         print("Bridge encryption checks passed")
     }

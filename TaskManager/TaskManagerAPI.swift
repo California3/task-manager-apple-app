@@ -266,6 +266,7 @@ struct TaskManagerAPI {
         let rawText: Bool
         let timeout: TimeInterval
         let includeToken: Bool
+        var bridgePresentationOnly = false
 
         var httpMethod: String { method ?? (body == nil ? "GET" : "POST") }
     }
@@ -710,8 +711,8 @@ struct TaskManagerAPI {
         return todo.item
     }
 
-    func sessionState(_ sid: String, runner: String) async throws -> SessionControlState {
-        let state: SessionControlState = try await request(["api", "claudes", sid])
+    func sessionState(_ sid: String, runner: String, bridgePresentationOnly: Bool = false) async throws -> SessionControlState {
+        let state: SessionControlState = try await request(["api", "claudes", sid], bridgePresentationOnly: bridgePresentationOnly)
         guard state.id == sid, state.runner == runner else { throw SessionControlError.changed }
         return state
     }
@@ -1557,10 +1558,12 @@ struct TaskManagerAPI {
 
     func request<Value: Decodable>(
         _ segments: [String], query: [URLQueryItem] = [], method: String? = nil, body: Data? = nil,
-        contentType: String? = nil, headers: [String: String] = [:], rawText: Bool = false, timeout: TimeInterval = 15
+        contentType: String? = nil, headers: [String: String] = [:], rawText: Bool = false, timeout: TimeInterval = 15,
+        bridgePresentationOnly: Bool = false
     ) async throws -> Value {
         let result = try await resourceResponse(segments, query: query, method: method, body: body,
-                                                contentType: contentType, headers: headers, rawText: rawText, timeout: timeout)
+                                                contentType: contentType, headers: headers, rawText: rawText, timeout: timeout,
+                                                bridgePresentationOnly: bridgePresentationOnly)
         if rawText {
             guard (200..<300).contains(result.status) else { throw Failure.http(result.status) }
             guard let decoded = String(bytes: result.data, encoding: .utf8), let text = decoded as? Value else { throw Failure.invalidResponse }
@@ -1605,7 +1608,8 @@ struct TaskManagerAPI {
 
     func resourceResponse(
         _ segments: [String], query: [URLQueryItem], method: String?, body: Data?,
-        contentType: String?, headers: [String: String], rawText: Bool, timeout: TimeInterval = 15, includeToken: Bool = true
+        contentType: String?, headers: [String: String], rawText: Bool, timeout: TimeInterval = 15, includeToken: Bool = true,
+        bridgePresentationOnly: Bool = false
     ) async throws -> ResourceResult {
         let call = ResourceCall(segments: segments, query: query, method: method, body: body,
                                 contentType: contentType, headers: headers, rawText: rawText,

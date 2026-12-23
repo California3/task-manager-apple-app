@@ -78,6 +78,34 @@ struct BridgeReadSnapshot: Codable, Sendable {
     }
 }
 
+/// A single replace-in-place high-frequency feed per enabled host/route.
+/// No new record type or searchable sensitive session identifier is required.
+struct BridgeActiveSnapshot: Codable, Sendable {
+    let route: BridgeRouteIdentity
+    let bridgeID: UUID
+    let credentialProof: Data
+    let entries: [BridgeReadSnapshot.Entry]
+    let published: Date
+    static let maximumAge: TimeInterval = 25
+
+    var binding: String {
+        "tmbridge.v1.active." + route.serverID.uuidString + "." + route.credentialScope + "." + bridgeID.uuidString
+    }
+    func entry(operation: BridgeOperation, payload: BridgePayload, material: Data,
+               key: SymmetricKey, now: Date = Date()) throws -> BridgeReadSnapshot.Entry? {
+        guard BridgeReadCachePolicy.activeSession(operation, payload) != nil,
+              entries.count <= 2 * BridgeActiveFeedSchedule.maximum,
+              published <= now.addingTimeInterval(10), now.timeIntervalSince(published) <= Self.maximumAge,
+              credentialProof == BridgeReadSnapshot.proof(material, key: key) else { return nil }
+        let cacheKey = try BridgeReadCachePolicy.key(operation, payload)
+        return entries.first {
+            $0.key == cacheKey && $0.collected <= now.addingTimeInterval(10) &&
+            now.timeIntervalSince($0.collected) <= Self.maximumAge &&
+            $0.data.count <= BridgeReadSnapshot.maximumBytes
+        }
+    }
+}
+
 struct BridgeReplyEnvelope: Codable, Equatable, Sendable {
     let requestID: UUID
     let route: BridgeRouteIdentity
@@ -171,6 +199,59 @@ actor BridgeCloudStore {
                   record["bridgeID"] as? String == value.bridgeID.uuidString else { return nil }
             return value
         }
+    }
+
+    private func activeRecordID(route: BridgeRouteIdentity, bridgeID: UUID) -> CKRecord.ID {
+        recordID("active.", bridgeID.uuidString + "." + route.serverID.uuidString + "." + route.credentialScope)
+    }
+
+    /// Reuse deployed request metadata and completed-read retention. This is
+    /// not a claimable queue record and cannot execute a server operation.
+    func publishActive(_ snapshot: BridgeActiveSnapshot, key: SymmetricKey) async throws {
+        guard snapshot.route.valid, snapshot.entries.count <= 2 * BridgeActiveFeedSchedule.maximum else {
+            throw BridgeCloudError.invalidRecord
+        }
+        let id = activeRecordID(route: snapshot.route, bridgeID: snapshot.bridgeID)
+        let record: CKRecord
+        do { record = try await database.record(for: id) }
+        catch let error as CKError where error.code == .unknownItem {
+            record = CKRecord(recordType: Self.requestType, recordID: id)
+        }
+        record["bridgeID"] = snapshot.bridgeID.uuidString as CKRecordValue
+        record["serverID"] = snapshot.route.serverID.uuidString as CKRecordValue
+        record["scope"] = snapshot.route.credentialScope as CKRecordValue
+        record["state"] = BridgeRequestState.succeeded.rawValue as CKRecordValue
+        record["created"] = snapshot.published as CKRecordValue
+        record["completed"] = snapshot.published as CKRecordValue
+        record["expires"] = snapshot.published.addingTimeInterval(BridgeActiveSnapshot.maximumAge) as CKRecordValue
+        record["snapshot"] = 1 as CKRecordValue
+        record["acknowledged"] = 1 as CKRecordValue
+        record["sealedReply"] = try BridgeCipher.seal(snapshot, key: key, binding: snapshot.binding) as CKRecordValue
+        _ = try await saveExact(record)
+    }
+
+    func activeSnapshot(route: BridgeRouteIdentity, bridgeID: UUID, key: SymmetricKey) async throws -> BridgeActiveSnapshot? {
+        let id = activeRecordID(route: route, bridgeID: bridgeID)
+        let records = try await database.records(for: [id], desiredKeys: ["state", "serverID", "scope", "bridgeID", "sealedReply"])
+        guard let item = records[id] else { return nil }
+        let record: CKRecord
+        do { record = try item.get() }
+        catch let error as CKError where error.code == .unknownItem { return nil }
+        guard record["state"] as? String == BridgeRequestState.succeeded.rawValue,
+              record["serverID"] as? String == route.serverID.uuidString,
+              record["scope"] as? String == route.credentialScope,
+              record["bridgeID"] as? String == bridgeID.uuidString,
+              let sealed = record["sealedReply"] as? Data else { throw BridgeCloudError.invalidRecord }
+        let binding = BridgeActiveSnapshot(route: route, bridgeID: bridgeID, credentialProof: Data(),
+            entries: [], published: .distantPast).binding
+        let snapshot = try BridgeCipher.open(BridgeActiveSnapshot.self, data: sealed, key: key, binding: binding)
+        guard snapshot.route == route, snapshot.bridgeID == bridgeID else { throw BridgeCloudError.invalidRecord }
+        return snapshot
+    }
+
+    func clearActive(route: BridgeRouteIdentity, bridgeID: UUID) async throws {
+        do { _ = try await database.deleteRecord(withID: activeRecordID(route: route, bridgeID: bridgeID)) }
+        catch let error as CKError where error.code == .unknownItem { }
     }
 
     struct Queued: Sendable { let id: UUID; let route: BridgeRouteIdentity }
