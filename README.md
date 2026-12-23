@@ -68,3 +68,15 @@ The current project targets iPhone and iPad. iPad split-screen acceptance and a 
   existing non-replaying request/receipt path. Misses retain a live read fallback.
 - All snapshot keys are credential/route bound, opaque HMAC names, existing
   private CloudKit schema, bounded cache age and retention. No backend changes.
+
+### Mac Bridge diagnostic window (Build 5)
+Open **Open Logs** in the Servers window or **Logs…** from the Bridge menu bar.
+The native window shows the newest 1,000 in-memory events for the current
+launch: server fetch duration, bounded-cache misses, roster size, successful
+CloudKit publication and skipped unchanged snapshots, request receipt states,
+health/connection and retention events. Filter by server, level or text,
+pause the display without stopping the Bridge, or copy the filtered logs.
+Each record uses an opaque short server label; no credentials, raw URLs,
+session IDs, message bodies, file names or server response bodies are logged.
+Sanitized events also appear in macOS unified logging under the Bridge
+Diagnostics category. No diagnostic log is uploaded by the Bridge.

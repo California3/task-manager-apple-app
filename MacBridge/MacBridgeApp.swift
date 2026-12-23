@@ -2,6 +2,7 @@ import SwiftUI
 import ServiceManagement
 import CloudKit
 import CryptoKit
+import OSLog
 
 @main
 struct MacBridgeMain {
@@ -30,6 +31,11 @@ struct MacBridgeApp: App {
         WindowGroup("Task Manager Bridge", id: "servers") {
             BridgeServersView(host: host).frame(minWidth: 570, minHeight: 430)
         }
+        Window("Bridge Logs", id: "logs") {
+            BridgeDiagnosticsView(host: host)
+                .frame(minWidth: 760, minHeight: 440)
+        }
+        .defaultSize(width: 980, height: 580)
         MenuBarExtra("Task Manager Bridge", systemImage: "icloud.and.arrow.up") {
             Text(host.summary)
             BridgeMenuLink()
@@ -41,7 +47,175 @@ struct MacBridgeApp: App {
 
 private struct BridgeMenuLink: View {
     @Environment(\.openWindow) var openWindow
-    var body: some View { Button("Servers…") { openWindow(id: "servers") } }
+    var body: some View {
+        Button("Servers…") { openWindow(id: "servers") }
+        Button("Logs…") { openWindow(id: "logs") }
+    }
+}
+
+private enum BridgeLogLevel: String, CaseIterable, Identifiable {
+    case info = "Info", warning = "Warning", error = "Error"
+    var id: Self { self }
+    var icon: String {
+        switch self {
+        case .info: "info.circle"
+        case .warning: "exclamationmark.triangle"
+        case .error: "xmark.octagon"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .info: .secondary
+        case .warning: .orange
+        case .error: .red
+        }
+    }
+}
+
+private struct BridgeLogEntry: Identifiable {
+    let id = UUID()
+    let date = Date()
+    let level: BridgeLogLevel
+    let server: UUID?
+    let category: String
+    let message: String
+    var serverLabel: String { server.map { "Server " + $0.uuidString.prefix(8) } ?? "Bridge" }
+    var line: String {
+        "\(date.ISO8601Format(.iso8601.time(includingFractionalSeconds: true).dateTimeSeparator(.space)))  [\(level.rawValue)]  \(serverLabel) · \(category)  \(message)"
+    }
+}
+
+/// Local-only diagnostics. All messages originate from fixed operation names,
+/// counts and sanitized error codes; never log API bodies, URLs or credentials.
+@MainActor @Observable
+private final class BridgeDiagnosticLog {
+    private(set) var entries: [BridgeLogEntry] = []
+    private let logger = Logger(subsystem: "com.california3.taskmanager.bridge", category: "Diagnostics")
+    static let capacity = 1000
+
+    func add(_ level: BridgeLogLevel = .info, server: UUID? = nil, category: String, _ message: String) {
+        if level != .info, let previous = entries.first(where: {
+            $0.level == level && $0.server == server && $0.category == category && $0.message == message
+        }), Date().timeIntervalSince(previous.date) < 15 { return }
+        let entry = BridgeLogEntry(level: level, server: server, category: category, message: message)
+        entries.insert(entry, at: 0)
+        if entries.count > Self.capacity { entries.removeLast(entries.count - Self.capacity) }
+        switch level {
+        case .info: logger.info("\(entry.line, privacy: .public)")
+        case .warning: logger.warning("\(entry.line, privacy: .public)")
+        case .error: logger.error("\(entry.line, privacy: .public)")
+        }
+    }
+    func clear() { entries.removeAll() }
+
+    static func elapsed(_ started: Date) -> String {
+        String(format: "%.0f ms", max(0, Date().timeIntervalSince(started) * 1000))
+    }
+    static func size(_ count: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .file)
+    }
+    static func reason(_ error: Error) -> String {
+        if let cloud = error as? CKError {
+            let retry = cloud.retryAfterSeconds.map { ", retry after \(Int($0))s" } ?? ""
+            return "CloudKit \(cloud.code) (#\(cloud.code.rawValue))" + retry
+        }
+        if let url = error as? URLError { return "Network error \(url.code.rawValue)" }
+        if let bridge = error as? BridgeCloudError { return bridge.localizedDescription }
+        if let failure = error as? TaskManagerAPI.Failure {
+            switch failure {
+            case .http(let status): return "HTTP \(status)"
+            case .messageForkRejected: return "Server rejected fork"
+            default: return failure.errorDescription ?? "Server request failed"
+            }
+        }
+        if error is CancellationError { return "Cancelled" }
+        return "Operation failed (\(String(describing: type(of: error))))"
+    }
+}
+
+private struct BridgeDiagnosticsView: View {
+    let host: BridgeHost
+    @State private var level: BridgeLogLevel? = nil
+    @State private var server: UUID? = nil
+    @State private var search = ""
+    @State private var frozen: [BridgeLogEntry]? = nil
+    private var entries: [BridgeLogEntry] { frozen ?? host.diagnostics.entries }
+    private var filtered: [BridgeLogEntry] {
+        entries.filter {
+            (level == nil || $0.level == level) && (server == nil || $0.server == server) &&
+            (search.isEmpty || $0.line.localizedCaseInsensitiveContains(search))
+        }
+    }
+    private var servers: [UUID] {
+        Set(entries.compactMap(\.server) + host.profiles.profiles.map(\.resolvedServerUUID))
+            .sorted { $0.uuidString < $1.uuidString }
+    }
+    private func name(_ id: UUID) -> String {
+        let alias = "Server " + id.uuidString.prefix(8)
+        guard let profile = host.profiles.profiles.first(where: { $0.resolvedServerUUID == id }),
+              let url = URLComponents(string: profile.address), let hostname = url.host else { return alias }
+        return hostname + (url.port.map { ":\($0)" } ?? "") + " · " + alias
+    }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 15) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(frozen == nil ? "Live diagnostics" : "Display paused",
+                          systemImage: frozen == nil ? "waveform.path" : "pause.circle")
+                        .font(.headline)
+                    Text("Cache, iCloud, requests and connectivity")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(frozen == nil ? "Pause Display" : "Resume Display",
+                       systemImage: frozen == nil ? "pause" : "play") {
+                    if frozen == nil { frozen = host.diagnostics.entries } else { frozen = nil }
+                }
+                Button("Copy Logs", systemImage: "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(filtered.reversed().map(\.line).joined(separator: "\n"), forType: .string)
+                }.disabled(filtered.isEmpty)
+                Button("Clear", systemImage: "trash") {
+                    host.diagnostics.clear(); frozen = nil
+                }.disabled(host.diagnostics.entries.isEmpty)
+            }.padding(14)
+            Divider()
+            HStack(spacing: 12) {
+                Picker("Level", selection: $level) {
+                    Text("All").tag(nil as BridgeLogLevel?)
+                    ForEach(BridgeLogLevel.allCases) { item in Text(item.rawValue).tag(Optional(item)) }
+                }.pickerStyle(.segmented).frame(maxWidth: 300)
+                Picker("Server", selection: $server) {
+                    Text("All servers").tag(nil as UUID?)
+                    ForEach(servers, id: \.self) { id in Text(name(id)).tag(Optional(id)) }
+                }.frame(maxWidth: 300)
+                Spacer()
+                TextField("Filter logs", text: $search)
+                    .textFieldStyle(.roundedBorder).frame(minWidth: 110, maxWidth: 190)
+            }.padding(.horizontal, 14).padding(.vertical, 10)
+            Divider()
+            Table(filtered) {
+                TableColumn("Time") { entry in Text(entry.date, format: .dateTime.hour().minute().second()).monospacedDigit() }
+                    .width(min: 88, ideal: 95, max: 115)
+                TableColumn("Level") { entry in
+                    Label(entry.level.rawValue, systemImage: entry.level.icon).foregroundStyle(entry.level.color)
+                }.width(min: 68, ideal: 85, max: 105)
+                TableColumn("Server") { entry in Text(entry.serverLabel).font(.caption.monospaced()) }
+                    .width(min: 112, ideal: 135, max: 150)
+                TableColumn("Category", value: \.category).width(min: 70, ideal: 90, max: 130)
+                TableColumn("Event") { entry in
+                    Text(entry.message).lineLimit(2).help(entry.message)
+                }.width(min: 240, ideal: 480)
+            }
+            .overlay { if filtered.isEmpty { ContentUnavailableView("No matching logs", systemImage: "list.bullet.rectangle") } }
+            Divider()
+            HStack {
+                Text("\(filtered.count) shown · \(entries.count) of \(BridgeDiagnosticLog.capacity) recent events")
+                Spacer()
+                Text("Local only · No message content or credentials")
+            }.font(.caption).foregroundStyle(.secondary).padding(10)
+        }
+    }
 }
 
 @MainActor
@@ -49,6 +223,7 @@ private struct BridgeMenuLink: View {
 final class BridgeHost {
     let profiles = ServerProfileSync()
     let tailnet = EmbeddedTailnetController()
+    fileprivate let diagnostics = BridgeDiagnosticLog()
     private let defaults = UserDefaults.standard
     private let device: UUID
     private var enabled: [String: String]
@@ -107,6 +282,7 @@ final class BridgeHost {
             Task { @MainActor in self?.profiles.observed(notification) }
         }
         profiles.refresh()
+        diagnostics.add(category: "Lifecycle", "Bridge started; diagnostics are local only")
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
@@ -196,6 +372,7 @@ final class BridgeHost {
             layeredPublished[profile.resolvedServerUUID] = nil; listFetched[profile.resolvedServerUUID] = nil; legacyRoster[profile.resolvedServerUUID] = nil
         }
         defaults.set(enabled, forKey: "bridge.enabled.v1")
+        diagnostics.add(server: profile.resolvedServerUUID, category: "Lifecycle", value ? "Bridge enabled" : "Bridge disabled")
     }
 
     func checkAndSave(_ profile: CloudServerProfile, credentials: CloudServerCredentialSet) async throws {
@@ -240,7 +417,9 @@ final class BridgeHost {
             activeSessionSchedules.removeAll(); activeHostSchedule = BridgeHostSchedule()
             clients.removeAll(); clientCredentials.removeAll(); published.removeAll()
             key = nil; store = nil; cloudIdentity = nil
-            summary = profiles.enabled ? "iCloud Sync unavailable" : "iCloud Sync is off"
+            let next = profiles.enabled ? "iCloud Sync unavailable" : "iCloud Sync is off"
+            if summary != next { diagnostics.add(.warning, category: "Connectivity", next) }
+            summary = next
             return
         }
         if defaults.string(forKey: "bridge.grantAccount.v1") != identity {
@@ -274,6 +453,7 @@ final class BridgeHost {
                 let hostKey = try BridgeSharedKeychain.createHostKey(device)
                 store = cloud
                 key = hostKey
+                diagnostics.add(category: "Connectivity", "Private CloudKit connected")
             }
             guard let store, let key else { throw BridgeCloudError.invalidKey }
             let selectedIDs = Set(selected.map { $0.resolvedServerUUID.uuidString })
@@ -349,12 +529,16 @@ final class BridgeHost {
             summary = "\(published.values.filter { $0.available(at: Date(), for: .health) }.count) servers available"
         } catch {
             summary = "Bridge sync unavailable"
+            diagnostics.add(.error, category: "CloudKit", BridgeDiagnosticLog.reason(error))
             let delay = (error as? CKError)?.retryAfterSeconds ?? 15
             retryAfter = Date().addingTimeInterval(min(300, max(15, delay)))
         }
     }
 
-    private func handleCloudFailure(_ error: Error) {
+    private func handleCloudFailure(_ error: Error, server: UUID? = nil, category: String = "CloudKit") {
+        if !(error is CancellationError) {
+            diagnostics.add(.error, server: server, category: category, BridgeDiagnosticLog.reason(error))
+        }
         if let delay = (error as? CKError)?.retryAfterSeconds {
             retryAfter = max(retryAfter, Date().addingTimeInterval(min(300, max(15, delay))))
         }
@@ -375,9 +559,10 @@ final class BridgeHost {
                     !Task.isCancelled && self.isEnabled(profile) && self.profiles.bridgeAccountIdentity == identity &&
                     self.profiles.credentials(for: profile) == credentials
                 }
+                let started = Date()
                 let request: BridgeRequestEnvelope
                 do { request = try await store.claim(queued.id, availability: availability, key: key) }
-                catch { handleCloudFailure(error); continue }
+                catch { handleCloudFailure(error, server: profile.resolvedServerUUID, category: "Request claim"); continue }
                 activeClaims[profile.resolvedServerUUID] = request.requestID
                 defer { activeClaims[profile.resolvedServerUUID] = nil }
                 // A claimed but not dispatched operation can safely be marked
@@ -395,16 +580,23 @@ final class BridgeHost {
                     // viewing hint; roster previews and historical pages do not.
                     recentlyViewed[profile.resolvedServerUUID, default: [:]][session] = Date()
                 }
+                let resource = request.payload.nativeRead?.resource.rawValue ?? request.payload.nativeMutation?.resource.rawValue
+                let operation = request.operation.rawValue + (resource.map { " · " + $0 } ?? "")
                 if request.operation == .downloadFile {
-                    try await BridgeFileRunner.execute(request, localRoute: profile.bridgeIdentity,
+                    let state = try await BridgeFileRunner.execute(request, localRoute: profile.bridgeIdentity,
                         client: client, store: store, key: key, authorized: authorized)
+                    diagnostics.add(state == .succeeded ? .info : .warning, server: profile.resolvedServerUUID,
+                        category: "Request", "\(operation): \(state.rawValue) · \(BridgeDiagnosticLog.elapsed(started))")
                 } else {
                     let reply = await BridgeAPIRunner.execute(request, localRoute: profile.bridgeIdentity, client: client)
                     guard authorized() else { return }
                     try await store.complete(reply, key: key)
+                    let http = reply.httpStatus.map { " · HTTP \($0)" } ?? ""
+                    diagnostics.add(reply.state == .succeeded ? .info : .warning, server: profile.resolvedServerUUID,
+                        category: "Request", "\(operation): \(reply.state.rawValue)\(http) · \(BridgeDiagnosticLog.elapsed(started))")
                 }
             }
-        } catch { handleCloudFailure(error) }
+        } catch { handleCloudFailure(error, server: profile.resolvedServerUUID, category: "Request") }
     }
 
     private func maintain(_ selected: [CloudServerProfile], identity: String,
@@ -438,6 +630,7 @@ final class BridgeHost {
                     if isEnabled(profile) { usage[profile.resolvedServerUUID.uuidString] = current }
                 }
                 lastSweep = Date(); lastPurgedCount = count
+                diagnostics.add(category: "Retention", "Scheduled cleanup removed \(count) completed records")
             }
         } catch { handleCloudFailure(error) }
     }
@@ -447,6 +640,7 @@ final class BridgeHost {
         let id = route.serverID
         let proof = BridgeReadSnapshot.proof(material, key: key)
         let now = Date()
+        guard !values.isEmpty else { return }
         let changed = values.filter { read, entry in
             let digest = Data(SHA256.hash(data: entry.data))
             guard let previous = layeredPublished[id]?[entry.key], previous.proof == proof,
@@ -454,29 +648,54 @@ final class BridgeHost {
             // Unchanged data does not need to be transferred every poll.
             return now.timeIntervalSince(previous.at) >= BridgeReadCachePolicy.snapshotAge(read) / 2
         }
-        guard !changed.isEmpty else { return }
+        let kind = Set(values.map { $0.0.resource.rawValue }).sorted().joined(separator: ", ")
+        guard !changed.isEmpty else {
+            diagnostics.add(server: id, category: "Cache", "\(kind): \(values.count) refreshed, unchanged; no iCloud upload")
+            return
+        }
+        let started = Date()
         try await store.publishLayered(route: route, bridgeID: device, material: material, entries: changed, key: key)
+        let rawBytes = changed.reduce(0) { $0 + $1.1.data.count }
+        diagnostics.add(server: id, category: "iCloud", "\(kind): published \(changed.count)/\(values.count) snapshots · \(BridgeDiagnosticLog.size(rawBytes)) payload · \(BridgeDiagnosticLog.elapsed(started))")
         for (_, entry) in changed {
             layeredPublished[id, default: [:]][entry.key] = (Data(SHA256.hash(data: entry.data)), entry.collected, proof)
         }
         layeredPublished[id] = layeredPublished[id]?.filter { now.timeIntervalSince($0.value.at) < 600 }
     }
 
-    private func fetchLayered(_ read: BridgeNativeRead, client: TaskManagerAPI) async -> (BridgeNativeRead, BridgeReadSnapshot.Entry)? {
+    private func fetchLayered(_ read: BridgeNativeRead, client: TaskManagerAPI, server: UUID) async -> (BridgeNativeRead, BridgeReadSnapshot.Entry)? {
         let started = Date()
         var query = read.query.map { URLQueryItem(name: $0.name, value: $0.value) }
         if read.resource == .wikiPages, !query.contains(where: { $0.name == "limit" }) {
             query.append(.init(name: "limit", value: "200"))
         }
         guard !Task.isCancelled, let segments = read.segments,
-              let cacheKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
-              let response = try? await client.resourceResponse(segments,
-                  query: query,
-                  method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 5),
-              (200..<300).contains(response.status), !Task.isCancelled,
-              let bounded = BridgeReadCachePolicy.boundedList(read, data: response.data,
-                    maximumBytes: BridgeReadSnapshot.maximumBytes) else { return nil }
-        return (read, .init(key: cacheKey, data: bounded.0, collected: started, partial: bounded.1 ? true : nil))
+              let cacheKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)) else { return nil }
+        do {
+            let response = try await client.resourceResponse(segments, query: query,
+                  method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 5)
+            guard !Task.isCancelled else { return nil }
+            guard (200..<300).contains(response.status) else {
+                diagnostics.add(.warning, server: server, category: "Cache",
+                    "\(read.resource.rawValue): HTTP \(response.status) · \(BridgeDiagnosticLog.elapsed(started))")
+                return nil
+            }
+            guard let bounded = BridgeReadCachePolicy.boundedList(read, data: response.data,
+                            maximumBytes: BridgeReadSnapshot.maximumBytes) else {
+                diagnostics.add(.warning, server: server, category: "Cache",
+                    "\(read.resource.rawValue): snapshot exceeds cache bound (\(BridgeDiagnosticLog.size(response.data.count)))")
+                return nil
+            }
+            diagnostics.add(server: server, category: "Read",
+                "\(read.resource.rawValue): fetched \(BridgeDiagnosticLog.size(bounded.0.count))\(bounded.1 ? " (prefix)" : "") · \(BridgeDiagnosticLog.elapsed(started))")
+            return (read, .init(key: cacheKey, data: bounded.0, collected: started, partial: bounded.1 ? true : nil))
+        } catch {
+            if !(error is CancellationError) {
+                diagnostics.add(.warning, server: server, category: "Cache",
+                    "\(read.resource.rawValue): \(BridgeDiagnosticLog.reason(error)) · \(BridgeDiagnosticLog.elapsed(started))")
+            }
+            return nil
+        }
     }
 
     private func refreshActive(_ profile: CloudServerProfile, identity: String,
@@ -494,13 +713,14 @@ final class BridgeHost {
         // Fast roster refresh is independent of slow Wiki/files/health refresh.
         let rosterRead = BridgeReadCachePolicy.warmReads[0]
         if now.timeIntervalSince(listFetched[id]?[.sessions] ?? .distantPast) >= BridgeReadCachePolicy.listInterval(rosterRead),
-           let roster = await fetchLayered(rosterRead, client: client), authorized() {
+           let roster = await fetchLayered(rosterRead, client: client, server: id), authorized() {
             if let active = BridgeReadCachePolicy.activeRoster(roster.1.data) {
                 runningRosters[id] = active
+                diagnostics.add(server: id, category: "Roster", "\(active.count) active sessions discovered")
                 legacyRoster[id] = roster.1
                 listFetched[id, default: [:]][.sessions] = now
                 do { try await publishLayered([roster], route: profile.bridgeIdentity, material: material, store: store, key: key) }
-                catch { handleCloudFailure(error) }
+                catch { handleCloudFailure(error, server: id, category: "Roster publish") }
             }
         }
         guard authorized() else { return }
@@ -518,10 +738,10 @@ final class BridgeHost {
             for session in selected {
                 group.addTask { @MainActor in
                     let reads = BridgeReadCachePolicy.activeReads(session)
-                    guard reads.count == 2, let state = await self.fetchLayered(reads[0], client: client),
+                    guard reads.count == 2, let state = await self.fetchLayered(reads[0], client: client, server: id),
                           let decoded = try? JSONDecoder().decode(State.self, from: state.1.data),
                           decoded.id == session, decoded.locked != true else { return [] }
-                    if let history = await self.fetchLayered(reads[1], client: client) { return [state, history] }
+                    if let history = await self.fetchLayered(reads[1], client: client, server: id) { return [state, history] }
                     return [state]
                 }
             }
@@ -547,7 +767,7 @@ final class BridgeHost {
                     if authorized() { activePublished[id] = (profile.bridgeIdentity, Data(), Date()) }
                 }
             }
-        } catch { handleCloudFailure(error) }
+        } catch { handleCloudFailure(error, server: id, category: "Active cache publish") }
     }
 
     private func warmLists(client: TaskManagerAPI, route: BridgeRouteIdentity,
@@ -558,7 +778,7 @@ final class BridgeHost {
             $0.resource != .sessions && now.timeIntervalSince(listFetched[id]?[$0.resource] ?? .distantPast) >= BridgeReadCachePolicy.listInterval($0)
         }
         let results = await withTaskGroup(of: (BridgeNativeRead, BridgeReadSnapshot.Entry)?.self) { group in
-            for read in reads { group.addTask { @MainActor in await self.fetchLayered(read, client: client) } }
+            for read in reads { group.addTask { @MainActor in await self.fetchLayered(read, client: client, server: id) } }
             var results: [(BridgeNativeRead, BridgeReadSnapshot.Entry)] = []
             for await result in group { if let result { results.append(result) } }
             return results
@@ -568,7 +788,7 @@ final class BridgeHost {
         do {
             try await publishLayered(results, route: route, material: credentialMaterial, store: store, key: key)
             for (read, _) in results { listFetched[id, default: [:]][read.resource] = now }
-        } catch { handleCloudFailure(error) }
+        } catch { handleCloudFailure(error, server: id, category: "List cache publish") }
         // Legacy heartbeat format only includes exact complete old lists.
         var bytes = 0
         let legacyEntries = [legacyRoster[id]].compactMap { $0 } + results.filter {
@@ -588,6 +808,7 @@ final class BridgeHost {
                                      store: BridgeCloudStore) async {
         let id = profile.resolvedServerUUID.uuidString
         guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity else { return }
+        let started = Date()
         do {
             guard let credentials = profiles.credentials(for: profile) else {
                 statuses[id] = "Waiting for authentication sync"
@@ -647,8 +868,11 @@ final class BridgeHost {
             }
             published[id] = availability
             statuses[id] = "Available"
+            diagnostics.add(server: profile.resolvedServerUUID, category: "Connectivity",
+                "Available; heartbeat published · \(BridgeDiagnosticLog.elapsed(started))")
         } catch {
             guard !Task.isCancelled, profiles.bridgeAccountIdentity == identity else { return }
+            diagnostics.add(.error, server: profile.resolvedServerUUID, category: "Connectivity", BridgeDiagnosticLog.reason(error))
             if let retry = (error as? CKError)?.retryAfterSeconds {
                 retryAfter = max(retryAfter, Date().addingTimeInterval(min(300, max(15, retry))))
             }
@@ -664,6 +888,7 @@ final class BridgeHost {
 }
 
 struct BridgeServersView: View {
+    @Environment(\.openWindow) private var openWindow
     @Bindable var host: BridgeHost
     @State private var editing = false
     @State private var editProfile: CloudServerProfile?
@@ -678,6 +903,7 @@ struct BridgeServersView: View {
                 Toggle("Sync Saved Servers", isOn: Binding(get: { host.profiles.enabled },
                                                            set: { host.profiles.setEnabled($0) }))
                 LabeledContent("Status", value: host.summary)
+                Button("Open Logs", systemImage: "list.bullet.rectangle") { openWindow(id: "logs") }
                 Toggle("Launch at Login", isOn: Binding(get: { loginEnabled }, set: { enabled in
                     do {
                         if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -703,7 +929,8 @@ struct BridgeServersView: View {
                             BridgeTailnetControls(tailnet: host.tailnet)
                         }
                         if let status = host.statuses[profile.resolvedServerUUID.uuidString] {
-                            Text(status).font(.caption).foregroundStyle(.secondary)
+                            Text(status + " · Server " + profile.resolvedServerUUID.uuidString.prefix(8))
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                         Toggle("Custom retention", isOn: Binding(
                             get: { host.hasCustomRetention(profile) },

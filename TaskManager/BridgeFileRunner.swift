@@ -7,7 +7,7 @@ import CryptoKit
 enum BridgeFileRunner {
     static func execute(_ request: BridgeRequestEnvelope, localRoute: BridgeRouteIdentity,
                         client: TaskManagerAPI, store: BridgeCloudStore, key: SymmetricKey,
-                        authorized: @MainActor @Sendable () -> Bool) async throws {
+                        authorized: @MainActor @Sendable () -> Bool) async throws -> BridgeRequestState {
         guard await authorized(), request.route == localRoute, request.expires > Date(),
               request.operation == .downloadFile, let spec = request.payload.download, spec.validated else {
             throw BridgeCloudError.invalidRecord
@@ -52,11 +52,13 @@ enum BridgeFileRunner {
             reply.attachment = receipt
             guard await authorized() else { throw BridgeCloudError.invalidTransition }
             try await store.complete(reply, key: key, sealedAsset: encrypted)
+            return .succeeded
         } catch {
             guard await authorized() else { throw BridgeCloudError.invalidTransition }
             let reply = BridgeReplyEnvelope(requestID: request.requestID, route: request.route, bridgeID: request.bridgeID,
                          state: .failed, httpStatus: nil, response: nil, completed: Date())
             try await store.complete(reply, key: key)
+            return .failed
         }
     }
 }
