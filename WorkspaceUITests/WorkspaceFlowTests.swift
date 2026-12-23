@@ -1035,6 +1035,41 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNotebookMarkdownFormattingAndPreview() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let app = try openChat(landscape: wide)
+        let menu = app.buttons["Conversation actions"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        menu.tap()
+        app.buttons["chat-session-note"].tap()
+        let edit = app.buttons["notebook-edit-note"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        edit.tap()
+        let source = app.textViews["notebook-editor-content"]
+        XCTAssertTrue(source.waitForExistence(timeout: 10))
+        source.tap()
+        let bold = app.buttons["notebook-format-bold"]
+        XCTAssertTrue(bold.waitForExistence(timeout: 8))
+        bold.tap()
+        let containsBold = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "**bold**"), object: source)
+        XCTAssertEqual(XCTWaiter.wait(for: [containsBold], timeout: 8), .completed)
+        capture("Notebook — native Markdown toolbar")
+        let picker = app.segmentedControls["notebook-editor-mode"]
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        let choice = picker.buttons[wide ? "Split" : "Preview"]
+        XCTAssertTrue(choice.exists)
+        choice.tap()
+        let preview = app.scrollViews["notebook-editor-preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 10))
+        if wide { XCTAssertTrue(source.exists, "iPad keeps editable Markdown beside live preview") }
+        capture(wide ? "Notebook — iPad split Markdown preview" : "Notebook — rendered Markdown preview")
+        let save = app.buttons["notebook-editor-save"]
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        XCTAssertTrue(app.buttons["notebook-edit-note"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testSessionNotebookReadsAndSavesSameServerNote() throws {
         let app = try openChat()
         let menu = app.buttons["Conversation actions"]

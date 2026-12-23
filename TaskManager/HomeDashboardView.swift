@@ -154,7 +154,6 @@ struct HomeDashboardView: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 14) {
                                 overview(width: width)
-                                attentionSection
                             }
                             .padding(inset)
                         }
@@ -164,8 +163,11 @@ struct HomeDashboardView: View {
                         Color.clear.frame(height: division.height + 16)
                             .accessibilityHidden(true)
                         ScrollView {
-                            cardGrid(Section.allCases, columns: columns)
-                                .padding(inset)
+                            VStack(alignment: .leading, spacing: 16) {
+                                attentionSection
+                                cardGrid(Section.allCases, columns: columns)
+                            }
+                            .padding(inset)
                         }
                         .frame(maxHeight: .infinity)
                         .accessibilityIdentifier("home-tabletop-modules")

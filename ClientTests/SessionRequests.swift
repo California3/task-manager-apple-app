@@ -457,6 +457,29 @@ struct SessionRequests {
                basePath: notesPath, reply: #"{"note":{"id":"session-1"}}"#)
         expect("GET", "/session-1", basePath: notesPath, reply: #"{"id":"session-1","title":"Example","content":"Earlier notes","rev":1}"#)
         try check(try await api.ensureSessionNotebook(source).content == "Earlier notes", "existing session fallback only sent to established ensure API")
+        let formatted = NotebookMarkdownAction.bold.apply(to: "你好 world", range: NSRange(location: 0, length: 2))
+        try check(formatted.0 == "**你好** world" && formatted.1 == NSRange(location: 2, length: 2), "Markdown formatting preserves CJK UTF-16 selection")
+        let linkEdit = NotebookMarkdownAction.link.apply(to: "link", range: NSRange(location: 0, length: 4))
+        try check(linkEdit.0 == "[link](https://)" && (linkEdit.0 as NSString).substring(with: linkEdit.1) == "https://", "link action selects the editable URL")
+        try check(NotebookMarkdownAction.heading2.apply(to: "# Existing", range: NSRange(location: 2, length: 0)).0 == "## Existing", "heading conversion replaces rather than stacks markers")
+        try check(NotebookMarkdownAction.checklist.apply(to: "one\ntwo", range: NSRange(location: 0, length: 7)).0 == "- [ ] one\n- [ ] two", "multiline checklist")
+        try check(NotebookMarkdownAction.table.apply(to: "", range: NSRange(location: 0, length: 0)).0.contains("| --- | --- |"), "Markdown table scaffold")
+        try check(NotebookAssetPath.segments("assets/session-1/a%20b.png", noteID: "session-1") == ["plugins","notebook","assets","session-1","a b.png"], "Notebook attachment scope")
+        for invalid in ["assets/other/a.png","assets/session-1/%2fsecret","assets/session-1/..","https://example.invalid/assets/session-1/a.png","assets/session-1/a.png?x=1"] {
+            try check(NotebookAssetPath.segments(invalid, noteID:"session-1") == nil, "reject unscoped attachment URL")
+        }
+        Interceptor.pending.append { request in
+            try check(request.httpMethod == "POST" && request.url?.path == notesPath + "/session-1/assets", "Notebook asset upload route")
+            try check(request.value(forHTTPHeaderField:"Authorization") == "Bearer " + secret, "Notebook upload uses configured profile")
+            try check(request.value(forHTTPHeaderField:"Content-Type")?.hasPrefix("multipart/form-data; boundary=") == true, "Notebook multipart")
+            let bytes = try payload(of: request).unwrap()
+            let wire = String(decoding: bytes, as: UTF8.self)
+            try check(wire.contains("name=\"file\"; filename=\"sample.png\"") && wire.contains("Content-Type: image/png"), "Notebook file part")
+            return (200, Data(#"{"name":"sample.png","mime":"image/png","url":"assets/session-1/sample.png"}"#.utf8))
+        }
+        let uploaded = try await api.uploadNotebookAsset(Data([1,2,3]), filename: "sample.png", mime: "image/png", in: "session-1")
+        try check(uploaded.url == "assets/session-1/sample.png", "valid Notebook asset reference returned")
+        print("PASS Notebook editor format operations, Unicode selection, revision safety, and scoped multipart assets")
         let worker = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"running"}"#
         expect("POST", "/session-1/spawn-subagent", body: [
             "fork_from_sid":"session-1", "fork_up_to_message_id":"turn-1", "prompt":"[mode:ask] Why?", "title":"Ask: Why?", "inject_result":false

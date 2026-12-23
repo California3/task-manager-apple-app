@@ -14,12 +14,12 @@ if [[ "$(uname -s)" == Linux ]]; then
 else
   route_sources=(TaskManager/ServerRoute.swift TaskManager/ProxyTLSFramer.swift)
 fi
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   ClientTests/SessionRequests.swift -o "$work/check-client"
 "$work/check-client"
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   TaskManager/NativeUpdatesView.swift TaskManager/NativeUpdateCatalog.swift ClientTests/NativeUpdateCatalogRequests.swift -o "$work/check-update-catalog"
-"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   TaskManager/NativeWorkspaceSettingsView.swift TaskManager/NativeUpdatesView.swift TaskManager/NativeUpdateCatalog.swift ClientTests/NativeSettingsUpdatesRequests.swift -o "$work/check-admin-settings"
 "$work/check-admin-settings"
 "$work/check-update-catalog"
@@ -52,7 +52,7 @@ fi
 "$work/check-bridge-mutations"
 
 if [[ "$(uname -s)" == Darwin ]]; then
-  "$compiler" "${args[@]}" TaskManager/{Conversation,ChatToolRecord,ChatArtifactReference,SessionInsight,TaskTranscriptCard,SessionPins,SlashCompletion,ChatAttachment,TaskManagerAPI,NativeGlobalFilesAPI,RunnerQuestionCard,PlainTextTransport,ServerRoute,ProxyTLSFramer,BridgeProtocol,BridgeJournal,BridgeFileCipher,BridgeCloudStore,BridgeSharedKeychain,BridgeClient,BridgeRouteCoordinator}.swift ClientTests/BridgeRoutingCheck.swift -o "$work/check-bridge-routing"
+  "$compiler" "${args[@]}" TaskManager/{Conversation,ChatToolRecord,ChatArtifactReference,SessionInsight,TaskTranscriptCard,SessionPins,SlashCompletion,ChatAttachment,TaskManagerAPI,NotebookMarkdownEdit,NativeGlobalFilesAPI,RunnerQuestionCard,PlainTextTransport,ServerRoute,ProxyTLSFramer,BridgeProtocol,BridgeJournal,BridgeFileCipher,BridgeCloudStore,BridgeSharedKeychain,BridgeClient,BridgeRouteCoordinator}.swift ClientTests/BridgeRoutingCheck.swift -o "$work/check-bridge-routing"
   "$work/check-bridge-routing"
 fi
 

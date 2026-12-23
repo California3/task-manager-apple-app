@@ -187,8 +187,7 @@ struct NotebookWorkspace: View {
             Text("Delete “\(item.name)”? Its notes will be moved to Unfiled.")
         }
         .fullScreenCover(isPresented: $newNote) {
-            NotebookEditor(title: "", content: "", name: "New Note") { title, content in
-                let result = try await api.newNotebookNote(title: title, content: content, folder: folder?.folderID)
+            NotebookEditor(api: api, note: nil, folder: folder?.folderID, name: "New Note") { result in
                 guard let id = result.id else { throw TaskManagerAPI.Failure.invalidResponse }
                 selected = id
                 compactColumn = .detail
@@ -267,7 +266,7 @@ private struct NotebookDetail: View {
                             .accessibilityIdentifier("notebook-detail-title")
                         if let error { Label(error, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.secondary) }
                         if let body = note.content, !body.isEmpty {
-                            ChatMarkdown(source: body).frame(maxWidth: .infinity, alignment: .leading)
+                            NotebookMarkdownPreview(source: body, api: api, noteID: note.id).frame(maxWidth: .infinity, alignment: .leading)
                                 .accessibilityIdentifier("notebook-detail-content")
                         } else {
                             Text("No content yet").font(.body).foregroundStyle(.secondary)
@@ -327,8 +326,7 @@ private struct NotebookDetail: View {
         }
         .fullScreenCover(isPresented: $editing) {
             if let note {
-                NotebookEditor(title: note.title ?? "", content: note.content ?? "", name: "Edit Note") { title, content in
-                    let saved = try await api.updateNotebookNote(note, title: title, content: content)
+                NotebookEditor(api: api, note: note, folder: note.folder, name: "Edit Note") { saved in
                     self.note = saved
                     error = saved.merged == true ? "Merged changes from another device." : nil
                     onChange()
@@ -372,79 +370,5 @@ private struct NotebookDetail: View {
         mutating = true; defer { mutating = false }
         do { try await api.moveNotebookNote(id, folder: folder); await load(); onChange() }
         catch { self.error = error.localizedDescription }
-    }
-}
-
-private struct NotebookEditor: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.workspacePanePalette) private var palette
-    let name: String
-    let initialTitle: String
-    let initialContent: String
-    let save: (String, String) async throws -> Void
-    @State private var title: String
-    @State private var content: String
-    @State private var preview = false
-    @State private var saving = false
-    @State private var discard = false
-    @State private var error: String?
-
-    init(title: String, content: String, name: String, save: @escaping (String, String) async throws -> Void) {
-        self.name = name
-        initialTitle = title; initialContent = content
-        _title = State(initialValue: title); _content = State(initialValue: content)
-        self.save = save
-    }
-
-    private var dirty: Bool { title != initialTitle || content != initialContent }
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 10) {
-                TextField("Title", text: $title).font(.title2.bold()).padding(.horizontal, 16).padding(.top, 12)
-                    .accessibilityIdentifier("notebook-editor-title")
-                Picker("Mode", selection: $preview) {
-                    Text("Markdown").tag(false)
-                    Text("Preview").tag(true)
-                }.pickerStyle(.segmented).frame(maxWidth: 320).frame(maxWidth: .infinity)
-                if let error {
-                    Label(error, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.red)
-                        .padding(.horizontal)
-                }
-                if preview {
-                    ScrollView {
-                        ChatMarkdown(source: content).frame(maxWidth: .infinity, alignment: .leading).padding(16)
-                    }
-                } else {
-                    TextEditor(text: $content).font(.body).scrollContentBackground(.hidden)
-                        .padding(.horizontal, 12).accessibilityIdentifier("notebook-editor-content")
-                }
-            }
-            .padding(12).frame(maxWidth: 820).frame(maxWidth: .infinity, maxHeight: .infinity)
-            .workspacePaneCanvas(palette.detail)
-            .navigationTitle(name).navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { if dirty { discard = true } else { dismiss() } }.disabled(saving)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        Task {
-                            saving = true; defer { saving = false }
-                            do {
-                                let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                                try await save(clean.isEmpty ? "Untitled" : clean, content)
-                            } catch TaskManagerAPI.Failure.http(409) {
-                                error = "Updated on another device. Your draft is preserved; copy your changes before reopening the latest version."
-                            } catch { self.error = error.localizedDescription }
-                        }
-                    }.disabled(saving || !dirty).accessibilityIdentifier("notebook-editor-save")
-                }
-            }
-            .alert("Discard unsaved changes?", isPresented: $discard) {
-                Button("Keep Editing", role: .cancel) {}
-                Button("Discard", role: .destructive) { dismiss() }
-            }
-        }
-        .interactiveDismissDisabled(dirty || saving)
     }
 }

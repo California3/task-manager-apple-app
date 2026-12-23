@@ -107,6 +107,10 @@ final class HomeDashboardTests: XCTestCase {
         XCTAssertTrue(loaded.waitForExistence(timeout: 10))
         let count = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "2"), object: loaded)
         XCTAssertEqual(XCTWaiter.wait(for: [count], timeout: 15), .completed)
+        let attention = app.descendants(matching: .any)["home-attention"].firstMatch
+        XCTAssertTrue(attention.waitForExistence(timeout: 12))
+        XCTAssertGreaterThanOrEqual(attention.frame.minY, lower.frame.minY)
+        XCTAssertFalse(upper.descendants(matching: .any)["home-attention"].exists)
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "Home dashboard - simulated portrait half-fold"
         screenshot.lifetime = .keepAlways

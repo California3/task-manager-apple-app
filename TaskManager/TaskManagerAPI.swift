@@ -1135,6 +1135,37 @@ struct TaskManagerAPI {
         return note
     }
 
+    struct NotebookAsset: Decodable {
+        let name: String?
+        let mime: String?
+        let url: String
+    }
+
+    func uploadNotebookAsset(_ bytes: Data, filename: String, mime: String, in id: String) async throws -> NotebookAsset {
+        guard !bytes.isEmpty, bytes.count <= ChatAttachment.maxBytes else { throw ChatAttachment.Failure.size }
+        let safeName = String(filename.prefix(150).map { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) ? $0 : "_" })
+        let type = mime.range(of: #"^[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+$"#, options: .regularExpression) != nil ? mime : "application/octet-stream"
+        let boundary = "notebook-" + UUID().uuidString
+        var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\nContent-Type: \(type)\r\n\r\n".utf8)
+        body.append(bytes)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+        let asset: NotebookAsset = try await request(notebookRoot + ["notes", id, "assets"],
+                                                     method: "POST", body: body,
+                                                     contentType: "multipart/form-data; boundary=" + boundary, timeout: 60)
+        guard let route = NotebookAssetPath.segments(asset.url, noteID: id) else { throw Failure.invalidResponse }
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let owner = route[3].addingPercentEncoding(withAllowedCharacters: allowed),
+              let name = route[4].addingPercentEncoding(withAllowedCharacters: allowed) else { throw Failure.invalidResponse }
+        return NotebookAsset(name: asset.name, mime: asset.mime, url: "assets/" + owner + "/" + name)
+    }
+
+    func downloadNotebookAsset(_ reference: String, noteID: String, to destination: URL) async throws {
+        guard let segments = NotebookAssetPath.segments(reference, noteID: noteID) else { throw Failure.invalidURL }
+        // The established router owns connectivity and auth. The typed route
+        // cannot fetch an arbitrary host or another note's assets.
+        try await downloadResource(segments, to: destination)
+    }
+
     func moveNotebookNote(_ id: String, folder: String?) async throws {
         struct Input: Encodable {
             let folder: String?
@@ -2199,5 +2230,32 @@ extension TaskManagerAPI {
         guard changes.keys.allSatisfy({ current.config[$0] == initial.config[$0] }) else { throw WikiIssue.changed }
         try Task.checkCancellation()
         return try await request(["api", "wiki", "config"], method: "PATCH", body: JSONEncoder().encode(changes))
+    }
+}
+
+enum NotebookAssetPath {
+    // Only exact relative, same-note asset references are accepted. No
+    // arbitrary paths, credentials, hosts, query strings or encoded slashes.
+    static func segments(_ raw: String, noteID: String) -> [String]? {
+        var input = raw
+        for prefix in ["./", "/plugins/notebook/", "plugins/notebook/", "/"] where input.hasPrefix(prefix) {
+            input.removeFirst(prefix.count)
+            break
+        }
+        let bits = input.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard bits.count == 3, bits[0] == "assets",
+              let owner = bits[1].removingPercentEncoding, owner == noteID,
+              let filename = bits[2].removingPercentEncoding,
+              !filename.isEmpty, filename != ".", filename != "..",
+              !filename.contains(where: { "/\\?#%".contains($0) }),
+              !filename.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !noteID.isEmpty, !noteID.contains(where: { "/\\?#%".contains($0) }) else { return nil }
+        return ["plugins", "notebook", "assets", owner, filename]
+    }
+
+    static func markdownLabel(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "[", with: "\\[")
+            .replacingOccurrences(of: "]", with: "\\]").replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
     }
 }

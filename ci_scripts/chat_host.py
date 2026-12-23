@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote, parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 def workspace_fixtures():
@@ -455,6 +455,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def notebook_fixture(self):
         request = urlsplit(self.path)
+        if request.path.startswith("/test-") and unquote(request.path).endswith("/plugins/notebook/assets/sample/fixture.png"):
+            if self.headers.get("Authorization") != "Bearer simulator-only":
+                self.reply(403, {})
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(CHAT_PHOTO_FIXTURE)))
+                self.end_headers()
+                self.wfile.write(CHAT_PHOTO_FIXTURE)
+            return True
         instance, separator, suffix = request.path.partition("/plugins/notebook/api/")
         if not separator or not instance.startswith("/test-"):
             return False
@@ -466,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.notebook_fixtures = {}
             store = self.server.notebook_fixtures.setdefault(instance, {
                 "folders": [{"id": "work", "name": "Work notes"}],
-                "notes": {"sample": {"id":"sample","title":"Fixture Session Note","content":"## First note\nSynthetic content.","folder":"work","rev":1}}
+                "notes": {"sample": {"id":"sample","title":"Fixture Session Note","content":"## First note\nSynthetic content.\n\n![Fixture image](assets/sample/fixture.png)","folder":"work","rev":1}}
             })
             notes = store["notes"]
             if self.command == "GET" and suffix == "folders":
