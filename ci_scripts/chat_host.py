@@ -271,7 +271,7 @@ CHAT_PHOTO_FIXTURE = b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x18\x00\x
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        if self.path.startswith("/qa-artifact/"):
+        if self.path.startswith("/qa-artifact/") or "000000000113/" in self.path:
             print(fmt % args, flush=True)
 
     def reply(self, status, payload):
@@ -294,6 +294,9 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
+                if instance.endswith("-000000000114"):
+                    card = self.server.instances[instance]["sample"]
+                    card.turns = [card.turn("assistant", '<workflow id="fixture"><phase><result>Nested ready</result></phase><status>Done</status></workflow>\nTrailing prose')]
                 if instance == "/qa-artifact":
                     self.server.instances[instance] = {"sample": Chat("sample")}
                 if instance.endswith("-000000000193"):
@@ -797,6 +800,14 @@ document.querySelector('#write').onclick=async()=>{
                     return self.reply(503, {})
                 if chat.sid == "paused-insights":
                     chat.running = True
+                created_fixture = instance.endswith("000000000113") and chat.sid == "created"
+                delayed_create = created_fixture and chat.stream_requests == 1
+                if created_fixture:
+                    chat.running = True
+            if delayed_create:
+                # Runner is ready, but SSE response headers are delayed.
+                # Independent lifecycle reads and message POST must work.
+                time.sleep(16)
             return self.stream(chat)
         if not chat.announce_ready and action == "messages" and query == {"limit": ["50"]}:
             time.sleep(3)  # Leave time to inspect the empty viewport. List previews stay fast.
@@ -1135,6 +1146,9 @@ document.querySelector('#write').onclick=async()=>{
             if options.get("title"):
                 return self.reply(400, {"detail": "Expected a blank title"})
             created = Chat("created")
+            if instance.endswith("000000000113"):
+                created.running = False
+                created.turns = []
             created.title = "Untitled session"
             created.group_id = options.get("group_id")
             created.model = options.get("model", "")

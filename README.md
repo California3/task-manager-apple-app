@@ -146,3 +146,15 @@ Diagnostics category. No diagnostic log is uploaded by the Bridge.
   credential or TLS error remains fail-closed. An already queued write is
   not repeated. A recovered transcript rechecks live lifecycle before
   reopening its stream; paused sessions never resume automatically.
+
+### Apple Build 113: session lifecycle and structured messages
+- Create explicitly starts a new session once; browsing a previously stopped
+  session never opens its start stream without Resume. Authenticated running
+  state enables message sending independently of delayed SSE headers. During
+  normal-route SSE establishment or reconnect, canonical history is reconciled;
+  an unresolved start is bounded and never silently replayed.
+- Complete unknown tag envelopes render as a bounded recursive native disclosure
+  list, preserving ordered mixed text, attributes, sibling tags, Markdown and
+  original text. Existing specialized cards take precedence. Malformed, huge
+  or over-deep envelopes and ordinary code examples keep the original prose
+  path. No XML entities, HTML or script execution.

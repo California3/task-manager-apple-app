@@ -743,8 +743,9 @@ struct TaskManagerAPI {
         return todo.item
     }
 
-    func sessionState(_ sid: String, runner: String, bridgePresentationOnly: Bool = false) async throws -> SessionControlState {
-        let state: SessionControlState = try await request(["api", "claudes", sid], bridgePresentationOnly: bridgePresentationOnly)
+    func sessionState(_ sid: String, runner: String, bridgePresentationOnly: Bool = false,
+                      timeout: TimeInterval = 15) async throws -> SessionControlState {
+        let state: SessionControlState = try await request(["api", "claudes", sid], timeout: timeout, bridgePresentationOnly: bridgePresentationOnly)
         guard state.id == sid, state.runner == runner else { throw SessionControlError.changed }
         return state
     }

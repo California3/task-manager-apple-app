@@ -3553,6 +3553,22 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testGenericNestedChatTags() throws {
+        let app = try openChat("sample", fixture: "00000000-0000-4000-8000-000000000114", needsLive: false)
+        let card = app.descendants(matching: .any).matching(identifier: "chat-generic-card").firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 12), app.debugDescription)
+        let outer = app.descendants(matching: .any).matching(identifier: "chat-generic-node-workflow").firstMatch
+        XCTAssertTrue(outer.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Nested ready"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Trailing prose"].exists)
+        outer.tap()
+        waitUntil("Collapsing root hides its nested leaf.") { !app.staticTexts["Nested ready"].isHittable }
+        outer.tap()
+        XCTAssertTrue(app.staticTexts["Nested ready"].waitForExistence(timeout: 8), app.debugDescription)
+        capture("Generic nested message")
+    }
+
+    @MainActor
     func testCompactGroupTapStopsAtSessionList() throws {
         guard UIDevice.current.userInterfaceIdiom == .phone else { throw XCTSkip("Requires a narrow iPhone screen.") }
         let app = XCUIApplication()
@@ -3650,7 +3666,9 @@ final class WorkspaceFlowTests: XCTestCase {
     func testNativeGroupAndNewSession() throws {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
-        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        // The fixture creates a stopped session and marks it running on the
+        // first stream request, then holds SSE response headers for 16 seconds.
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.dropLast(12)) + "000000000113"
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18540"
         app.launch()
@@ -3698,11 +3716,16 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["Create"].tap()
         let composer = app.textViews["chat-composer"]
         XCTAssertTrue(composer.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(app.buttons["chat-resume"].isHittable, "Create should start a new empty session without a second tap.")
         composer.tap()
         composer.typeText("First question")
-        app.buttons["chat-send"].tap()
+        let send = app.buttons["chat-send"]
+        waitUntil("A verified running session is sendable before SSE headers arrive.") {
+            send.isEnabled && send.isHittable
+        }
+        send.tap()
         XCTAssertTrue(chatRows(app, containing: "First question").firstMatch.waitForExistence(timeout: 10))
-        XCTAssertTrue(chatRows(app, containing: "Received First question").firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(chatRows(app, containing: "Received First question").firstMatch.waitForExistence(timeout: 25), app.debugDescription)
         capture("3 — Conversation")
         if UIDevice.current.userInterfaceIdiom == .phone {
             goBack(in: app, destination: "Design")

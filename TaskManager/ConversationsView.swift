@@ -68,6 +68,7 @@ struct ConversationsView: View {
         let group: String?
     }
     @State private var newSessionRoute: NewSessionRoute?
+    @State private var newSessionStart: String?
     @State private var rowPanel: SessionRowPanel?
     @State private var forkCandidate: Conversation?
     @State private var forkingSession = false
@@ -279,6 +280,7 @@ struct ConversationsView: View {
             if opened, selected != nil { visibility = .doubleColumn }
         }
         .onChange(of: selected) { _, sid in
+            if newSessionStart != sid { newSessionStart = nil }
             if let sid, sessions.contains(where: { $0.id == sid && scope.includes($0) }) {
                 lastSelection[scope] = sid
             }
@@ -286,6 +288,9 @@ struct ConversationsView: View {
         .sheet(item: $newSessionRoute) { route in
             NewSessionEditor(api: api, groups: groups, group: route.group) { options in
                 let created = try await api.newConversation(options)
+                // Create is an explicit user request to start a brand-new
+                // conversation; revisiting an old stopped session is not.
+                newSessionStart = created.id
                 open(created)
             }
         }
@@ -802,6 +807,11 @@ struct ConversationsView: View {
                     draftFiles: Binding(get: { draftFiles[sid] ?? [] }, set: { draftFiles[sid] = $0 }),
                     composerMode: Binding(get: { composerModes[sid] ?? .agent }, set: { composerModes[sid] = $0 }),
                     openFork: { branch in open(branch, select: selected == sid) },
+                    consumeNewSessionStart: {
+                        guard newSessionStart == sid else { return false }
+                        newSessionStart = nil
+                        return true
+                    },
                     onDetailSurface: { grouped in
                         if grouped, selected == sid { groupedSurfaceSession = sid }
                         else if groupedSurfaceSession == sid { groupedSurfaceSession = nil }
@@ -1143,6 +1153,8 @@ struct ConversationsView: View {
     }
 
     private func open(_ session: Conversation, select: Bool = true) {
+        // An already in-flight roster predates the newly-created entry.
+        rosterPollID = UUID()
         listRevision = UUID()
         sessions.removeAll { $0.id == session.id }
         sessions.insert(session, at: 0)
@@ -1610,6 +1622,7 @@ private struct TranscriptView: View {
     @Binding var draftFiles: [DraftChatAttachment]
     @Binding var composerMode: ComposerMode
     let openFork: (Conversation) -> Void
+    let consumeNewSessionStart: () -> Bool
     let onDetailSurface: (Bool) -> Void
     let onReplyState: (Bool) -> Void
     let onAwaitingState: (Bool) -> Void
@@ -1707,6 +1720,10 @@ private struct TranscriptView: View {
     @State private var actionError: String?
     @State private var generation = 0
     @State private var liveConfirmed = false
+    // The authenticated session-state endpoint, not the SSE header, proves
+    // that the runner can accept a message. Live permission controls still
+    // require the actual SSE channel and its current request owner.
+    @State private var normalRunningConfirmed = false
     @State private var bridgeRunningConfirmed = false
     @State private var bridgePolling = false
     @State private var resuming = false
@@ -1719,7 +1736,7 @@ private struct TranscriptView: View {
     @State private var selectedMemoryNote: SessionMemoryRoute?
     @State private var pendingTimelineDate: Date?
 
-    private var paused: Bool { !(liveConfirmed || bridgeRunningConfirmed) && (conversation.running != true || serverStopped) }
+    private var paused: Bool { !(liveConfirmed || normalRunningConfirmed || bridgeRunningConfirmed) && (conversation.running != true || serverStopped) }
 
     private var hasLiveAwaitingInput: Bool {
         guard liveConfirmed, !serverStopped, conversation.locked != true else { return false }
@@ -2504,7 +2521,7 @@ private struct TranscriptView: View {
                                      showsInlineSessionTools: !usesDuoOuterToolbar, pinCount: pins.ids.count,
                                      workerCount: workerCount, watcherCount: watchers?.count ?? 0, artifactCount: artifacts.count,
                                      queueCount: queue?.count ?? 0, queueAvailable: queue != nil,
-                                     confirmedSend: confirmedSend, restoredDraft: restoredDraft, sending: sending, busy: turnBusy,
+                                     confirmedSend: confirmedSend, restoredDraft: restoredDraft, sending: sending || resuming, busy: turnBusy,
                                      replyPhase: streamReplyPhase ?? conversation.replyingPhase, runnerRetry: runnerRetry,
                                      latestTimeline: allowsTimelinePreview && timelinePreviewFits ? latestTimeline : nil,
                                      openSettings: openSessionSettings, openWorkspaceFiles: openWorkspacePicker, forkDisabled: forking, openFork: askToForkSession,
@@ -2820,6 +2837,36 @@ private struct TranscriptView: View {
             Task { try? await refreshHistory() }
         }
         .task(id: generation) { await connect() }
+        // Some runners are running before the server flushes SSE headers.
+        // While a user-initiated start is pending, use independent, live
+        // authenticated lifecycle reads to unlock sending as soon as safe.
+        .task(id: resuming) {
+            guard resuming else { return }
+            await confirmResumeWhileConnecting()
+        }
+        .task(id: resuming) {
+            guard resuming else { return }
+            do { try await Task.sleep(for: .seconds(25)) } catch { return }
+            guard resuming, !Task.isCancelled else { return }
+            resuming = false
+            normalRunningConfirmed = false
+            serverStopped = true
+            liveConfirmed = false
+            actionError = "Resume is taking longer than expected. Check the connection and try again."
+            // Cancel the old stream attempt, then do a read-only lifecycle
+            // check. It may reconnect to an already-running session but
+            // cannot start another stopped one without the user's action.
+            generation += 1
+        }
+        .task(id: [scenePhase == .active, normalRunningConfirmed, liveConfirmed]) {
+            guard scenePhase == .active, normalRunningConfirmed, !liveConfirmed else { return }
+            // A live runner can have a slow or interrupted SSE handshake.
+            // Reconcile canonical user/assistant events while it reconnects.
+            while !Task.isCancelled && normalRunningConfirmed && !liveConfirmed {
+                if await api.currentRouteMode() == "connected" { try? await refreshHistory() }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
         .onChange(of: hasLiveAwaitingInput) { _, awaiting in onAwaitingState(awaiting) }
         .onDisappear {
             if hasLiveAwaitingInput { onAwaitingState(false) }
@@ -2827,9 +2874,11 @@ private struct TranscriptView: View {
         .onChange(of: conversation.running) { old, running in
             if running == true {
                 serverStopped = false
-                if !resuming && !liveConfirmed { generation += 1 }
+                if !resuming && !liveConfirmed && !normalRunningConfirmed && !bridgeRunningConfirmed { generation += 1 }
             } else if old == true && !resuming {
                 liveConfirmed = false
+                normalRunningConfirmed = false
+                bridgeRunningConfirmed = false
                 serverStopped = true
                 generation += 1
             }
@@ -3527,12 +3576,45 @@ private struct TranscriptView: View {
         }
     }
 
+    @MainActor private func confirmRunning(_ state: SessionControlState) {
+        guard state.running, !state.locked else { return }
+        normalRunningConfirmed = true
+        serverStopped = false
+        if resuming {
+            resuming = false
+            actionError = nil
+        }
+        streamBusy = state.replying
+        onReplyState(state.replying)
+    }
+
+    @MainActor private func confirmResumeWhileConnecting() async {
+        guard let runner = conversation.runner else { return }
+        while resuming && !Task.isCancelled {
+            if await api.currentRouteMode() == "connected",
+               let state = try? await api.sessionState(conversation.id, runner: runner, timeout: 4),
+               !Task.isCancelled, resuming, await api.currentRouteMode() == "connected" {
+                guard !Task.isCancelled, resuming, !state.locked else { return }
+                if state.running { confirmRunning(state); return }
+            }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        }
+    }
+
     /// Reconnect loop for the SSE feed. A dropped stream is retried
     /// automatically with 2/4/8/16/30s backoff so the user never has to leave
     /// the conversation to see later replies; `Retry now` in the footer just
     /// skips the wait. Each successful (re)connect catches the history up so
     /// events that landed during the gap appear without duplicates.
     @MainActor private func connect() async {
+        let requestedNewStart = consumeNewSessionStart()
+        if requestedNewStart && supportsComposer {
+            resuming = true
+            actionError = nil
+        }
+        // Capture the explicit intent before an independent status read may
+        // complete it. A retry/revisit must never start an ended session.
+        var canStart = resuming || (requestedNewStart && supportsComposer)
         let permissionOwner = UUID()
         func resetPermissions() {
             if chatPermissionStreamOwner == permissionOwner {
@@ -3553,22 +3635,27 @@ private struct TranscriptView: View {
         streamReplyPhase = nil
         bridgePolling = false
         bridgeRunningConfirmed = false
+        liveConfirmed = false
         if !history.loaded { initialHistoryError = nil }
         if !history.loaded, navigation.target == nil, let readingAnchor {
             navigation.locate(.restore(readingAnchor))
         }
-        do {
-            try await refreshHistory()
-        } catch {
-            if !Task.isCancelled {
-                if !history.loaded { initialHistoryError = error.localizedDescription }
-                else { reconnecting = true }
+        if canStart {
+            // History pagination or iCloud latency must not delay a new
+            // start request. The independent history task keeps it readable.
+            if !history.loaded { transcriptReloadRequest = UUID() }
+        } else {
+            do {
+                try await refreshHistory()
+            } catch {
+                if !Task.isCancelled {
+                    if !history.loaded { initialHistoryError = error.localizedDescription }
+                    else { reconnecting = true }
+                }
             }
         }
-        guard !Task.isCancelled, conversation.locked != true, let runner = conversation.runner,
-              resuming || !paused else { return }
+        guard !Task.isCancelled, conversation.locked != true, let runner = conversation.runner else { return }
         var attempt = 0
-        var canStart = resuming
         while !Task.isCancelled {
             let explicit = canStart
             canStart = false
@@ -3576,7 +3663,7 @@ private struct TranscriptView: View {
                 // The Web runner starts on stream open. A retry is not another
                 // Resume: read lifecycle state before opening any stream.
                 let before = await api.currentRouteMode()
-                let isBridgePresentation = !explicit && (before == "bridged" || before == "cached")
+                let isBridgePresentation = !explicit && !paused && (before == "bridged" || before == "cached")
                 let state = try await api.sessionState(conversation.id, runner: runner,
                     bridgePresentationOnly: isBridgePresentation)
                 try Task.checkCancellation()
@@ -3587,6 +3674,7 @@ private struct TranscriptView: View {
                     // expose pending permission/runner approval controls.
                     bridgePolling = true
                     liveConfirmed = false
+                    normalRunningConfirmed = false
                     resetPermissions(); resetRunnerQuestions()
                     guard !state.locked, state.running else {
                         bridgeRunningConfirmed = false; serverStopped = true; resuming = false
@@ -3611,18 +3699,30 @@ private struct TranscriptView: View {
                 guard !state.locked, state.running || explicit else {
                     if explicit { throw ChatFailure.resume }
                     liveConfirmed = false
+                    normalRunningConfirmed = false
                     serverStopped = true
                     reconnecting = false
                     return
                 }
+                if state.running {
+                    confirmRunning(state)
+                } else {
+                    normalRunningConfirmed = false
+                }
                 let lines = try await api.liveLines(conversation.id)
                 try Task.checkCancellation()
-                if explicit {
-                    let started = try await api.sessionState(conversation.id, runner: runner)
-                    try Task.checkCancellation()
-                    guard started.running, !started.locked else { throw ChatFailure.resume }
+                if explicit && !normalRunningConfirmed {
+                    // SSE headers may arrive before runner startup. Allow the
+                    // independent read-only confirmation to complete, rather
+                    // than treating the first false state as a failed start.
+                    while resuming && !normalRunningConfirmed {
+                        try await Task.sleep(for: .milliseconds(250))
+                        try Task.checkCancellation()
+                    }
+                    guard normalRunningConfirmed else { throw ChatFailure.resume }
                 }
                 liveConfirmed = true
+                normalRunningConfirmed = true
                 serverStopped = false
                 resuming = false
                 attempt = 0
@@ -3713,6 +3813,7 @@ private struct TranscriptView: View {
                         streamBusy = nil
                         streamReplyPhase = nil
                         liveConfirmed = false
+                        normalRunningConfirmed = false
                         serverStopped = true
                         resetPermissions()
                         onReplyState(false)
@@ -3721,14 +3822,17 @@ private struct TranscriptView: View {
                         break // heartbeat / unknown lifecycle frames
                     }
                 }
+                liveConfirmed = false
                 resetPermissions()
                 resetRunnerQuestions()
             } catch {
                 if Task.isCancelled { return }
+                liveConfirmed = false
                 bridgeRunningConfirmed = false
                 if explicit && resuming {
                     resuming = false
                     liveConfirmed = false
+                    normalRunningConfirmed = false
                     serverStopped = true
                     actionError = "Could not resume the session. Try again."
                     return
@@ -3923,6 +4027,9 @@ private struct TranscriptView: View {
             try await api.send(text, to: conversation.id)
             uncertainOutgoing.remove(clientID)
             actionError = nil
+            // The POST can succeed before any streams have attached; fetch
+            // its canonical receipt without waiting for the first SSE frame.
+            if !liveConfirmed { try? await refreshHistory() }
         } catch {
             if TaskManagerAPI.sendResultIsUncertain(error) {
                 // A timed-out response can conceal a successful POST. First

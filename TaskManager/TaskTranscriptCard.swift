@@ -155,3 +155,171 @@ private extension String {
         isEmpty ? "" : label + separator + self
     }
 }
+
+// A bounded lexical tree for previously unknown, complete tagged envelopes.
+// This is deliberately not an XML/HTML interpreter. No entities, DTDs,
+// scripts, networking or markup execution are performed.
+struct GenericTranscriptCard {
+    struct Attribute {
+        let name: String
+        let value: String
+    }
+    struct Node {
+        let name: String
+        let attributes: [Attribute]
+        let items: [Item]
+    }
+    indirect enum Item {
+        case text(String)
+        case node(Node)
+    }
+
+    let roots: [Node]
+    let trailingText: String
+
+    // Ordinary HTML/Markdown and the specialized task envelopes keep their
+    // existing presentation. Common XML field names remain legal inside trees.
+    private static let excludedRoots: Set<String> = [
+        "task-notification", "bg-event", "bg-task-result", "task-done",
+        "bg-intervention", "bg-task-progress", "bg-review", "subagent-result",
+        "html", "head", "body", "div", "span", "p", "pre", "code", "a",
+        "b", "i", "u", "s", "em", "strong", "small", "sup", "sub", "mark",
+        "br", "hr", "img", "table", "thead", "tbody", "tr", "td", "th",
+        "ul", "ol", "li", "blockquote", "details", "summary", "script",
+        "style", "iframe", "object", "svg", "math", "input", "button",
+        "h1", "h2", "h3", "h4", "h5", "h6"
+    ]
+
+    static func parse(_ source: String) -> Self? {
+        guard source.utf8.count <= 12_000 else { return nil }
+        var parser = Parser(bytes: Array(source.utf8))
+        parser.skipSpace()
+        var roots: [Node] = []
+        while parser.isTagStart {
+            guard let node = parser.node(depth: 0), !excludedRoots.contains(node.name.lowercased()) else { return nil }
+            roots.append(node)
+            parser.skipSpace()
+        }
+        guard !roots.isEmpty else { return nil }
+        // A stray closing tag means the full input is not a valid envelope.
+        if parser.hasPrefix([60, 47]) { return nil }
+        return Self(roots: roots, trailingText: parser.string(parser.index..<parser.bytes.count))
+    }
+
+    private struct Parser {
+        let bytes: [UInt8]
+        var index = 0
+        var nodes = 0
+
+        var current: UInt8? { index < bytes.count ? bytes[index] : nil }
+        func string(_ range: Range<Int>) -> String { String(decoding: bytes[range], as: UTF8.self) }
+        func hasPrefix(_ prefix: [UInt8]) -> Bool {
+            bytes[index...].starts(with: prefix)
+        }
+        static func start(_ b: UInt8) -> Bool {
+            (65...90).contains(b) || (97...122).contains(b) || b == 95
+        }
+        static func nameByte(_ b: UInt8) -> Bool {
+            start(b) || (48...57).contains(b) || b == 45 || b == 46 || b == 58
+        }
+        static func space(_ b: UInt8) -> Bool { [9, 10, 13, 32].contains(b) }
+
+        mutating func skipSpace() {
+            while let b = current, Self.space(b) { index += 1 }
+        }
+        var isTagStart: Bool {
+            current == 60 && index + 1 < bytes.count && Self.start(bytes[index + 1])
+        }
+        mutating func name() -> String? {
+            let first = index
+            guard let b = current, Self.start(b) else { return nil }
+            while let b = current, Self.nameByte(b) { index += 1 }
+            guard index - first <= 96 else { return nil }
+            return string(first..<index)
+        }
+
+        // Skip literal Markdown code spans/fences so the example inside is
+        // preserved as prose. An unmatched inline tick is ordinary text.
+        mutating func skipCode() {
+            guard let delimiter = current else { return }
+            let start = index
+            while current == delimiter { index += 1 }
+            let width = index - start
+            guard delimiter == 96 || width >= 3 else { return }
+            let afterOpen = index
+            var probe = index
+            while probe < bytes.count {
+                if bytes[probe] != delimiter { probe += 1; continue }
+                let runStart = probe
+                while probe < bytes.count && bytes[probe] == delimiter { probe += 1 }
+                if probe - runStart == width || (width >= 3 && probe - runStart >= width) {
+                    index = probe
+                    return
+                }
+            }
+            index = width >= 3 ? bytes.count : afterOpen
+        }
+
+        mutating func node(depth: Int) -> Node? {
+            guard depth < 8, nodes < 128, isTagStart else { return nil }
+            nodes += 1
+            index += 1
+            guard let tag = name() else { return nil }
+            var attrs: [Attribute] = []
+            while true {
+                let previous = index
+                skipSpace()
+                if current == 62 { index += 1; break }
+                if hasPrefix([47, 62]) {
+                    // Root eligibility requires a paired opening and closing tag.
+                    guard depth > 0 else { return nil }
+                    index += 2
+                    return Node(name: tag, attributes: attrs, items: [])
+                }
+                guard index > previous, attrs.count < 24, let key = name(),
+                      !attrs.contains(where: { $0.name == key }) else { return nil }
+                skipSpace()
+                guard current == 61 else { return nil }
+                index += 1
+                skipSpace()
+                guard let quote = current, quote == 34 || quote == 39 else { return nil }
+                index += 1
+                let first = index
+                while let b = current, b != quote { index += 1 }
+                guard current == quote, index - first <= 2_048 else { return nil }
+                attrs.append(Attribute(name: key, value: string(first..<index)))
+                index += 1
+            }
+            var items: [Item] = []
+            var start = index
+            func appendText(_ end: Int) {
+                if start < end { items.append(.text(string(start..<end))) }
+            }
+            while let b = current {
+                if b == 92 && index + 1 < bytes.count {
+                    index += 2
+                } else if b == 96 || b == 126 {
+                    skipCode()
+                } else if hasPrefix([60, 47]) {
+                    appendText(index)
+                    index += 2
+                    guard name() == tag else { return nil }
+                    skipSpace()
+                    guard current == 62 else { return nil }
+                    index += 1
+                    return Node(name: tag, attributes: attrs, items: items)
+                } else if isTagStart {
+                    appendText(index)
+                    guard let child = node(depth: depth + 1) else { return nil }
+                    items.append(.node(child))
+                    start = index
+                } else if hasPrefix([60, 33]) || hasPrefix([60, 63]) {
+                    return nil
+                } else {
+                    index += 1
+                }
+            }
+            return nil
+        }
+    }
+}

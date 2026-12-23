@@ -117,6 +117,15 @@ struct ChatBubble: View {
     var body: some View {
         if !longInline, outgoing, turn.photos.isEmpty, case .canonical = turn.delivery, let card = TaskTranscriptCard.parse(modeText.text) {
             TaskTranscriptCardView(card: card)
+        } else if !longInline, !streaming, turn.photos.isEmpty, case .canonical = turn.delivery,
+                  outgoing || turn.role == "assistant",
+                  let generic = GenericTranscriptCard.parse(outgoing ? modeText.text : turn.text),
+                  !outgoing || ChatArtifactReference.parse(modeText.text) == nil,
+                  ChatPhoto.attachments(in: outgoing ? modeText.text : turn.text).photos.isEmpty {
+            GenericTranscriptCardView(card: generic, source: outgoing ? modeText.text : turn.text,
+                                      pinned: pinned, highlighted: highlighted,
+                                      model: turn.displayModel, timestamp: turn.messageDate,
+                                      outgoing: outgoing, openFullMessage: openFullMessage)
         } else {
             messageBubble(reference: outgoing ? ChatArtifactReference.parse(modeText.text) : nil)
                 .sheet(isPresented: Binding(get: { selectedPhoto != nil }, set: { if !$0 { selectedPhoto = nil } })) {
@@ -397,6 +406,128 @@ private struct TaskTranscriptCardView: View {
         .frame(maxWidth: 580, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
+    }
+}
+
+
+/// Shared by the main conversation and its subagent transcript.
+private struct GenericTranscriptCardView: View {
+    let card: GenericTranscriptCard
+    let source: String
+    let pinned: Bool
+    let highlighted: Bool
+    let model: String?
+    let timestamp: Date?
+    let outgoing: Bool
+    var openFullMessage: ((String) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("Structured message", systemImage: "list.bullet.indent")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    if pinned { Image(systemName: "pin.fill").font(.caption).foregroundStyle(.secondary) }
+                    Spacer()
+                    Menu {
+                        Button("Copy original", systemImage: "document.on.document") {
+                            UIPasteboard.general.string = source
+                        }
+                        if let openFullMessage {
+                            Button("View original", systemImage: "text.document") { openFullMessage(source) }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle").font(.body)
+                    }
+                    .accessibilityLabel("Structured message options")
+                }
+                ForEach(Array(card.roots.enumerated()), id: \.offset) { _, root in
+                    GenericTranscriptNodeView(node: root, depth: 0)
+                }
+            }
+            .padding(12)
+            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: 14).strokeBorder(.tint, lineWidth: 2)
+                }
+            }
+            .accessibilityIdentifier("chat-generic-card")
+            if !card.trailingText.isEmpty {
+                ChatMarkdown(source: card.trailingText).equatable()
+            }
+            ChatMessageMetadata(model: model, timestamp: timestamp, outgoing: outgoing)
+        }
+        .frame(maxWidth: 580, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+private struct GenericTranscriptNodeView: View {
+    let node: GenericTranscriptCard.Node
+    let depth: Int
+    @State private var expanded: Bool
+
+    init(node: GenericTranscriptCard.Node, depth: Int) {
+        self.node = node
+        self.depth = depth
+        let textBytes = node.items.reduce(0) { count, item in
+            if case .text(let raw) = item { return count + raw.utf8.count }
+            return count
+        }
+        // Show the tree at a glance without laying out a massive branch.
+        // Small leaves and first levels are expanded; long/deep branches are not.
+        _expanded = State(initialValue: depth < 3 && textBytes <= (depth == 0 ? 1200 : 600)
+                          && node.items.count <= (depth == 0 ? 14 : 8))
+    }
+
+    private var label: some View {
+        Label {
+            Text(verbatim: node.name).font(.subheadline.weight(.semibold))
+        } icon: {
+            Image(systemName: depth == 0 ? "chevron.left.forwardslash.chevron.right" : "circle.fill")
+                .font(depth == 0 ? .caption : .system(size: 5))
+        }
+        .foregroundStyle(depth == 0 ? Color.accentColor : Color.primary)
+        .textSelection(.enabled)
+        .accessibilityIdentifier("chat-generic-node-" + node.name)
+    }
+
+    var body: some View {
+        if node.items.isEmpty && node.attributes.isEmpty {
+            label
+        } else {
+            DisclosureGroup(isExpanded: $expanded) {
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Array(node.attributes.enumerated()), id: \.offset) { _, attribute in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: attribute.name).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                            Text(verbatim: attribute.value).font(.callout).textSelection(.enabled)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(Array(node.items.enumerated()), id: \.offset) { _, item in
+                        switch item {
+                        case .text(let raw):
+                            if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                ChatMarkdown(source: raw).equatable()
+                            }
+                        case .node(let child):
+                            GenericTranscriptNodeView(node: child, depth: depth + 1)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, 8)
+                .padding(.top, 5)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Color(uiColor: .separator)).frame(width: 1)
+                }
+            } label: {
+                label
+            }
+        }
     }
 }
 
