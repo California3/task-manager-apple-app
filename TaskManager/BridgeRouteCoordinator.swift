@@ -176,7 +176,7 @@ actor BridgeRouteCoordinator {
         self.identity = identity
         self.identityCheck = identityCheck
         self.fallbackCheck = fallbackCheck
-        self.mode = .bridged
+        self.mode = .offline
         self.directProbeAfter = Date().addingTimeInterval(initialOutageCooldown)
     }
 
@@ -247,7 +247,7 @@ actor BridgeRouteCoordinator {
         // A verified network outage is cached briefly to avoid waiting for a
         // 15-second failed direct timeout for every native list poll. On the
         // next poll after the deadline, probe the normal route again.
-        if mode == .bridged && Date() < directProbeAfter {
+        if mode != .connected && Date() < directProbeAfter {
             return try await throughBridge(call)
         }
         if !isRead {
@@ -262,8 +262,9 @@ actor BridgeRouteCoordinator {
                 directProbeAfter = .distantPast
             } catch {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                    mode = .offline; throw error
+                    mode = .offline; directProbeAfter = .distantPast; throw error
                 }
+                if mode == .connected { mode = .offline }
                 directProbeAfter = Date().addingTimeInterval(15)
                 return try await throughBridge(call)
             }
@@ -277,21 +278,25 @@ actor BridgeRouteCoordinator {
             return response
         } catch {
             guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                mode = .offline; throw error
+                mode = .offline; directProbeAfter = .distantPast; throw error
             }
+            if mode == .connected { mode = .offline }
             directProbeAfter = Date().addingTimeInterval(15)
             return try await throughBridge(call)
         }
     }
 
     func download(_ call: TaskManagerAPI.DownloadCall) async throws {
-        if mode != .bridged || Date() >= directProbeAfter {
+        if mode == .connected || Date() >= directProbeAfter {
             do {
                 try await configuredClient().directDownloadResource(call)
                 mode = .connected; directProbeAfter = .distantPast
                 return
             } catch {
-                guard BridgeFailureClassifier.classify(error) == .networkUnavailable else { throw error }
+                guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
+                    mode = .offline; directProbeAfter = .distantPast; throw error
+                }
+                if mode == .connected { mode = .offline }
                 directProbeAfter = Date().addingTimeInterval(15)
             }
         }
@@ -300,11 +305,15 @@ actor BridgeRouteCoordinator {
         }
         guard let spec = BridgeCallMapping.attachment(call) ?? BridgeCallMapping.mailAttachment(call)
         else { throw BridgeRoutingError.unsupported }
-        let handle = try await cloud.prepare(route: route, operation: .downloadFile, payload: .init(download: spec))
+        let handle: BridgePendingHandle
+        do { handle = try await cloud.prepare(route: route, operation: .downloadFile, payload: .init(download: spec)) }
+        catch { mode = .offline; throw error }
         guard await identityCheck() == identity, await fallbackCheck() else { throw BridgeRoutingError.accountChanged }
-        mode = .bridged
-        try await cloud.submit(handle)
-        let reply = try await cloud.awaitResult(handle, wait: 120)
+        let reply: BridgeReplyEnvelope
+        do {
+            try await cloud.submit(handle)
+            reply = try await cloud.awaitResult(handle, wait: 120)
+        } catch { mode = .offline; throw error }
         try await ensureBridgeStillAuthorized()
         guard reply.state == .succeeded, let receipt = reply.attachment else { throw BridgeClientIssue.invalidResponse }
         // Decrypt to a unique protected staging file. An account or profile
@@ -314,6 +323,7 @@ actor BridgeRouteCoordinator {
         try await cloud.downloadAsset(handle, receipt: receipt, destination: stage)
         try await ensureBridgeStillAuthorized()
         try FileManager.default.moveItem(at: stage, to: call.destination)
+        mode = .bridged
         try? await cloud.acknowledge(handle)
     }
 
@@ -367,9 +377,11 @@ actor BridgeRouteCoordinator {
         guard await identityCheck() == identity, await fallbackCheck() else {
             mode = .offline; throw BridgeRoutingError.accountChanged
         }
-        mode = .bridged
-        try await cloud.submit(handle)
-        let reply = try await cloud.awaitResult(handle, wait: max(30, timeout))
+        let reply: BridgeReplyEnvelope
+        do {
+            try await cloud.submit(handle)
+            reply = try await cloud.awaitResult(handle, wait: max(60, timeout))
+        } catch { mode = .offline; throw error }
         try await ensureBridgeStillAuthorized()
         switch reply.state {
         case .succeeded:
@@ -377,20 +389,26 @@ actor BridgeRouteCoordinator {
             else { throw BridgeClientIssue.invalidResponse }
             try? await cloud.acknowledge(handle)
             try await ensureBridgeStillAuthorized()
+            mode = .bridged
             return (status, response, [:])
         case .failed:
+            mode = .offline
             try? await cloud.acknowledge(handle)
             if let status = reply.httpStatus, !(200..<300).contains(status) {
                 return (status, Data(), [:])
             }
             throw BridgeClientIssue.invalidResponse
         case .expired:
+            mode = .offline
             try? await cloud.acknowledge(handle)
             throw BridgeClientIssue.expired
         case .uncertain:
+            mode = .offline
             // Keep durable evidence; user reconciliation is required.
             throw BridgeClientIssue.resultUncertain(reply.requestID)
-        default: throw BridgeClientIssue.resultPending(reply.requestID)
+        default:
+            mode = .offline
+            throw BridgeClientIssue.resultPending(reply.requestID)
         }
     }
 }

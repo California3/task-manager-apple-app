@@ -7,6 +7,15 @@ import Foundation
         let bridge = UUID()
         let availability = BridgeAvailability(route: route, bridgeID: bridge, enabled: true,
                                               lastSeen: now, supported: Set(BridgeOperation.allCases))
+        // Different device clocks and a heartbeat arriving during discovery
+        // must not reject a healthy exact-route host, but stale/far-future records still fail.
+        let nearFuture = BridgeAvailability(route: route, bridgeID: bridge, enabled: true,
+            lastSeen: now.addingTimeInterval(20), supported: [.health])
+        let farFuture = BridgeAvailability(route: route, bridgeID: bridge, enabled: true,
+            lastSeen: now.addingTimeInterval(31), supported: [.health])
+        precondition(nearFuture.available(at: now, for: .health))
+        precondition(!farFuture.available(at: now, for: .health))
+        precondition(!availability.available(at: now.addingTimeInterval(121), for: .health))
         let payload = BridgePayload(sessionID: "sid_1", text: "hello")
         let request = BridgeRequestEnvelope(route: route, bridgeID: bridge, created: now,
                                             operation: .sendMessage, payload: payload)

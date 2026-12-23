@@ -55,6 +55,8 @@ struct ServerSettings: View {
     @State private var displayedMode: String? = nil
     @State private var bridgeLoading = false
     @State private var bridgeLookupFailed = false
+    @State private var bridgeRefreshRevision = 0
+    @State private var bridgeBadgesRefreshedAt: Date?
     @State private var fallbackRevision = 0
     @State private var bridgePending: [BridgeJournalEntry] = []
     @State private var pendingResolution: BridgeJournalEntry?
@@ -106,18 +108,22 @@ struct ServerSettings: View {
         if let profile = selectedBridgeProfile {
             let hosts = bridges(for: profile)
             Section {
-                LabeledContent("Bridge") {
-                    if bridgeLoading {
+                HStack(spacing: 8) {
+                    Text("Bridge")
+                    Spacer(minLength: 8)
+                    if bridgeOnline(profile) {
+                        Label("Available", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else if bridgeLoading {
                         ProgressView().controlSize(.small)
                     } else if bridgeLookupFailed {
-                        Label("Unavailable", systemImage: "icloud.slash").foregroundStyle(.secondary)
-                    } else if bridgeOnline(profile) {
-                        Label("Available", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        Label("Check failed", systemImage: "icloud.slash").foregroundStyle(.secondary)
                     } else {
                         Label(hosts.isEmpty ? "Not enabled" : "Offline", systemImage: "icloud.slash")
                             .foregroundStyle(.secondary)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("server-bridge-availability")
                 if profile.address == currentAddress, let displayedMode {
                     LabeledContent("Connection", value: displayedMode.capitalized)
@@ -174,18 +180,32 @@ struct ServerSettings: View {
                 bridgePending = await BridgeMobileConnection.pending(for: selectedBridgeProfile, sync: profileSync)
             } else { bridgePending = [] }
             if profileSync.enabled && BridgeMobileConnection.canDiscover {
-                bridgeLoading = bridgeCandidates.isEmpty
-                do {
-                    let candidates = try await BridgeMobileConnection.discoverAll(sync: profileSync)
-                    guard !Task.isCancelled else { return }
-                    bridgeCandidates = candidates
-                    bridgeLookupFailed = false
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    bridgeCandidates = []
-                    bridgeLookupFailed = true
+                if let selected = selectedBridgeProfile {
+                    bridgeLoading = !bridgeOnline(selected)
+                    do {
+                        let candidates = try await BridgeMobileConnection.discover(selected, sync: profileSync)
+                        guard !Task.isCancelled else { return }
+                        bridgeCandidates.removeAll { $0.route == selected.bridgeIdentity }
+                        bridgeCandidates += candidates
+                        bridgeLookupFailed = false
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        // Keep a recently verified heartbeat during a transient query failure.
+                        bridgeLookupFailed = true
+                    }
+                    bridgeLoading = false
                 }
-                bridgeLoading = false
+                // Opportunistic badges for other saved servers; do not let an
+                // unrelated lookup obscure the selected profile's actual status.
+                if bridgeBadgesRefreshedAt.map({ Date().timeIntervalSince($0) >= 60 }) ?? true {
+                    let selected = selectedBridgeProfile?.bridgeIdentity
+                    if let candidates = try? await BridgeMobileConnection.discoverAll(sync: profileSync, excluding: selected),
+                       !Task.isCancelled {
+                        bridgeCandidates = bridgeCandidates.filter { $0.route == selected } +
+                            candidates.filter { $0.route != selected }
+                        bridgeBadgesRefreshedAt = Date()
+                    }
+                }
             } else { bridgeCandidates = []; bridgeLoading = false; bridgeLookupFailed = false }
             try? await Task.sleep(for: .seconds(15))
         }
@@ -416,7 +436,11 @@ struct ServerSettings: View {
                     if profileSync.enabled {
                         LabeledContent("iCloud servers", value: profileSync.profiles.count.formatted())
                             .accessibilityIdentifier("server-icloud-count")
-                        Button("Refresh iCloud servers", systemImage: "arrow.clockwise") { profileSync.refresh() }
+                        Button("Refresh iCloud servers", systemImage: "arrow.clockwise") {
+                            profileSync.refresh()
+                            bridgeBadgesRefreshedAt = nil
+                            bridgeRefreshRevision += 1
+                        }
                     }
                     if let message = profileSync.message {
                         Text(message).font(.footnote).foregroundStyle(.secondary)
@@ -504,7 +528,10 @@ struct ServerSettings: View {
                                                             set: { if !$0 { bridgePendingNotice = nil } })) {
                 Button("OK") { bridgePendingNotice = nil }
             } message: { Text(bridgePendingNotice ?? "") }
-            .task(id: profileSync.enabled) { await monitorBridge() }
+            .task(id: "\(profileSync.enabled):\(selectedBridgeProfile?.resolvedServerUUID.uuidString ?? ""):\(selectedBridgeProfile?.credentialScope ?? ""):\(bridgeRefreshRevision)") {
+                bridgeLookupFailed = false
+                await monitorBridge()
+            }
             .onAppear {
                 profileSync.refresh()
                 selectedCloudProfile = nil

@@ -132,3 +132,15 @@ native macOS companion, not the iPad-compatible app, is the background host.
 4. Test reading a conversation and an ordinary acknowledged request. Results
    are asynchronous, not live streaming. Terminal and embedded web views
    require the original connection. Never blindly resend a pending operation.
+
+### Build 107: production discovery correction
+
+Production CloudKit validation reproduced CKError 12 from the old wildcard
+availability query. The indexed per-server query found the synthetic host
+after propagation, and scoped claim/reply/asset/cleanup validation passed.
+The mobile settings view now checks its selected exact synchronized profile
+first, refreshes on profile change or manual refresh, and checks other badges
+less frequently. A verified successful response (not a queued submission)
+establishes Bridged mode; pending/failed transport cannot claim success.
+The bridge status row uses a compact horizontal layout, and the availability
+window allows small clock skew while rejecting stale or far-future heartbeats.

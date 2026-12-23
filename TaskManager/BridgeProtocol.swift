@@ -59,7 +59,7 @@ struct BridgeAvailability: Codable, Equatable, Sendable {
 
     func available(at now: Date, for operation: BridgeOperation, maxAge: TimeInterval = 120) -> Bool {
         enabled && route.valid && supported.contains(operation) &&
-            lastSeen <= now && now.timeIntervalSince(lastSeen) <= maxAge
+            lastSeen <= now.addingTimeInterval(30) && now.timeIntervalSince(lastSeen) <= maxAge
     }
 }
 

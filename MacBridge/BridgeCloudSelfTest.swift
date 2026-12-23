@@ -37,6 +37,24 @@ enum BridgeCloudSelfTest {
             var availability = BridgeAvailability(route: route, bridgeID: bridge, enabled: true,
                         lastSeen: Date(), supported: [.health, .downloadFile], hostName: "Bridge schema fixture")
             try await store.publish(availability)
+            // CloudKit query indexes are eventually consistent after a new write.
+            var foundExact = false
+            for _ in 0..<15 {
+                let exact = try await store.discover(serverID: route.serverID)
+                foundExact = exact.contains { $0.route == route && $0.bridgeID == bridge && $0.enabled }
+                if foundExact { break }
+                try await Task.sleep(for: .seconds(2))
+            }
+            print("Indexed exact synthetic discovery: \(foundExact)")
+            guard foundExact else { throw BridgeCloudError.invalidRecord }
+            // Diagnose the old Build 106 wildcard status query on a freshly
+            // published fixture. Do not print any real availability metadata.
+            do {
+                let oldQuery = try await store.discoverAll()
+                print("Legacy wildcard discovery found synthetic fixture: \(oldQuery.contains { $0.route == route && $0.bridgeID == bridge })")
+            } catch let error as CKError {
+                print("Legacy wildcard discovery CKError code: \(error.code.rawValue)")
+            } catch { print("Legacy wildcard discovery failed") }
             let health = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .health)
             track(health)
             try await store.enqueue(health, key: key)

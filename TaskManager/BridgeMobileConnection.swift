@@ -94,19 +94,22 @@ enum BridgeMobileConnection {
     }
 
     static func discover(_ profile: CloudServerProfile, sync: ServerProfileSync) async throws -> [BridgeAvailability] {
-        guard let selected = eligibleProfile(profile, sync: sync),
-              let identity = sync.bridgeAccountIdentity else { return [] }
+        guard let selected = eligibleProfile(profile, sync: sync) else { return [] }
+        if debugFixture {
+            return try await discoverAll(sync: sync).filter { $0.route == selected.bridgeIdentity }
+        }
+        guard let identity = sync.bridgeAccountIdentity else { return [] }
         let cloud = BridgeCloudStore(container: CKContainer(identifier: BridgeCloudStore.proposedContainer))
         let values = try await cloud.discover(serverID: selected.resolvedServerUUID)
         guard sync.bridgeAccountIdentity == identity else { return [] }
         return values.filter { $0.route == selected.bridgeIdentity }
     }
 
-    static func discoverAll(sync: ServerProfileSync) async throws -> [BridgeAvailability] {
+    static func discoverAll(sync: ServerProfileSync, excluding: BridgeRouteIdentity? = nil) async throws -> [BridgeAvailability] {
         if debugFixture {
             guard sync.enabled else { return [] }
             let id = UUID(uuidString: "C0000000-0000-4000-8000-000000000001")!
-            return sync.profiles.map {
+            return sync.profiles.filter { $0.bridgeIdentity != excluding }.map {
                 BridgeAvailability(route: $0.bridgeIdentity, bridgeID: id, enabled: true,
                                    lastSeen: Date(), supported: [.health, .nativeRead, .sendMessage],
                                    hostName: "Mac Bridge QA Fixture")
@@ -114,9 +117,16 @@ enum BridgeMobileConnection {
         }
         guard BridgeSharedKeychain.accessGroup != nil,
               let identity = sync.bridgeAccountIdentity else { return [] }
-        let current = Set(sync.profiles.map(\.bridgeIdentity))
+        let current = Set(sync.profiles.map(\.bridgeIdentity).filter { $0 != excluding })
         let store = BridgeCloudStore(container: CKContainer(identifier: BridgeCloudStore.proposedContainer))
-        let results = try await store.discoverAll()
+        // A wildcard query may require an additional production CloudKit index.
+        // Use the same indexed, exact serverID lookup as the request transport.
+        var results: [BridgeAvailability] = []
+        for serverID in Set(current.map(\.serverID)) {
+            try Task.checkCancellation()
+            // A disconnected unrelated profile must not hide another host.
+            if let values = try? await store.discover(serverID: serverID) { results += values }
+        }
         guard sync.bridgeAccountIdentity == identity else { return [] }
         return results.filter { current.contains($0.route) }
     }

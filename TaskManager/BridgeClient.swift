@@ -50,8 +50,10 @@ actor BridgeClient: BridgeClientTransport {
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation,
                  payload: BridgePayload) async throws -> BridgePendingHandle {
         guard payload.valid(for: operation) else { throw BridgeCloudError.invalidRecord }
+        let discovered = try await availability(for: route)
+        // A host heartbeat can be published while lookup is in flight.
         let now = Date()
-        let candidates = try await availability(for: route).filter { $0.available(at: now, for: operation) }
+        let candidates = discovered.filter { $0.available(at: now, for: operation) }
             .sorted { lhs, rhs in
                 if lhs.lastSeen != rhs.lastSeen { return lhs.lastSeen > rhs.lastSeen }
                 return lhs.bridgeID.uuidString < rhs.bridgeID.uuidString

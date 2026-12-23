@@ -158,6 +158,8 @@ private actor FakeBridge: BridgeClientTransport {
         await f.1.holdPending()
         do { _ = try await f.0.perform(send); preconditionFailure("pending accepted as success") }
         catch BridgeClientIssue.resultPending { }
+        let pendingMode = await f.0.currentMode()
+        precondition(pendingMode == "offline", "A pending request cannot be reported as Bridged")
         RouteFixture.reset(.connected)
         do { _ = try await f.0.perform(send); preconditionFailure("replayed pending mutation") }
         catch BridgeJournalError.unresolved { }

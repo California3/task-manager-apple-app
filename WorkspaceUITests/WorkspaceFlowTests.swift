@@ -544,7 +544,9 @@ final class WorkspaceFlowTests: XCTestCase {
         for _ in 0..<8 where !fallback.isHittable { app.swipeUp() }
         XCTAssertTrue(fallback.waitForExistence(timeout: 12), app.debugDescription)
         XCTAssertTrue(app.staticTexts["Mac Bridge QA Fixture"].waitForExistence(timeout: 20), app.debugDescription)
-        XCTAssertTrue(app.descendants(matching: .any)["server-bridge-availability"].firstMatch.exists)
+        let availability = app.descendants(matching: .any)["server-bridge-availability"].firstMatch
+        XCTAssertTrue(availability.exists)
+        XCTAssertLessThan(availability.frame.height, 100, "Bridge status must remain a compact row")
         XCTAssertEqual(fallback.value as? String, "1")
         capture("iCloud Bridge availability and fallback")
         fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
