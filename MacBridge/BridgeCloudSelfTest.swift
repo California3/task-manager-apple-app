@@ -81,6 +81,35 @@ enum BridgeCloudSelfTest {
             print("Encrypted active feed exact record round trip passed")
             try await store.clearActive(route: route, bridgeID: bridge)
             fixtureRecords.removeAll { $0 == activeID }
+            // Independently addressed snapshots must survive an update of
+            // another session. Use only freshly generated synthetic keys.
+            let firstRead = BridgeReadCachePolicy.activeReads("fixture-a")[1]
+            let secondRead = BridgeReadCachePolicy.activeReads("fixture-b")[1]
+            let wikiRead = BridgeReadCachePolicy.layeredLists.first { $0.resource == .wikiPages }!
+            let reads = [firstRead, secondRead, wikiRead]
+            let samples = try reads.enumerated().map { index, read in
+                let entry = BridgeReadSnapshot.Entry(key: try BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
+                    data: Data("synthetic cache \(index)".utf8), collected: Date())
+                let name = BridgeLayeredSnapshot.name(route: route, bridgeID: bridge, readKey: entry.key, key: key)
+                fixtureRecords.append(.init(recordName: name, zoneID: fixtureZone))
+                return (read, entry)
+            }
+            try await store.publishLayered(route: route, bridgeID: bridge, material: snapshotMaterial, entries: samples, key: key)
+            let revised = BridgeReadSnapshot.Entry(key: samples[0].1.key, data: Data("updated".utf8), collected: Date())
+            try await store.publishLayered(route: route, bridgeID: bridge, material: snapshotMaterial, entries: [(firstRead, revised)], key: key)
+            let fetched = try await store.layeredReads(route: route, bridgeID: bridge, reads: reads,
+                material: snapshotMaterial, key: key)
+            guard fetched.count == 3, fetched.contains(where: { $0.key == revised.key && $0.data == revised.data }),
+                  fetched.contains(where: { $0.key == samples[1].1.key && $0.data == samples[1].1.data }),
+                  fetched.contains(where: { $0.key == samples[2].1.key && $0.data == samples[2].1.data }) else {
+                throw BridgeCloudError.invalidRecord
+            }
+            let wrong = try await store.layeredReads(route: route, bridgeID: bridge, reads: reads,
+                material: Data("wrong".utf8), key: key)
+            guard wrong.isEmpty else { throw BridgeCloudError.invalidKey }
+            for id in fixtureRecords.suffix(3) { _ = try await container.privateCloudDatabase.deleteRecord(withID: id) }
+            fixtureRecords.removeLast(3)
+            print("Independent layered list/session snapshots, batched update, credential proof and exact cleanup passed")
             let health = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .health)
             track(health)
             try await store.enqueue(health, key: key)

@@ -165,11 +165,14 @@ actor BridgeRouteCoordinator {
     private let staleLifetime: TimeInterval = 300
     private let refreshInterval: TimeInterval
     private var refreshBackoff: [Data: Date] = [:]
+    private var warmingRoster: Task<Void, Never>?
+    private var warmRosterAt = Date.distantPast
 
     /// A mutation (including ambiguous outcome), account/credential change or
     /// rejected normal route invalidates all presentation cache and in-flight reads.
     private func invalidateReads(rejectEarlierSnapshots: Bool = true) {
         cacheGeneration = UUID()
+        warmingRoster?.cancel(); warmingRoster = nil; warmRosterAt = .distantPast
         readCache.removeAll()
         refreshBackoff.removeAll()
         for job in inFlightReads.values { job.task.cancel() }
@@ -198,17 +201,23 @@ actor BridgeRouteCoordinator {
     }
 
     private func allowedCacheAge(_ payload: BridgePayload) -> TimeInterval {
-        payload.nativeRead?.resource == .session ? BridgeActiveSnapshot.maximumAge : staleLifetime
+        guard let read = payload.nativeRead else { return staleLifetime }
+        if BridgeReadCachePolicy.layeredLists.contains(read) { return max(staleLifetime, BridgeReadCachePolicy.snapshotAge(read)) }
+        return read.resource == .session ? BridgeActiveSnapshot.maximumAge : staleLifetime
     }
 
     private func cacheResult(_ result: TaskManagerAPI.ResourceResult, key: Data, collected: Date,
-                             active: Bool = false) {
-        guard (200..<300).contains(result.status), result.data.count <= 350 * 1024 else { return }
-        if let previous = readCache[key], previous.collected > collected { return }
+                             active: Bool = false, read: BridgeNativeRead? = nil) {
+        guard (200..<300).contains(result.status), result.data.count <= 500 * 1024 else { return }
+        if let previous = readCache[key] {
+            if previous.collected > collected { return }
+            if previous.result.headers["X-TM-Bridge-Partial"] != "1", result.headers["X-TM-Bridge-Partial"] == "1" { return }
+        }
         let now = Date()
-        readCache = readCache.filter { now.timeIntervalSince($0.value.collected) < staleLifetime }
+        readCache = readCache.filter { now.timeIntervalSince($0.value.collected) < 540 }
         readCache[key] = .init(collected: collected,
-            refreshAfter: now.addingTimeInterval(active ? min(5, refreshInterval) : refreshInterval), result: result)
+            refreshAfter: now.addingTimeInterval(active ? min(5, refreshInterval) :
+                (read.map { BridgeReadCachePolicy.layeredLists.contains($0) ? (refreshInterval == 15 ? BridgeReadCachePolicy.listInterval($0) : refreshInterval) : refreshInterval } ?? refreshInterval)), result: result)
         // Evict oldest entries rather than wiping the entire cache.
         while readCache.count > 64 || readCache.values.reduce(0, { $0 + $1.result.data.count }) > 8 * 1024 * 1024 {
             guard let oldest = readCache.min(by: { $0.value.collected < $1.value.collected })?.key else { break }
@@ -382,7 +391,7 @@ actor BridgeRouteCoordinator {
                       cacheable(call, operation: operation, payload: payload),
                       let key = try? readKey(call, operation: operation, payload: payload) {
                 cacheResult(response, key: key, collected: readStarted,
-                    active: isActivePresentation(call, operation: operation, payload: payload))
+                    active: isActivePresentation(call, operation: operation, payload: payload), read: payload.nativeRead)
             }
             return response
         } catch {
@@ -459,7 +468,7 @@ actor BridgeRouteCoordinator {
         let generation = cacheGeneration
         if cacheable, let cached = readCache[key], now.timeIntervalSince(cached.collected) < allowedCacheAge(payload) {
             let probeDue = now >= directProbeAfter
-            if (now >= cached.refreshAfter || probeDue), inFlightReads[key] == nil,
+            if (now >= cached.refreshAfter || probeDue || cached.result.headers["X-TM-Bridge-Partial"] == "1"), inFlightReads[key] == nil,
                (refreshBackoff[key] ?? .distantPast) <= now {
                 _ = startRead(call, operation: operation, payload: payload, key: key,
                               generation: generation, cached: cached, cacheable: true)
@@ -474,6 +483,40 @@ actor BridgeRouteCoordinator {
         return result
     }
 
+    private func prewarmRoster(_ data: Data, generation: UUID) {
+        guard warmingRoster == nil, Date().timeIntervalSince(warmRosterAt) >= 8,
+              let sessions = BridgeReadCachePolicy.activeRoster(data) else { return }
+        warmRosterAt = Date()
+        // Load all exact list keys and the active session tail before opening
+        // the detail page. Keep the first batch small for cold-start latency.
+        let reads = sessions.flatMap(BridgeReadCachePolicy.activeReads) + BridgeReadCachePolicy.layeredLists
+        warmingRoster = Task {
+            defer { if self.cacheGeneration == generation { self.warmingRoster = nil } }
+            for offset in stride(from: 0, to: reads.count, by: 24) {
+                guard !Task.isCancelled, self.cacheGeneration == generation,
+                      (try? await self.ensureBridgeStillAuthorized()) != nil else { return }
+                await self.cloud.prefetch(route: self.route, reads: Array(reads[offset..<min(reads.count, offset + 24)]),
+                                          collectedAfter: self.snapshotAfter)
+            }
+        }
+    }
+
+    private func refreshPartial(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload,
+                                key: Data, generation: UUID) {
+        Task {
+            // Wait for the first read job to unwind before starting a full
+            // refresh. The prefix is returned to the caller immediately.
+            while self.inFlightReads[key] != nil {
+                guard !Task.isCancelled, self.cacheGeneration == generation else { return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            guard self.cacheGeneration == generation, let cached = self.readCache[key],
+                  cached.result.headers["X-TM-Bridge-Partial"] == "1" else { return }
+            _ = self.startRead(call, operation: operation, payload: payload, key: key,
+                               generation: generation, cached: cached, cacheable: true)
+        }
+    }
+
     private func startRead(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload,
                            key: Data, generation: UUID, cached: CachedRead?, cacheable: Bool) -> ReadJob {
         let id = UUID()
@@ -481,7 +524,8 @@ actor BridgeRouteCoordinator {
             defer { if self.inFlightReads[key]?.id == id { self.inFlightReads[key] = nil } }
             do {
                 let (result, collected) = try await self.freshRead(call, operation: operation, payload: payload,
-                    cacheable: cacheable, previousCollection: cached?.collected)
+                    cacheable: cacheable, previousCollection: cached?.collected,
+                    forceFull: cached?.result.headers["X-TM-Bridge-Partial"] == "1")
                 try await self.ensureBridgeStillAuthorized()
                 guard self.cacheGeneration == generation, !Task.isCancelled else { throw CancellationError() }
                 self.refreshBackoff[key] = nil
@@ -490,9 +534,16 @@ actor BridgeRouteCoordinator {
                     self.directProbeAfter = .distantPast
                 } else if cacheable {
                     self.cacheResult(result, key: key, collected: collected,
-                        active: self.isActivePresentation(call, operation: operation, payload: payload))
+                        active: self.isActivePresentation(call, operation: operation, payload: payload), read: payload.nativeRead)
+                    if payload.nativeRead?.resource == .sessions {
+                        self.prewarmRoster(result.data, generation: generation)
+                    }
+                }
+                if result.headers["X-TM-Bridge-Partial"] == "1", cached == nil {
+                    self.refreshPartial(call, operation: operation, payload: payload, key: key, generation: generation)
                 }
                 if let read = payload.nativeRead, let cached,
+                   self.readCache[key]?.result.data == result.data,
                    result.status != cached.result.status || result.data != cached.result.data {
                     await self.notifyCacheChange(read)
                 }
@@ -515,7 +566,7 @@ actor BridgeRouteCoordinator {
     }
 
     private func freshRead(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload,
-                           cacheable: Bool, previousCollection: Date?) async throws -> (TaskManagerAPI.ResourceResult, Date) {
+                           cacheable: Bool, previousCollection: Date?, forceFull: Bool = false) async throws -> (TaskManagerAPI.ResourceResult, Date) {
         try await ensureBridgeStillAuthorized()
         // Recheck the original route asynchronously after a known outage.
         // Do not run another direct probe for every concurrent warm read.
@@ -539,13 +590,14 @@ actor BridgeRouteCoordinator {
                     collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)) {
             try await ensureBridgeStillAuthorized()
             mode = .bridged
-            return ((200, snapshot.data, [:]), snapshot.collected)
+            return ((200, snapshot.data, snapshot.partial == true ? ["X-TM-Bridge-Partial": "1"] : [:]), snapshot.collected)
         }
-        if cacheable, let snapshot = try? await cloud.warmRead(route: route, operation: operation, payload: payload,
-                       collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)) {
+        if cacheable, !forceFull, let snapshot = try? await cloud.warmRead(route: route, operation: operation, payload: payload,
+                       collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)),
+           previousCollection == nil || snapshot.partial != true {
             try await ensureBridgeStillAuthorized()
             mode = .bridged
-            return ((200, snapshot.data, [:]), snapshot.collected)
+            return ((200, snapshot.data, snapshot.partial == true ? ["X-TM-Bridge-Partial": "1"] : [:]), snapshot.collected)
         }
         let started = Date()
         return (try await executeBridge(operation: operation, payload: payload, timeout: call.timeout), started)

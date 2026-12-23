@@ -364,7 +364,9 @@ struct ConversationsView: View {
                 do { try await Task.sleep(for: .seconds(12)) } catch { return }
                 let revision = rosterPollID
                 // Full roster includes transcript-backed asks; keep most polls lightweight.
-                let scan = lastAwaitingScan.map { Date.now.timeIntervalSince($0) >= 48 } ?? true
+                let routeMode = await api.currentRouteMode()
+                let scan = routeMode != "bridged" && routeMode != "cached" &&
+                    (lastAwaitingScan.map { Date.now.timeIntervalSince($0) >= 48 } ?? true)
                 if let refreshed = try? await api.conversations(includeAwaitingHistory: scan),
                    !Task.isCancelled, rosterPollID == revision {
                     if scan { applyAwaitingScan(refreshed) }
@@ -1193,12 +1195,15 @@ struct ConversationsView: View {
         do {
             async let groupRequest = try? api.groups()
             let result = try await api.conversations()
-            let updatedGroups = await groupRequest
             try Task.checkCancellation()
             guard listRevision == revision else { return }
             applyRoster(result)
+            loading = false
             let visibleIDs = Set(result.filter { $0.locked != true }.map(\.id))
             previews = previews.filter { visibleIDs.contains($0.key) }
+            let updatedGroups = await groupRequest
+            try Task.checkCancellation()
+            guard listRevision == revision else { return }
             if let updatedGroups {
                 groups = updatedGroups
                 if let id = scope.groupId, !groups.contains(where: { $0.id == id }) {

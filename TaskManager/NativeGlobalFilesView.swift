@@ -86,6 +86,9 @@ struct NativeGlobalFilesView: View {
         .sheet(item: $upload) { selection in
             GlobalFileUploadScreen(api: api, url: selection.url) { generation += 1 }
         }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 60, resources: ["files"]) {
+            if query == GlobalFileQuery() { await load(query) }
+        })
         .task(id: LoadID(query: query, generation: generation)) {
             let filter = query
             if !filter.text.isEmpty {

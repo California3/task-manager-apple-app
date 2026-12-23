@@ -55,6 +55,8 @@ private actor FakeBridge: BridgeClientTransport {
     private var warmed: BridgeReadSnapshot.Entry?
     private var active: BridgeReadSnapshot.Entry?
     private(set) var warmHits = 0
+    private(set) var prefetched: [BridgeNativeRead] = []
+    func prefetch(route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async { prefetched += reads }
 
     func setRead(_ value: String, delay: TimeInterval = 0) {
         readBody = Data(value.utf8); readDelay = delay
@@ -207,6 +209,19 @@ private actor FakeBridge: BridgeClientTransport {
         let liveCount = await feedFixture.1.count()
         precondition(liveCount == 1, "control state must never reuse the presentation feed")
         print("PASS active session display feed never serves live control state")
+        // The roster triggers proactive read-only prefetch, independent of
+        // opening a conversation. Locked/ended sessions are excluded.
+        let prefetchFixture = fixture("prefetch")
+        await prefetchFixture.1.setRead(#"{"sessions":[{"id":"active","replying":true},{"id":"locked","running":true,"locked":true},{"id":"ended","running":false}]}"#)
+        _ = try await prefetchFixture.0.perform(read)
+        try await Task.sleep(for: .milliseconds(120))
+        let prefetched = await prefetchFixture.1.prefetched
+        precondition(prefetched.contains(BridgeReadCachePolicy.activeReads("active")[1]))
+        precondition(!prefetched.contains(BridgeReadCachePolicy.activeReads("locked")[1]))
+        precondition(prefetched.contains { $0.resource == .wikiPages })
+        let prefetchCount = await prefetchFixture.1.count()
+        precondition(prefetchCount == 1, "prefetch must not submit queued requests")
+        print("PASS initial roster prefetches active history and lists without queue traffic")
         f = fixture("auth")
         RouteFixture.reset(.unauthorized)
         let forbidden = try await f.0.perform(read)

@@ -42,6 +42,7 @@ struct BridgeReadSnapshot: Codable, Sendable {
         let key: Data
         let data: Data
         let collected: Date
+        var partial: Bool? = nil
     }
     let route: BridgeRouteIdentity
     let bridgeID: UUID
@@ -103,6 +104,29 @@ struct BridgeActiveSnapshot: Codable, Sendable {
             now.timeIntervalSince($0.collected) <= Self.maximumAge &&
             $0.data.count <= BridgeReadSnapshot.maximumBytes
         }
+    }
+}
+
+/// Independently encrypted record for one exact list / session read.
+struct BridgeLayeredSnapshot: Codable, Sendable {
+    let route: BridgeRouteIdentity
+    let bridgeID: UUID
+    let credentialProof: Data
+    let entry: BridgeReadSnapshot.Entry
+
+    static func name(route: BridgeRouteIdentity, bridgeID: UUID, readKey: Data, key: SymmetricKey) -> String {
+        let digest = HMAC<SHA256>.authenticationCode(for: readKey, using: key)
+            .map { String(format: "%02x", $0) }.joined()
+        return "cache." + bridgeID.uuidString + "." + route.serverID.uuidString + "." + route.credentialScope + "." + digest
+    }
+    func verified(read: BridgeNativeRead, material: Data, key: SymmetricKey, now: Date = Date()) -> BridgeReadSnapshot.Entry? {
+        guard BridgeReadCachePolicy.layered(read),
+              entry.key == (try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read))),
+              credentialProof == BridgeReadSnapshot.proof(material, key: key),
+              entry.collected <= now.addingTimeInterval(10),
+              now.timeIntervalSince(entry.collected) <= BridgeReadCachePolicy.snapshotAge(read),
+              entry.data.count <= BridgeReadSnapshot.maximumBytes else { return nil }
+        return entry
     }
 }
 
@@ -247,6 +271,71 @@ actor BridgeCloudStore {
         let snapshot = try BridgeCipher.open(BridgeActiveSnapshot.self, data: sealed, key: key, binding: binding)
         guard snapshot.route == route, snapshot.bridgeID == bridgeID else { throw BridgeCloudError.invalidRecord }
         return snapshot
+    }
+
+    /// Existing terminal snapshot schema, exact bounded keys, batched CAS.
+    /// No plaintext session identifier or new production schema is needed.
+    func publishLayered(route: BridgeRouteIdentity, bridgeID: UUID, material: Data,
+                        entries: [(BridgeNativeRead, BridgeReadSnapshot.Entry)], key: SymmetricKey) async throws {
+        guard route.valid, entries.count <= 32 else { throw BridgeCloudError.invalidRecord }
+        let records = try entries.map { read, entry -> (CKRecord.ID, BridgeLayeredSnapshot, TimeInterval) in
+            let snapshot = BridgeLayeredSnapshot(route: route, bridgeID: bridgeID,
+                credentialProof: BridgeReadSnapshot.proof(material, key: key), entry: entry)
+            guard snapshot.verified(read: read, material: material, key: key) != nil else { throw BridgeCloudError.invalidRecord }
+            let name = BridgeLayeredSnapshot.name(route: route, bridgeID: bridgeID, readKey: entry.key, key: key)
+            return (CKRecord.ID(recordName: name, zoneID: zoneID), snapshot, BridgeReadCachePolicy.snapshotAge(read))
+        }
+        guard !records.isEmpty else { return }
+        let existing = try await database.records(for: records.map(\.0))
+        let saves = try records.map { id, snapshot, age -> CKRecord in
+            let record: CKRecord
+            if let item = existing[id] {
+                do { record = try item.get() }
+                catch let error as CKError where error.code == .unknownItem {
+                    record = CKRecord(recordType: Self.requestType, recordID: id)
+                }
+            } else { throw BridgeCloudError.invalidRecord }
+            record["bridgeID"] = bridgeID.uuidString as CKRecordValue
+            record["serverID"] = route.serverID.uuidString as CKRecordValue
+            record["scope"] = route.credentialScope as CKRecordValue
+            record["state"] = BridgeRequestState.succeeded.rawValue as CKRecordValue
+            record["created"] = snapshot.entry.collected as CKRecordValue
+            record["completed"] = snapshot.entry.collected as CKRecordValue
+            record["expires"] = snapshot.entry.collected.addingTimeInterval(age) as CKRecordValue
+            record["snapshot"] = 1 as CKRecordValue
+            record["acknowledged"] = 1 as CKRecordValue
+            record["sealedReply"] = try BridgeCipher.seal(snapshot, key: key, binding: id.recordName) as CKRecordValue
+            return record
+        }
+        let result = try await database.modifyRecords(saving: saves, deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: false)
+        for id in saves.map(\.recordID) {
+            guard let saved = result.saveResults[id] else { throw BridgeCloudError.invalidRecord }
+            _ = try saved.get()
+        }
+    }
+
+    func layeredReads(route: BridgeRouteIdentity, bridgeID: UUID, reads: [BridgeNativeRead],
+                      material: Data, key: SymmetricKey) async throws -> [BridgeReadSnapshot.Entry] {
+        guard reads.count <= 64 else { throw BridgeCloudError.invalidRecord }
+        var exact: [CKRecord.ID: BridgeNativeRead] = [:]
+        for read in reads where BridgeReadCachePolicy.layered(read) {
+            let readKey = try BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read))
+            let name = BridgeLayeredSnapshot.name(route: route, bridgeID: bridgeID, readKey: readKey, key: key)
+            exact[CKRecord.ID(recordName: name, zoneID: zoneID)] = read
+        }
+        guard !exact.isEmpty else { return [] }
+        let records = try await database.records(for: Array(exact.keys), desiredKeys: ["state", "serverID", "scope", "bridgeID", "sealedReply"])
+        return records.compactMap { id, result in
+            guard let read = exact[id], let record = try? result.get(),
+                  record["state"] as? String == BridgeRequestState.succeeded.rawValue,
+                  record["serverID"] as? String == route.serverID.uuidString,
+                  record["scope"] as? String == route.credentialScope,
+                  record["bridgeID"] as? String == bridgeID.uuidString,
+                  let data = record["sealedReply"] as? Data,
+                  let snapshot = try? BridgeCipher.open(BridgeLayeredSnapshot.self, data: data, key: key, binding: id.recordName),
+                  snapshot.route == route, snapshot.bridgeID == bridgeID else { return nil }
+            return snapshot.verified(read: read, material: material, key: key)
+        }
     }
 
     func clearActive(route: BridgeRouteIdentity, bridgeID: UUID) async throws {

@@ -75,6 +75,9 @@ final class BridgeHost {
     private var activeSessionSchedules: [UUID: BridgeActiveFeedSchedule] = [:]
     private var recentlyViewed: [UUID: [String: Date]] = [:]
     private var runningRosters: [UUID: [String]] = [:]
+    private var layeredPublished: [UUID: [Data: (digest: Data, at: Date, proof: Data)]] = [:]
+    private var legacyRoster: [UUID: BridgeReadSnapshot.Entry] = [:]
+    private var listFetched: [UUID: [BridgeReadResource: Date]] = [:]
     private var activePublished: [UUID: (route: BridgeRouteIdentity, signature: Data, at: Date)] = [:]
 
 
@@ -154,6 +157,7 @@ final class BridgeHost {
             }
             try await store.clearActive(route: profile.bridgeIdentity, bridgeID: device)
             activePublished[id] = nil
+            layeredPublished[id] = nil; listFetched[id] = nil; legacyRoster[id] = nil
             var total = 0
             for _ in 0..<10 {
                 guard isEnabled(profile), profiles.bridgeAccountIdentity == identity else { return }
@@ -189,6 +193,7 @@ final class BridgeHost {
             activeJobs[profile.resolvedServerUUID]?.cancel()
             recentlyViewed[profile.resolvedServerUUID] = nil
             runningRosters[profile.resolvedServerUUID] = nil
+            layeredPublished[profile.resolvedServerUUID] = nil; listFetched[profile.resolvedServerUUID] = nil; legacyRoster[profile.resolvedServerUUID] = nil
         }
         defaults.set(enabled, forKey: "bridge.enabled.v1")
     }
@@ -231,7 +236,7 @@ final class BridgeHost {
             }
             requestJobs.values.forEach { $0.cancel() }; maintenance?.cancel(); availabilitySweep?.cancel()
             activeJobs.values.forEach { $0.cancel() }
-            recentlyViewed.removeAll(); runningRosters.removeAll(); activePublished.removeAll()
+            recentlyViewed.removeAll(); runningRosters.removeAll(); activePublished.removeAll(); layeredPublished.removeAll(); listFetched.removeAll(); legacyRoster.removeAll()
             activeSessionSchedules.removeAll(); activeHostSchedule = BridgeHostSchedule()
             clients.removeAll(); clientCredentials.removeAll(); published.removeAll()
             key = nil; store = nil; cloudIdentity = nil
@@ -245,7 +250,7 @@ final class BridgeHost {
         if cloudIdentity != identity {
             requestJobs.values.forEach { $0.cancel() }; maintenance?.cancel(); availabilitySweep?.cancel()
             activeJobs.values.forEach { $0.cancel() }
-            recentlyViewed.removeAll(); runningRosters.removeAll(); activePublished.removeAll()
+            recentlyViewed.removeAll(); runningRosters.removeAll(); activePublished.removeAll(); layeredPublished.removeAll(); listFetched.removeAll(); legacyRoster.removeAll()
             activeSessionSchedules.removeAll(); activeHostSchedule = BridgeHostSchedule()
             lastRecovery = nil; lastSweep = nil; schedule = BridgeHostSchedule()
             clients.removeAll(); clientCredentials.removeAll(); published.removeAll()
@@ -279,6 +284,7 @@ final class BridgeHost {
                 try? await store.clearActive(route: old.route, bridgeID: device)
                 if let uuid = UUID(uuidString: id) {
                     activePublished[uuid] = nil; activeSessionSchedules[uuid] = nil
+                    layeredPublished[uuid] = nil; listFetched[uuid] = nil; legacyRoster[uuid] = nil
                 }
                 published[id] = nil
                 clients[id] = nil
@@ -322,9 +328,7 @@ final class BridgeHost {
             // Independent, bounded active-feed work does not delay queued
             // writes or the ordinary roster/heartbeat loop.
             let eligibleActive = ready.keys.filter { id in
-                !purging.contains(id) && (!(runningRosters[id] ?? []).isEmpty ||
-                  (recentlyViewed[id] ?? [:]).values.contains { Date().timeIntervalSince($0) < 180 } ||
-                  activePublished[id] != nil)
+                !purging.contains(id)
             }
             for id in activeHostSchedule.take(ready: Array(eligibleActive), active: Set(activeJobs.keys), maximum: 2) {
                 guard let profile = ready[id] else { continue }
@@ -438,6 +442,43 @@ final class BridgeHost {
         } catch { handleCloudFailure(error) }
     }
 
+    private func publishLayered(_ values: [(BridgeNativeRead, BridgeReadSnapshot.Entry)], route: BridgeRouteIdentity,
+                                material: Data, store: BridgeCloudStore, key: SymmetricKey) async throws {
+        let id = route.serverID
+        let proof = BridgeReadSnapshot.proof(material, key: key)
+        let now = Date()
+        let changed = values.filter { read, entry in
+            let digest = Data(SHA256.hash(data: entry.data))
+            guard let previous = layeredPublished[id]?[entry.key], previous.proof == proof,
+                  previous.digest == digest else { return true }
+            // Unchanged data does not need to be transferred every poll.
+            return now.timeIntervalSince(previous.at) >= BridgeReadCachePolicy.snapshotAge(read) / 2
+        }
+        guard !changed.isEmpty else { return }
+        try await store.publishLayered(route: route, bridgeID: device, material: material, entries: changed, key: key)
+        for (_, entry) in changed {
+            layeredPublished[id, default: [:]][entry.key] = (Data(SHA256.hash(data: entry.data)), entry.collected, proof)
+        }
+        layeredPublished[id] = layeredPublished[id]?.filter { now.timeIntervalSince($0.value.at) < 600 }
+    }
+
+    private func fetchLayered(_ read: BridgeNativeRead, client: TaskManagerAPI) async -> (BridgeNativeRead, BridgeReadSnapshot.Entry)? {
+        let started = Date()
+        var query = read.query.map { URLQueryItem(name: $0.name, value: $0.value) }
+        if read.resource == .wikiPages, !query.contains(where: { $0.name == "limit" }) {
+            query.append(.init(name: "limit", value: "200"))
+        }
+        guard !Task.isCancelled, let segments = read.segments,
+              let cacheKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
+              let response = try? await client.resourceResponse(segments,
+                  query: query,
+                  method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 5),
+              (200..<300).contains(response.status), !Task.isCancelled,
+              let bounded = BridgeReadCachePolicy.boundedList(read, data: response.data,
+                    maximumBytes: BridgeReadSnapshot.maximumBytes) else { return nil }
+        return (read, .init(key: cacheKey, data: bounded.0, collected: started, partial: bounded.1 ? true : nil))
+    }
+
     private func refreshActive(_ profile: CloudServerProfile, identity: String,
                                store: BridgeCloudStore, key: SymmetricKey) async {
         let id = profile.resolvedServerUUID, serverKey = id.uuidString
@@ -445,134 +486,100 @@ final class BridgeHost {
               !purging.contains(id), let client = clients[serverKey],
               let credentials = clientCredentials[serverKey], profiles.credentials(for: profile) == credentials,
               let material = credentials.bridgeSnapshotMaterial(for: profile.route) else { return }
+        func authorized() -> Bool {
+            !Task.isCancelled && isEnabled(profile) && profiles.bridgeAccountIdentity == identity &&
+                profiles.credentials(for: profile) == credentials && !purging.contains(id)
+        }
         let now = Date()
+        // Fast roster refresh is independent of slow Wiki/files/health refresh.
+        let rosterRead = BridgeReadCachePolicy.warmReads[0]
+        if now.timeIntervalSince(listFetched[id]?[.sessions] ?? .distantPast) >= BridgeReadCachePolicy.listInterval(rosterRead),
+           let roster = await fetchLayered(rosterRead, client: client), authorized() {
+            if let active = BridgeReadCachePolicy.activeRoster(roster.1.data) {
+                runningRosters[id] = active
+                legacyRoster[id] = roster.1
+                listFetched[id, default: [:]][.sessions] = now
+                do { try await publishLayered([roster], route: profile.bridgeIdentity, material: material, store: store, key: key) }
+                catch { handleCloudFailure(error) }
+            }
+        }
+        guard authorized() else { return }
         let viewed = (recentlyViewed[id] ?? [:]).filter { now.timeIntervalSince($0.value) < 180 }
         recentlyViewed[id] = viewed
         var scheduler = activeSessionSchedules[id] ?? BridgeActiveFeedSchedule()
         let selected = scheduler.choose(viewed: viewed, active: runningRosters[id] ?? [], now: now)
         activeSessionSchedules[id] = scheduler
-        if selected.isEmpty {
-            if activePublished[id] != nil {
-                try? await store.clearActive(route: profile.bridgeIdentity, bridgeID: device)
-                activePublished[id] = nil
-            }
+        guard !selected.isEmpty else {
+            if activePublished[id] != nil { try? await store.clearActive(route: profile.bridgeIdentity, bridgeID: device); activePublished[id] = nil }
             return
         }
-
         struct State: Decodable { let id: String; let locked: Bool? }
-        let entries = await withTaskGroup(of: (Int, [BridgeReadSnapshot.Entry]).self) { group in
-            for (index, session) in selected.enumerated() {
+        let values = await withTaskGroup(of: [(BridgeNativeRead, BridgeReadSnapshot.Entry)].self) { group in
+            for session in selected {
                 group.addTask { @MainActor in
                     let reads = BridgeReadCachePolicy.activeReads(session)
-                    guard reads.count == 2 else { return (index, []) }
-                    var result: [BridgeReadSnapshot.Entry] = []
-                    for (part, read) in reads.enumerated() {
-                        let started = Date()
-                        guard !Task.isCancelled, let segments = read.segments,
-                              let cacheKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
-                              let response = try? await client.resourceResponse(segments,
-                                  query: read.query.map { URLQueryItem(name: $0.name, value: $0.value) },
-                                  method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 5),
-                              (200..<300).contains(response.status),
-                              response.data.count <= BridgeReadSnapshot.maximumBytes else { break }
-                        if part == 0 {
-                            guard let state = try? JSONDecoder().decode(State.self, from: response.data),
-                                  state.id == session, state.locked != true else { break }
-                        }
-                        result.append(.init(key: cacheKey, data: response.data, collected: started))
-                    }
-                    return (index, result)
+                    guard reads.count == 2, let state = await self.fetchLayered(reads[0], client: client),
+                          let decoded = try? JSONDecoder().decode(State.self, from: state.1.data),
+                          decoded.id == session, decoded.locked != true else { return [] }
+                    if let history = await self.fetchLayered(reads[1], client: client) { return [state, history] }
+                    return [state]
                 }
             }
-            var collected: [(Int, [BridgeReadSnapshot.Entry])] = []
-            for await value in group { collected.append(value) }
-            return collected.sorted { $0.0 < $1.0 }.flatMap(\.1)
+            var results: [(BridgeNativeRead, BridgeReadSnapshot.Entry)] = []
+            for await entries in group { results += entries }
+            return results
         }
-        guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity,
-              profiles.credentials(for: profile) == credentials, !purging.contains(id) else { return }
-        var bytes = 0
-        let bounded = entries.filter {
-            guard bytes + $0.key.count + $0.data.count < BridgeReadSnapshot.maximumBytes else { return false }
-            bytes += $0.key.count + $0.data.count
-            return true
-        }
-        guard !bounded.isEmpty else {
-            // Failed or locked reads must not extend a previous active snapshot.
-            try? await store.clearActive(route: profile.bridgeIdentity, bridgeID: device)
-            activePublished[id] = nil
-            return
-        }
-        var hasher = SHA256()
-        for entry in bounded { hasher.update(data: entry.key); hasher.update(data: entry.data) }
-        let digest = Data(hasher.finalize())
-        if let old = activePublished[id], old.route == profile.bridgeIdentity,
-           old.signature == digest, Date().timeIntervalSince(old.at) < 16 { return }
-        let snapshot = BridgeActiveSnapshot(route: profile.bridgeIdentity, bridgeID: device,
-            credentialProof: BridgeReadSnapshot.proof(material, key: key), entries: bounded, published: Date())
+        guard authorized() else { return }
         do {
-            try await store.publishActive(snapshot, key: key)
-            guard profiles.bridgeAccountIdentity == identity else { return }
-            guard !Task.isCancelled, isEnabled(profile), profiles.credentials(for: profile) == credentials,
-                  !purging.contains(id) else {
-                try? await store.clearActive(route: profile.bridgeIdentity, bridgeID: device)
-                return
+            try await publishLayered(values, route: profile.bridgeIdentity, material: material, store: store, key: key)
+            // Build 109 compatibility until the client upgrade arrives.
+            if authorized(), Date().timeIntervalSince(activePublished[id]?.at ?? .distantPast) >= 12 {
+                var bytes = 0
+                let bounded = values.map(\.1).filter {
+                    guard bytes + $0.key.count + $0.data.count < BridgeReadSnapshot.maximumBytes else { return false }
+                    bytes += $0.key.count + $0.data.count
+                    return true
+                }
+                if !bounded.isEmpty {
+                    let snapshot = BridgeActiveSnapshot(route: profile.bridgeIdentity, bridgeID: device,
+                        credentialProof: BridgeReadSnapshot.proof(material, key: key), entries: bounded, published: Date())
+                    try await store.publishActive(snapshot, key: key)
+                    if authorized() { activePublished[id] = (profile.bridgeIdentity, Data(), Date()) }
+                }
             }
-            activePublished[id] = (profile.bridgeIdentity, digest, Date())
         } catch { handleCloudFailure(error) }
     }
 
-    /// Warm only the small, default browse lists; no background downloads,
-    /// searches, message bodies or authorization/control endpoints.
     private func warmLists(client: TaskManagerAPI, route: BridgeRouteIdentity,
-                           credentialMaterial: Data, key: SymmetricKey) async -> Data? {
-        let reads = BridgeReadCachePolicy.warmReads
-        let entries = await withTaskGroup(of: (Int, BridgeReadSnapshot.Entry?).self) { group in
-            for (index, read) in reads.enumerated() {
-                group.addTask { @MainActor in
-                    let started = Date()
-                    guard let segments = read.segments,
-                          let cacheKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
-                          let result = try? await client.resourceResponse(segments,
-                            query: read.query.map { URLQueryItem(name: $0.name, value: $0.value) },
-                            method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 8),
-                          (200..<300).contains(result.status), !Task.isCancelled,
-                          result.data.count <= BridgeReadSnapshot.maximumBytes else { return (index, nil) }
-                    return (index, .init(key: cacheKey, data: result.data, collected: started))
-                }
-            }
-            var collected: [(Int, BridgeReadSnapshot.Entry)] = []
-            for await (index, entry) in group {
-                if let entry { collected.append((index, entry)) }
-            }
-            return collected.sorted { $0.0 < $1.0 }.map(\.1)
+                           credentialMaterial: Data, key: SymmetricKey, store: BridgeCloudStore,
+                           profile: CloudServerProfile, identity: String, credentials: CloudServerCredentialSet) async -> Data? {
+        let now = Date(), id = route.serverID
+        let reads = BridgeReadCachePolicy.layeredLists.filter {
+            $0.resource != .sessions && now.timeIntervalSince(listFetched[id]?[$0.resource] ?? .distantPast) >= BridgeReadCachePolicy.listInterval($0)
         }
-        struct Roster: Decodable {
-            struct Session: Decodable {
-                let id: String; let running: Bool?; let replying: Bool?; let locked: Bool?
-                let updatedAt: Double?
-            }
-            let sessions: [Session]
+        let results = await withTaskGroup(of: (BridgeNativeRead, BridgeReadSnapshot.Entry)?.self) { group in
+            for read in reads { group.addTask { @MainActor in await self.fetchLayered(read, client: client) } }
+            var results: [(BridgeNativeRead, BridgeReadSnapshot.Entry)] = []
+            for await result in group { if let result { results.append(result) } }
+            return results
         }
-        if let light = BridgeReadCachePolicy.warmReads.first,
-           let rosterKey = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: light)),
-           let raw = entries.first(where: { $0.key == rosterKey }),
-           let roster = try? { () throws -> Roster in
-               let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
-               return try decoder.decode(Roster.self, from: raw.data)
-           }(), !Task.isCancelled {
-            runningRosters[route.serverID] = roster.sessions.filter { $0.locked != true && ($0.running == true || $0.replying == true) }
-                .sorted {
-                    if ($0.replying == true) != ($1.replying == true) { return $0.replying == true }
-                    return ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0)
-                }.prefix(64).map(\.id)
-        }
+        guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity,
+              profiles.credentials(for: profile) == credentials, !purging.contains(id) else { return nil }
+        do {
+            try await publishLayered(results, route: route, material: credentialMaterial, store: store, key: key)
+            for (read, _) in results { listFetched[id, default: [:]][read.resource] = now }
+        } catch { handleCloudFailure(error) }
+        // Legacy heartbeat format only includes exact complete old lists.
         var bytes = 0
-        let bounded = entries.filter {
+        let legacyEntries = [legacyRoster[id]].compactMap { $0 } + results.filter {
+            BridgeReadCachePolicy.warmReads.contains($0.0) && $0.1.partial != true
+        }.map(\.1)
+        let bounded = legacyEntries.filter {
             guard bytes + $0.data.count + $0.key.count < BridgeReadSnapshot.maximumBytes else { return false }
             bytes += $0.data.count + $0.key.count
             return true
         }
-        guard !bounded.isEmpty, !Task.isCancelled else { return nil }
+        guard !bounded.isEmpty else { return nil }
         return try? BridgeReadSnapshot(route: route, bridgeID: device,
             credentialProof: BridgeReadSnapshot.proof(credentialMaterial, key: key), entries: bounded).seal(key: key)
     }
@@ -595,6 +602,10 @@ final class BridgeHost {
                    Date().timeIntervalSince(previous.lastSeen) < 30 { return }
                 client = current
             } else {
+                layeredPublished[profile.resolvedServerUUID] = nil
+                listFetched[profile.resolvedServerUUID] = nil
+                runningRosters[profile.resolvedServerUUID] = nil
+                legacyRoster[profile.resolvedServerUUID] = nil
                 client = try await connect(profile, credentials: credentials)
             }
             try await client.checkConnection()
@@ -616,7 +627,8 @@ final class BridgeHost {
             if !purging.contains(profile.resolvedServerUUID), let key,
                let material = credentials.bridgeSnapshotMaterial(for: profile.route) {
                 availability.sealedReadSnapshot = await warmLists(client: client, route: profile.bridgeIdentity,
-                    credentialMaterial: material, key: key)
+                    credentialMaterial: material, key: key, store: store,
+                    profile: profile, identity: identity, credentials: credentials)
             }
             guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity,
                   profiles.credentials(for: profile) == credentials else { return }

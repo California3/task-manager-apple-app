@@ -109,6 +109,7 @@ struct NativeNotificationsView: View {
             if let selectedID, !ids.contains(selectedID) { self.selectedID = nil }
         }
         .task { if notifications == nil { await reload() } }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 24, resources: ["notifications"]) { await reload() })
     }
 
     @ViewBuilder private func history(split: Bool) -> some View {

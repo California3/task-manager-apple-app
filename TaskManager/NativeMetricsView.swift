@@ -390,6 +390,7 @@ struct NativeMetricsView: View {
             }
         }
         .task { await load() }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 180, resources: ["metricsSheets"]) { await load() })
     }
 
     @MainActor private func load() async {

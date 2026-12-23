@@ -82,10 +82,9 @@ struct WikiWorkspaceView: View {
             if !presented { inputUsesGroupedSurface = false }
         }
         .modifier(BridgeCacheModeMonitor(api: api, cached: $bridgeCached))
-        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
-            guard api?.matchesBridgeCacheUpdate(event, resources: ["wikiPages", "wikiSearch"]) == true else { return }
-            Task { await load() }
-        }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 180, resources: ["wikiPages", "wikiSearch"]) {
+            if query.isEmpty && tag == nil { await load() }
+        })
         .task(id: Search(text: query, tag: tag)) {
             if !query.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(280)) } catch { return }
@@ -107,6 +106,12 @@ struct WikiWorkspaceView: View {
     private func directory(isSplit: Bool) -> some View {
         let index = List {
             if bridgeCached { BridgeCachedListNotice() }
+            if pages?.bridgePartial == true {
+                Label("Showing cached first 200 pages. Search remains available while the full index refreshes.",
+                      systemImage: "clock.arrow.circlepath")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .listRowBackground(Color.clear)
+            }
             if api != nil {
                 Section {
                     Button {

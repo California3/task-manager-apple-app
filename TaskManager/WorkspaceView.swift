@@ -122,10 +122,9 @@ struct WorkspaceView: View {
             await reload(request)
         }
         .modifier(BridgeCacheModeMonitor(api: api, cached: $bridgeCached))
-        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
-            guard api?.matchesBridgeCacheUpdate(event, resources: [kind == .tasks ? "tasks" : "todos"]) == true else { return }
-            Task { await reload(listRequest) }
-        }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 24, resources: [kind == .tasks ? "tasks" : "todos"]) {
+            await reload(listRequest)
+        })
         .sheet(isPresented: $showingNewTodo) {
             NewTodoView(isDemo: api == nil, draft: $todoDraft, save: create)
                 .modifier(WorkspaceSearchHost())
@@ -428,6 +427,31 @@ struct BridgeCacheModeMonitor: ViewModifier {
                 cached = await api.currentRouteMode() == "cached"
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
+        }
+    }
+}
+
+/// Bridge does not hold a live stream. The visible list checks the private
+/// cached record at its own cadence; subsequent cache notifications update it.
+struct BridgeVisibleRefresh: ViewModifier {
+    let api: TaskManagerAPI?
+    let interval: TimeInterval
+    let resources: Set<String>
+    let refresh: @MainActor () async -> Void
+    @Environment(\.scenePhase) private var phase
+
+    func body(content: Content) -> some View {
+        content.task(id: phase) {
+            guard let api, api.hasResourceRouter, phase == .active else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+                let mode = await api.currentRouteMode()
+                if mode == "bridged" || mode == "cached" { await refresh() }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
+            guard phase == .active, api?.matchesBridgeCacheUpdate(event, resources: resources) == true else { return }
+            Task { await refresh() }
         }
     }
 }

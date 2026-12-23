@@ -30,6 +30,7 @@ protocol BridgeClientTransport: Sendable {
                     collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry?
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry?
+    func prefetch(route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload) async throws -> BridgePendingHandle
     func submit(_ handle: BridgePendingHandle) async throws
     func awaitResult(_ handle: BridgePendingHandle, wait: TimeInterval) async throws -> BridgeReplyEnvelope
@@ -39,6 +40,7 @@ protocol BridgeClientTransport: Sendable {
 }
 
 extension BridgeClientTransport {
+    func prefetch(route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async {}
     func activeRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                     collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? { nil }
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
@@ -57,6 +59,8 @@ actor BridgeClient: BridgeClientTransport {
     }
     private var activeFeeds: [BridgeRouteIdentity: (at: Date, feeds: [ActiveHostFeed])] = [:]
     private var fetchingActive: [BridgeRouteIdentity: Task<[ActiveHostFeed], Error>] = [:]
+    private var layered: [BridgeRouteIdentity: [Data: (entry: BridgeReadSnapshot.Entry, checked: Date)]] = [:]
+    private var prefetching: [BridgeRouteIdentity: (id: UUID, task: Task<Void, Never>)] = [:]
     private var viewedHints: [BridgeRouteIdentity: [String: Date]] = [:]
 
 
@@ -78,10 +82,87 @@ actor BridgeClient: BridgeClientTransport {
         return hosts
     }
 
+    /// Batch warm exact keys before a user opens a conversation. Never
+    /// enqueue requests during prefetch; misses are ordinary reads on demand.
+    func prefetch(route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async {
+        if let prior = prefetching[route] { await prior.task.value }
+        let now = Date()
+        let needed = reads.filter { read in
+            guard let key = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
+                  let value = layered[route]?[key], value.entry.collected >= collectedAfter else { return true }
+            let interval: TimeInterval = read.resource == .messages || read.resource == .session ? 20 : BridgeReadCachePolicy.listInterval(read)
+            return now.timeIntervalSince(value.checked) >= interval ||
+                now.timeIntervalSince(value.entry.collected) >= BridgeReadCachePolicy.snapshotAge(read)
+        }
+        guard !needed.isEmpty else { return }
+        let id = UUID()
+        let task = Task { await self.fetchLayered(route, reads: needed, collectedAfter: collectedAfter) }
+        prefetching[route] = (id, task)
+        await task.value
+        if prefetching[route]?.id == id { prefetching[route] = nil }
+    }
+
+    private func fetchLayered(_ route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async {
+        guard let material = snapshotCredential,
+              let hosts = try? await availability(for: route) else { return }
+        for host in hosts.filter({ $0.available(at: Date(), for: .nativeRead) }).sorted(by: { $0.lastSeen > $1.lastSeen }).prefix(2) {
+            guard let key = try? BridgeSharedKeychain.bridgeKey(host.bridgeID) else { continue }
+            for offset in stride(from: 0, to: reads.count, by: 32) {
+                guard !Task.isCancelled else { return }
+                let batch = Array(reads[offset..<min(reads.count, offset + 32)])
+                guard let entries = try? await store.layeredReads(route: route, bridgeID: host.bridgeID, reads: batch,
+                    material: material, key: key) else { continue }
+                for entry in entries where entry.collected >= collectedAfter {
+                    if let old = layered[route]?[entry.key], old.entry.collected > entry.collected { continue }
+                    layered[route, default: [:]][entry.key] = (entry, Date())
+                }
+                // Cache bounded by both count and bytes; prune before
+                // starting another batch. Never keep an offline chat DB.
+                while let entries = layered[route], entries.count > 144 ||
+                      entries.values.reduce(0, { $0 + $1.entry.data.count }) > 16 * 1024 * 1024 {
+                    guard let oldest = entries.min(by: { $0.value.entry.collected < $1.value.entry.collected })?.key else { break }
+                    layered[route]?[oldest] = nil
+                }
+            }
+        }
+    }
+
+    private func layeredRead(route: BridgeRouteIdentity, read: BridgeNativeRead, collectedAfter: Date) async -> BridgeReadSnapshot.Entry? {
+        guard BridgeReadCachePolicy.layered(read),
+              let key = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)) else { return nil }
+        func cached() -> BridgeReadSnapshot.Entry? {
+            guard let value = layered[route]?[key], value.entry.collected >= collectedAfter,
+                  Date().timeIntervalSince(value.entry.collected) <= BridgeReadCachePolicy.snapshotAge(read) else { return nil }
+            return value.entry
+        }
+        let interval: TimeInterval = read.resource == .messages || read.resource == .session ? 5 : BridgeReadCachePolicy.listInterval(read)
+        if let entry = cached() {
+            if let value = layered[route]?[key], Date().timeIntervalSince(value.checked) >= interval,
+               prefetching[route] == nil {
+                let id = UUID()
+                let task = Task {
+                    await self.fetchLayered(route, reads: [read], collectedAfter: collectedAfter)
+                    if self.prefetching[route]?.id == id { self.prefetching[route] = nil }
+                }
+                prefetching[route] = (id, task)
+            }
+            return entry
+        }
+        // First click during the roster prefetch shares that fetch. Cached
+        // snapshots are display-only and checked again by the coordinator.
+        if let prior = prefetching[route] { await prior.task.value }
+        if let value = layered[route]?[key], Date().timeIntervalSince(value.checked) < interval,
+           let entry = cached() { return entry }
+        await fetchLayered(route, reads: [read], collectedAfter: collectedAfter)
+        return cached()
+    }
+
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
         guard let material = snapshotCredential, BridgeReadCachePolicy.permits(operation, payload),
-              let read = payload.nativeRead, BridgeReadCachePolicy.warmReads.contains(read) else { return nil }
+              let read = payload.nativeRead, BridgeReadCachePolicy.layeredLists.contains(read) else { return nil }
+        if let entry = await layeredRead(route: route, read: read, collectedAfter: collectedAfter) { return entry }
+        guard BridgeReadCachePolicy.warmReads.contains(read) else { return nil }
         let hosts = try await availability(for: route)
         var entries: [BridgeReadSnapshot.Entry] = []
         for host in hosts where host.available(at: Date(), for: operation) {
@@ -99,6 +180,11 @@ actor BridgeClient: BridgeClientTransport {
         guard let material = snapshotCredential,
               let session = BridgeReadCachePolicy.activeSession(operation, payload) else { return nil }
         let latestHistory = payload.nativeRead?.resource == .messages
+        if let read = payload.nativeRead,
+           let entry = await layeredRead(route: route, read: read, collectedAfter: collectedAfter) {
+            if latestHistory, viewedHints[route]?[session] == nil { viewedHints[route, default: [:]][session] = Date() }
+            return entry
+        }
         if latestHistory, let previous = viewedHints[route]?[session],
            Date().timeIntervalSince(previous) >= 120 {
             // Renew a mobile-view priority hint through one ordinary read,

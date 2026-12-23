@@ -1853,6 +1853,7 @@ struct WikiPageIndex: Decodable {
     struct Tag: Decodable { let tag: String }
     let rows: [WikiPage]
     let allTags: [Tag]?
+    var bridgePartial: Bool? = nil
 }
 
 struct WikiQueryResult: Decodable {

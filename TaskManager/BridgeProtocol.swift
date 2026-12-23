@@ -202,7 +202,7 @@ enum BridgeReadCachePolicy {
         guard operation == .nativeRead, let read = payload.nativeRead, read.validated else { return false }
         switch read.resource {
         case .sessions, .groups, .tasks, .todos, .wikiPages, .wikiSearch, .messages,
-             .messageSearch, .files, .skills, .metricsSheets:
+             .messageSearch, .files, .skills, .metricsSheets, .notifications, .wikiInputs:
             return true
         default: return false
         }
@@ -235,6 +235,73 @@ enum BridgeReadCachePolicy {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(Key(operation: operation, payload: normalized))
+    }
+
+    // New records use independent exact read keys, so one large list or
+    // rotating active session cannot evict any other warm result.
+    static let layeredLists: [BridgeNativeRead] = warmReads + [
+        .init(resource: .files, ids: [], query: [.init(name: "limit", value: "200")]),
+        .init(resource: .skills, ids: [], query: []),
+        .init(resource: .metricsSheets, ids: [], query: []),
+        .init(resource: .notifications, ids: [], query: [.init(name: "hours", value: "12")]),
+        .init(resource: .wikiInputs, ids: [], query: [.init(name: "limit", value: "20"), .init(name: "offset", value: "0")])
+    ]
+    static func listInterval(_ read: BridgeNativeRead) -> TimeInterval {
+        switch read.resource {
+        case .sessions: 8
+        case .tasks, .todos, .notifications: 24
+        case .groups, .files, .wikiInputs: 60
+        default: 180
+        }
+    }
+    static func snapshotAge(_ read: BridgeNativeRead) -> TimeInterval {
+        if read.resource == .session { return 25 }
+        if read.resource == .messages { return 180 }
+        return max(75, listInterval(read) * 3)
+    }
+    static func layered(_ read: BridgeNativeRead) -> Bool {
+        layeredLists.contains(read) || activeSession(.nativeRead, .init(nativeRead: read)) != nil
+    }
+
+    // Same server roster contract as the native client. Include sessions
+    // with background work, waiting questions or watchers, not just replies.
+    static func activeRoster(_ data: Data) -> [String]? {
+        struct Roster: Decodable {
+            struct Session: Decodable {
+                let id: String
+                let running, replying, locked, awaitingUserQuestion, scheduleArmed: Bool?
+                let runningSubagents, runningTasks, runningBgTasks: Int?
+                let updatedAt: Double?
+                var active: Bool {
+                    locked != true && (running == true || replying == true ||
+                        awaitingUserQuestion == true || scheduleArmed == true ||
+                        [runningSubagents, runningTasks, runningBgTasks].contains { ($0 ?? 0) > 0 })
+                }
+            }
+            let sessions: [Session]
+        }
+        let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let roster = try? decoder.decode(Roster.self, from: data) else { return nil }
+        return roster.sessions.filter(\.active).sorted {
+            if ($0.replying == true) != ($1.replying == true) { return $0.replying == true }
+            return ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0)
+        }.prefix(64).map(\.id)
+    }
+
+    // The native directory expects its full unfiltered result. A bounded
+    // prefix is explicitly marked partial so a normal read can fill the tail.
+    static func boundedList(_ read: BridgeNativeRead, data: Data, maximumBytes: Int) -> (Data, Bool)? {
+        if read.resource == .wikiPages,
+           var object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let rows = object["rows"] as? [Any], rows.count >= 200 {
+            object["rows"] = Array(rows.prefix(200))
+            object["bridge_partial"] = true
+            guard let result = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+                  result.count <= maximumBytes else { return nil }
+            return (result, true)
+        }
+        guard data.count <= maximumBytes else { return nil }
+        return (data, false)
     }
 
     static let warmReads: [BridgeNativeRead] = [

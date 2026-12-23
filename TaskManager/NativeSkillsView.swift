@@ -115,6 +115,9 @@ struct NativeSkillsView: View {
                 }
             }
         }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 180, resources: ["skills"]) {
+            if query.isEmpty && source.isEmpty && marketplace.isEmpty { await load() }
+        })
         .task(id: [query, source, marketplace]) {
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             await load()

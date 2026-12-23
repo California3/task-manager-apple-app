@@ -45,3 +45,26 @@ The current project targets iPhone and iPad. iPad split-screen acceptance and a 
 
 ### Connection-method regressions
 `bash scripts/check-proxy-route.sh` runs local synthetic HTTP CONNECT and SOCKS5 checks, including authentication and TLS trust. For simulator-only end-to-end checks, `ClientTests/server_proxy_host.py`, `ClientTests/server_loading_host.py` and `ci_scripts/chat_host.py` provide synthetic servers. The new connection tests skip when their explicit local fixture environment variables are absent. To test the embedded SDK against a synthetic Tailnet, copy `ClientTests/taskmanager_app_fixture_test.go` to a temporary checkout at the pinned libtailscale revision (never a real Tailnet), generate a test-only TLS cert/key in an isolated fixture directory, and run its `TestServeTaskManagerAppFixture` with `TM_APP_FIXTURE_DIRECTORY` and `-tags ts_omit_logtail`. Pass the fixture's `control` URL as `TEST_RUNNER_TM_TAILNET_LOCAL_TEST_CONTROL` to the iOS simulator test. The fixture terminates when its directory receives a `stop` file. Do not save generated fixture credentials or private keys in this project.
+
+
+### iCloud Bridge cache (Build 110 / Mac Bridge 4)
+- Mac refreshes the lightweight session roster every 8 seconds (when reachable),
+  samples the current/viewed sessions in fair batches, and publishes a separate,
+  authenticated encrypted record for each exact state/history read. Independent
+  records no longer overwrite other sessions; only changed records (or a bounded
+  freshness renewal) are uploaded. The current server history API has a
+  before-cursor, not a verified after-cursor; the host still samples the latest
+  50 events and the app merges canonical event changes by ID. Do not claim an
+  upstream delta protocol.
+- Tasks/Todos/notifications are refreshed at the heartbeat cadence (~30 s);
+  groups/files/newest Wiki inputs at ~60 s; Wiki metadata first 200, skills and
+  metrics at ~180 s. Actual periods depend on server and CloudKit availability.
+  Wiki's first 200 are a marked partial index; full results/search remain
+  available. Credentials, control preflights, attachments and mutations are
+  never proactively cached.
+- The app begins read-only batch prefetch from the roster, prioritizes local
+  memory and refreshes visible lists, without queuing prefetch operations.
+  Direct routing still takes precedence when reachable; writes retain the
+  existing non-replaying request/receipt path. Misses retain a live read fallback.
+- All snapshot keys are credential/route bound, opaque HMAC names, existing
+  private CloudKit schema, bounded cache age and retention. No backend changes.
