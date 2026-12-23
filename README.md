@@ -35,6 +35,10 @@ Add your Apple Account under Xcode Settings, select your own team under **Signin
 
 A free Personal Team provisioning profile expires after seven days. Run from Xcode again to reinstall with fresh provisioning. Paid program members can register their device, archive for a physical-device destination, export an Ad Hoc build in Organizer and install that signed IPA using Apple Configurator or Xcode. Check the expiration date of the actual profile and renew and reinstall before it expires. [Apple account limits](https://developer.apple.com/help/account/basics/about-your-developer-account/) · [Ad Hoc profiles](https://developer.apple.com/help/account/provisioning-profiles/create-an-ad-hoc-provisioning-profile)
 
+## TestFlight release
+
+Follow the [release checklist](AGENTS.md) before and after every internal TestFlight upload. Upload success alone is not a successful distribution: verify the exact build's export-compliance status and the intended tester group.
+
 ## Platform scope
 
 The current project targets iPhone and iPad. iPad split-screen acceptance and a native macOS target are pending. The distribution app icon is pending. Chat supports text turns, SDK and Codex sends, paging, live updates, message pins, fork and usage inspection. Plugin-specific content, permission answers, attachments, per-session unlocking, and comprehensive runner controls remain open.

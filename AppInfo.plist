@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <!-- Apple export-documentation exemption for the reviewed standard
+         encryption configuration and authorized distribution territories.
+         This is NOT a claim that the app contains no encryption.
+         Review again if encryption dependencies or territories change. -->
+    <key>ITSAppUsesNonExemptEncryption</key>
+    <false/>
     <key>TMBridgeKeychainGroup</key><string>$(AppIdentifierPrefix)com.california3.taskmanager.bridge.shared</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
