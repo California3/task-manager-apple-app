@@ -547,6 +547,12 @@ final class WorkspaceFlowTests: XCTestCase {
         let availability = app.descendants(matching: .any)["server-bridge-availability"].firstMatch
         XCTAssertTrue(availability.exists)
         XCTAssertLessThan(availability.frame.height, 100, "Bridge status must remain a compact row")
+        // The simulator preserves the per-server opt-out across launches.
+        // Normalize only this synthetic fixture, then test the actual toggle.
+        if fallback.value as? String == "0" {
+            fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+            waitForValue("1", in: fallback)
+        }
         XCTAssertEqual(fallback.value as? String, "1")
         capture("iCloud Bridge availability and fallback")
         fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
