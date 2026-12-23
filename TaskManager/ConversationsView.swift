@@ -436,6 +436,9 @@ struct ConversationsView: View {
         let detail: (String) -> Detail
         @State private var path: [CompactRoute]
         @State private var displayedRoute: CompactRoute?
+        // A rapid second tap during the native Groups → Sessions animation
+        // must not fall through to a conversation underneath the outgoing row.
+        @State private var conversationPushNotBefore: TimeInterval = 0
 
         init(routes: [CompactRoute], onNavigate: @escaping ([CompactRoute]) -> Void,
              @ViewBuilder root: @escaping () -> Root,
@@ -450,12 +453,7 @@ struct ConversationsView: View {
         }
 
         var body: some View {
-            NavigationStack(path: Binding(get: { path }, set: { proposed in
-                guard proposed != path else { return }
-                if proposed.count < path.count, displayedRoute != path.last { return }
-                path = proposed
-                onNavigate(proposed)
-            })) {
+            NavigationStack(path: Binding(get: { path }, set: acceptNativePath)) {
                 root()
                     .navigationDestination(for: CompactRoute.self) { route in
                         Group {
@@ -475,7 +473,35 @@ struct ConversationsView: View {
                 guard next != path else { return }
                 displayedRoute = nil
                 path = next
+                conversationPushNotBefore = 0
             }
+        }
+
+        private func acceptNativePath(_ proposed: [CompactRoute]) {
+            guard proposed != path else { return }
+            if proposed.count < path.count {
+                // Only a real Back gesture from the displayed destination may
+                // remove levels (including the native back-menu pop to root).
+                guard displayedRoute == path.last, path.starts(with: proposed) else { return }
+            } else {
+                // A native link may emit a repeated/stale append while the
+                // parent route projection is being updated. Accept only one
+                // canonical next step; duplicate Groups levels otherwise
+                // survive because they project to identical parent state.
+                guard proposed.count == path.count + 1, proposed.starts(with: path),
+                      let next = proposed.last else { return }
+                switch next {
+                case .sessions:
+                    guard path.isEmpty else { return }
+                    conversationPushNotBefore = ProcessInfo.processInfo.systemUptime + 0.35
+                case .conversation:
+                    guard path.count == 1, case .sessions = path[0],
+                          displayedRoute == path.last,
+                          ProcessInfo.processInfo.systemUptime >= conversationPushNotBefore else { return }
+                }
+            }
+            path = proposed
+            onNavigate(proposed)
         }
     }
 
@@ -3576,6 +3602,10 @@ private struct TranscriptView: View {
                     try await Task.sleep(for: .seconds(6))
                     continue
                 }
+                // If the configured route recovered while a cached state
+                // read was in flight, recheck live lifecycle on the next
+                // iteration before opening the stream (never auto-Resume).
+                if isBridgePresentation && currentRoute == "connected" { continue }
                 bridgePolling = false
                 bridgeRunningConfirmed = false
                 guard !state.locked, state.running || explicit else {

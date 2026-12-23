@@ -224,6 +224,16 @@ private struct AppWindow: View {
                 } catch { restoreMessage = error.localizedDescription }
             }
         }
+        // Keep normal-route recovery running even on an idle low-frequency
+        // page. currentRouteMode schedules a single throttled probe and
+        // returns immediately; the active-scene loop never powers a stream.
+        .task(id: "\(api?.bridgeCacheID?.uuidString ?? "")/\(scenePhase == .active)") {
+            guard scenePhase == .active, let current = api, current.hasResourceRouter else { return }
+            while !Task.isCancelled {
+                _ = await current.currentRouteMode()
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
         .task(id: api?.hasDeferredNormalRoute == true) {
             while !Task.isCancelled, let current = api, current.hasDeferredNormalRoute {
                 let generation = workspaceID

@@ -194,7 +194,9 @@ actor BridgeClient: BridgeClientTransport {
            Date().timeIntervalSince(value.checked) < interval { return entry }
         // First click during the roster prefetch shares that fetch. Cached
         // snapshots are display-only and checked again by the coordinator.
-        if let prior = prefetching[route] { await prior.task.value }
+        // A Wiki click must not wait behind a speculative roster/transcript batch.
+        if read.resource != .wikiPages && !BridgeReadCachePolicy.wikiDetail(read),
+           let prior = prefetching[route] { await prior.task.value }
         if let value = layered[route]?[key], Date().timeIntervalSince(value.checked) < interval,
            let entry = cached() { return entry }
         await fetchLayered(route, reads: [read], collectedAfter: collectedAfter)
@@ -204,7 +206,7 @@ actor BridgeClient: BridgeClientTransport {
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? {
         guard let material = snapshotCredential, BridgeReadCachePolicy.permits(operation, payload),
-              let read = payload.nativeRead, BridgeReadCachePolicy.layeredLists.contains(read) else { return nil }
+              let read = payload.nativeRead, BridgeReadCachePolicy.layeredLists.contains(read) || BridgeReadCachePolicy.wikiDetail(read) else { return nil }
         if let entry = await layeredRead(route: route, read: read, collectedAfter: collectedAfter) { return entry }
         guard BridgeReadCachePolicy.warmReads.contains(read) else { return nil }
         let hosts = try await availability(for: route)

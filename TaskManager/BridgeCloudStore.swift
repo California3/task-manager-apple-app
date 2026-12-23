@@ -601,7 +601,7 @@ actor BridgeCloudStore {
         // Bound the in-memory cadence index to avoid long-running growth.
         if lastLegacyPublication.count > 1024 { lastLegacyPublication.removeAll() }
         let legacy = entries.filter { read, entry in
-            guard entry.data.count <= BridgeReadSnapshot.maximumBytes else { return false }
+            guard !BridgeReadCachePolicy.wikiDetail(read), entry.data.count <= BridgeReadSnapshot.maximumBytes else { return false }
             let id = CKRecord.ID(recordName: BridgeLayeredSnapshot.name(route: route, bridgeID: bridgeID,
                 readKey: entry.key, key: key), zoneID: zoneID)
             return entry.collected.timeIntervalSince(lastLegacyPublication[id] ?? .distantPast) >=

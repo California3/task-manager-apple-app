@@ -2058,9 +2058,9 @@ extension TaskManagerAPI {
         return WikiPageIndex(rows: result.rows.map(\.page).filter { seen.insert($0.id).inserted }, allTags: nil)
     }
 
-    func wikiPage(_ id: String) async throws -> WikiPage {
+    func wikiPage(_ id: String, bridgePresentationOnly: Bool = false) async throws -> WikiPage {
         struct Result: Decodable { let page: WikiPage }
-        let result: Result = try await request(["api", "wiki", "pages", id])
+        let result: Result = try await request(["api", "wiki", "pages", id], bridgePresentationOnly: bridgePresentationOnly)
         guard result.page.id == id else { throw Failure.invalidResponse }
         return result.page
     }

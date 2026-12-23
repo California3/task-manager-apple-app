@@ -1467,11 +1467,14 @@ private struct WikiPageScreen: View {
             }
         }
         .task { await load() }
+        .modifier(BridgeVisibleRefresh(api: api, interval: 180, resources: ["wikiPage"]) {
+            if !editing { await load() }
+        })
     }
 
     @MainActor private func load() async {
         do {
-            let fresh = try await api.wikiPage(id)
+            let fresh = try await api.wikiPage(id, bridgePresentationOnly: true)
             guard !Task.isCancelled else { return }
             if page != fresh { documentVersion = UUID() }
             page = fresh

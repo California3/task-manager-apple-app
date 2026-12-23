@@ -76,6 +76,12 @@ import CryptoKit
         let prefix = BridgeReadCachePolicy.boundedList(list, data: wikiData, maximumBytes: 300 * 1024)!
         let wiki = try JSONSerialization.jsonObject(with: prefix.0) as! [String: Any]
         precondition(prefix.1 && (wiki["rows"] as! [Any]).count == 200 && wiki["bridge_partial"] as? Bool == true)
+        let wikiReads = BridgeReadCachePolicy.wikiDetailReads(prefix.0)
+        precondition(wikiReads.count == 12 && wikiReads.first?.ids == ["0"] && wikiReads.last?.ids == ["11"])
+        precondition(wikiReads.allSatisfy { BridgeReadCachePolicy.layered($0) &&
+            BridgeReadCachePolicy.snapshotAge($0) == 540 })
+        let malformedWiki = Data(#"{"rows":[{"id":"config"},{"id":"a"},{"id":"a"},{"id":"b/c"},{"id":"b"}]}"#.utf8)
+        precondition(BridgeReadCachePolicy.wikiDetailReads(malformedWiki).map(\.ids) == [["a"],["b"]])
         let roster = Data(#"{"sessions":[{"id":"idle","running":true,"updated_at":2},{"id":"busy","replying":true,"updated_at":1},{"id":"background","running_tasks":1},{"id":"locked","running":true,"locked":true},{"id":"ended","running":false}]}"#.utf8)
         precondition(BridgeReadCachePolicy.activeRoster(roster) == ["busy","idle","background"])
         let oneRead = BridgeReadCachePolicy.activeReads("one")[1]

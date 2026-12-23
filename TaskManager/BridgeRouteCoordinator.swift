@@ -309,6 +309,49 @@ actor BridgeRouteCoordinator {
     private let fallbackCheck: @MainActor () -> Bool
     private var mode: BridgeConnectivity = .connected
     private var directProbeAfter = Date.distantPast
+    private let outageCooldown: TimeInterval
+    // Only the latest direct observation may establish the preferred route.
+    // Work already in CloudKit is allowed to finish, but an older receipt
+    // must never undo a successful direct reconnection or auth rejection.
+    private var directEpoch = UUID()
+    private var recoveryProbe: Task<Void, Never>?
+
+    private func recordDirect(_ next: BridgeConnectivity) {
+        directEpoch = UUID()
+        mode = next
+        directProbeAfter = .distantPast
+    }
+
+    private func recordBridge(_ next: BridgeConnectivity, epoch: UUID) {
+        guard directEpoch == epoch, mode != .connected else { return }
+        mode = next
+    }
+
+    private func probeNormalRouteWhenDue() {
+        guard mode != .connected, directProbeAfter != .distantPast,
+              Date() >= directProbeAfter, recoveryProbe == nil else { return }
+        directProbeAfter = Date().addingTimeInterval(60)
+        let epoch = directEpoch
+        recoveryProbe = Task {
+            defer { self.recoveryProbe = nil }
+            do {
+                try await self.configuredClient().checkConnection()
+                guard await self.identityCheck() == self.identity, await self.fallbackCheck(),
+                      self.directEpoch == epoch else { return }
+                // Keep currently visible cached data and outstanding writes;
+                // normal reads now naturally use the configured transport.
+                self.recordDirect(.connected)
+            } catch {
+                guard self.directEpoch == epoch else { return }
+                if BridgeFailureClassifier.classify(error) == .networkUnavailable || error is CancellationError {
+                    self.directProbeAfter = Date().addingTimeInterval(self.outageCooldown)
+                } else {
+                    self.recordDirect(.offline)
+                    self.invalidateReads()
+                }
+            }
+        }
+    }
     nonisolated let cacheID = UUID()
     private struct CachedRead {
         let collected: Date
@@ -332,12 +375,15 @@ actor BridgeRouteCoordinator {
     private var refreshBackoff: [Data: Date] = [:]
     private var warmingRoster: Task<Void, Never>?
     private var warmRosterAt = Date.distantPast
+    private var warmingWiki: Task<Void, Never>?
+    private var warmWikiAt = Date.distantPast
 
     /// A mutation (including ambiguous outcome), account/credential change or
     /// rejected normal route invalidates all presentation cache and in-flight reads.
     private func invalidateReads(rejectEarlierSnapshots: Bool = true) {
         cacheGeneration = UUID()
         warmingRoster?.cancel(); warmingRoster = nil; warmRosterAt = .distantPast
+        warmingWiki?.cancel(); warmingWiki = nil; warmWikiAt = .distantPast
         readCache.removeAll()
         refreshBackoff.removeAll()
         for job in inFlightReads.values { job.task.cancel() }
@@ -352,7 +398,7 @@ actor BridgeRouteCoordinator {
 
     private func persistent(_ payload: BridgePayload) -> Bool {
         guard let read = payload.nativeRead else { return false }
-        return BridgeReadCachePolicy.layeredLists.contains(read) ||
+        return BridgeReadCachePolicy.layeredLists.contains(read) || BridgeReadCachePolicy.wikiDetail(read) ||
             (read.resource == .messages && BridgeReadCachePolicy.activeSession(.nativeRead, payload) != nil)
     }
 
@@ -380,7 +426,10 @@ actor BridgeRouteCoordinator {
     }
 
     private func cacheable(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload) -> Bool {
-        BridgeReadCachePolicy.permits(operation, payload) || isActivePresentation(call, operation: operation, payload: payload)
+        if let read = payload.nativeRead, BridgeReadCachePolicy.wikiDetail(read) {
+            return call.bridgePresentationOnly // editor's preflight is always live
+        }
+        return BridgeReadCachePolicy.permits(operation, payload) || isActivePresentation(call, operation: operation, payload: payload)
     }
 
     private func readKey(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload) throws -> Data {
@@ -389,12 +438,15 @@ actor BridgeRouteCoordinator {
             // A control-state caller never coalesces with display-only state.
             key.append(contentsOf: ".presentation".utf8)
         }
+        if payload.nativeRead?.resource == .wikiPage && !call.bridgePresentationOnly {
+            key.append(contentsOf: ".live".utf8)
+        }
         return key
     }
 
     private func allowedCacheAge(_ payload: BridgePayload) -> TimeInterval {
         guard let read = payload.nativeRead else { return staleLifetime }
-        if BridgeReadCachePolicy.layeredLists.contains(read) { return max(staleLifetime, BridgeReadCachePolicy.snapshotAge(read)) }
+        if BridgeReadCachePolicy.layeredLists.contains(read) || BridgeReadCachePolicy.wikiDetail(read) { return max(staleLifetime, BridgeReadCachePolicy.snapshotAge(read)) }
         return read.resource == .session ? BridgeActiveSnapshot.maximumAge : staleLifetime
     }
 
@@ -409,7 +461,7 @@ actor BridgeRouteCoordinator {
         readCache = readCache.filter { now.timeIntervalSince($0.value.collected) < 540 }
         readCache[key] = .init(collected: collected,
             refreshAfter: now.addingTimeInterval(active ? min(5, refreshInterval) :
-                (read.map { BridgeReadCachePolicy.layeredLists.contains($0) ? (refreshInterval == 15 ? BridgeReadCachePolicy.listInterval($0) : refreshInterval) : refreshInterval } ?? refreshInterval)), result: result)
+                (read.map { (BridgeReadCachePolicy.layeredLists.contains($0) || BridgeReadCachePolicy.wikiDetail($0)) ? (refreshInterval == 15 ? BridgeReadCachePolicy.listInterval($0) : refreshInterval) : refreshInterval } ?? refreshInterval)), result: result)
         // Evict oldest entries rather than wiping the entire cache.
         while readCache.count > 64 || readCache.values.reduce(0, { $0 + $1.result.data.count }) > 32 * 1024 * 1024 {
             guard let oldest = readCache.min(by: { $0.value.collected < $1.value.collected })?.key else { break }
@@ -429,8 +481,9 @@ actor BridgeRouteCoordinator {
 
     init(route: BridgeRouteIdentity, direct: TaskManagerAPI, cloud: any BridgeClientTransport, journal: BridgeJournal,
          identity: String, identityCheck: @escaping @MainActor () -> String?,
-         fallbackCheck: @escaping @MainActor () -> Bool, cacheRefreshInterval: TimeInterval = 15, cacheCredential: Data? = nil) {
+         fallbackCheck: @escaping @MainActor () -> Bool, cacheRefreshInterval: TimeInterval = 15, cacheCredential: Data? = nil, outageCooldown: TimeInterval = 45) {
         self.refreshInterval = cacheRefreshInterval
+        self.outageCooldown = outageCooldown
         self.route = route
         self.direct = direct
         self.normalProvider = nil
@@ -447,8 +500,9 @@ actor BridgeRouteCoordinator {
     init(route: BridgeRouteIdentity, normalProvider: @escaping @MainActor () async throws -> TaskManagerAPI,
          cloud: any BridgeClientTransport, journal: BridgeJournal, identity: String,
          identityCheck: @escaping @MainActor () -> String?, fallbackCheck: @escaping @MainActor () -> Bool,
-         initialOutageCooldown: TimeInterval = 15, cacheRefreshInterval: TimeInterval = 15, cacheCredential: Data? = nil) {
+         initialOutageCooldown: TimeInterval = 15, cacheRefreshInterval: TimeInterval = 15, cacheCredential: Data? = nil, outageCooldown: TimeInterval = 45) {
         self.refreshInterval = cacheRefreshInterval
+        self.outageCooldown = outageCooldown
         self.route = route
         self.direct = nil
         self.normalProvider = normalProvider
@@ -495,6 +549,7 @@ actor BridgeRouteCoordinator {
         let authorizedFallback = await fallbackCheck()
         if !authorizedIdentity || !authorizedFallback {
             if !authorizationInvalidated {
+                directEpoch = UUID()
                 invalidateReads(); authorizationInvalidated = true
                 await cloud.clearPresentation(route: route)
             }
@@ -502,7 +557,10 @@ actor BridgeRouteCoordinator {
                 directProbeAfter = .distantPast
                 mode = .offline
             }
-        } else { authorizationInvalidated = false }
+        } else {
+            authorizationInvalidated = false
+            probeNormalRouteWhenDue()
+        }
         if mode == .offline, directProbeAfter != .distantPast,
            readCache.values.contains(where: { Date().timeIntervalSince($0.collected) < staleLifetime }) {
             return "cached"
@@ -515,12 +573,13 @@ actor BridgeRouteCoordinator {
     func checkNormalRoute() async -> Bool {
         do {
             try await configuredClient().checkConnection()
-            mode = .connected; directProbeAfter = .distantPast; invalidateReads(rejectEarlierSnapshots: false)
+            recordDirect(.connected); invalidateReads(rejectEarlierSnapshots: false)
             return true
         } catch {
             if BridgeFailureClassifier.classify(error) == .networkUnavailable {
-                directProbeAfter = Date().addingTimeInterval(45)
-            } else { mode = .offline; directProbeAfter = .distantPast; invalidateReads() }
+                if mode == .connected { mode = .offline }
+                directProbeAfter = Date().addingTimeInterval(outageCooldown)
+            } else { recordDirect(.offline); invalidateReads() }
             return false
         }
     }
@@ -572,14 +631,13 @@ actor BridgeRouteCoordinator {
             do {
                 connected = try await configuredClient()
                 try await connected.checkConnection()
-                mode = .connected
-                directProbeAfter = .distantPast
+                recordDirect(.connected)
             } catch {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                    mode = .offline; directProbeAfter = .distantPast; invalidateReads(); throw error
+                    recordDirect(.offline); invalidateReads(); throw error
                 }
                 if mode == .connected { mode = .offline }
-                directProbeAfter = Date().addingTimeInterval(45)
+                directProbeAfter = Date().addingTimeInterval(outageCooldown)
                 return try await throughBridge(call)
             }
             return try await connected.directResourceResponse(call)
@@ -588,8 +646,7 @@ actor BridgeRouteCoordinator {
         let readStarted = Date()
         do {
             let response = try await configuredClient().directResourceResponse(call)
-            mode = (response.status == 401 || response.status == 403) ? .offline : .connected
-            directProbeAfter = .distantPast
+            recordDirect((response.status == 401 || response.status == 403) ? .offline : .connected)
             if response.status == 401 || response.status == 403 {
                 invalidateReads()
             } else if beforeRead == cacheGeneration, let (operation, payload) = BridgeCallMapping.operation(call),
@@ -601,10 +658,10 @@ actor BridgeRouteCoordinator {
             return response
         } catch {
             guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                mode = .offline; directProbeAfter = .distantPast; invalidateReads(); throw error
+                recordDirect(.offline); invalidateReads(); throw error
             }
             if mode == .connected { mode = .offline }
-            directProbeAfter = Date().addingTimeInterval(45)
+            directProbeAfter = Date().addingTimeInterval(outageCooldown)
             return try await throughBridge(call)
         }
     }
@@ -613,30 +670,31 @@ actor BridgeRouteCoordinator {
         if mode == .connected || Date() >= directProbeAfter {
             do {
                 try await configuredClient().directDownloadResource(call)
-                mode = .connected; directProbeAfter = .distantPast
+                recordDirect(.connected)
                 return
             } catch {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                    mode = .offline; directProbeAfter = .distantPast; invalidateReads(); throw error
+                    recordDirect(.offline); invalidateReads(); throw error
                 }
                 if mode == .connected { mode = .offline }
-                directProbeAfter = Date().addingTimeInterval(45)
+                directProbeAfter = Date().addingTimeInterval(outageCooldown)
             }
         }
+        let bridgeEpoch = directEpoch
         guard await identityCheck() == identity, await fallbackCheck() else {
-            mode = .offline; throw BridgeRoutingError.unavailable
+            recordBridge(.offline, epoch: bridgeEpoch); throw BridgeRoutingError.unavailable
         }
         guard let spec = BridgeCallMapping.attachment(call) ?? BridgeCallMapping.mailAttachment(call)
         else { throw BridgeRoutingError.unsupported }
         let handle: BridgePendingHandle
         do { handle = try await cloud.prepare(route: route, operation: .downloadFile, payload: .init(download: spec)) }
-        catch { mode = .offline; throw error }
+        catch { recordBridge(.offline, epoch: bridgeEpoch); throw error }
         guard await identityCheck() == identity, await fallbackCheck() else { throw BridgeRoutingError.accountChanged }
         let reply: BridgeReplyEnvelope
         do {
             try await cloud.submit(handle)
             reply = try await cloud.awaitResult(handle, wait: 120)
-        } catch { mode = .offline; throw error }
+        } catch { recordBridge(.offline, epoch: bridgeEpoch); throw error }
         try await ensureBridgeStillAuthorized()
         guard reply.state == .succeeded, let receipt = reply.attachment else { throw BridgeClientIssue.invalidResponse }
         // Decrypt to a unique protected staging file. An account or profile
@@ -646,18 +704,18 @@ actor BridgeRouteCoordinator {
         try await cloud.downloadAsset(handle, receipt: receipt, destination: stage)
         try await ensureBridgeStillAuthorized()
         try FileManager.default.moveItem(at: stage, to: call.destination)
-        mode = .bridged
+        recordBridge(.bridged, epoch: bridgeEpoch)
         try? await cloud.acknowledge(handle)
     }
 
     private func ensureBridgeStillAuthorized() async throws {
         guard await identityCheck() == identity else {
-            mode = .offline; invalidateReads()
+            recordDirect(.offline); invalidateReads()
             await cloud.clearPresentation(route: route)
             throw BridgeRoutingError.accountChanged
         }
         guard await fallbackCheck() else {
-            mode = .offline; invalidateReads()
+            recordDirect(.offline); invalidateReads()
             await cloud.clearPresentation(route: route)
             throw BridgeRoutingError.unavailable
         }
@@ -689,6 +747,7 @@ actor BridgeRouteCoordinator {
                 _ = startRead(call, operation: operation, payload: payload, key: key,
                               generation: generation, cached: readCache[key], cacheable: true)
                 if read.resource == .sessions { prewarmRoster(diskEntry.data, generation: generation) }
+                if read.resource == .wikiPages && BridgeReadCachePolicy.layeredLists.contains(read) { prewarmWiki(diskEntry.data, generation: generation) }
             }
         }
         if cacheable, let cached = readCache[key], now.timeIntervalSince(cached.collected) < allowedCacheAge(payload) {
@@ -718,7 +777,7 @@ actor BridgeRouteCoordinator {
         warmRosterAt = Date()
         // Load all exact list keys and the active session tail before opening
         // the detail page. Keep the first batch small for cold-start latency.
-        let reads = sessions.flatMap(BridgeReadCachePolicy.activeReads) + BridgeReadCachePolicy.layeredLists
+        let reads = BridgeReadCachePolicy.layeredLists + sessions.flatMap(BridgeReadCachePolicy.activeReads)
         warmingRoster = Task {
             defer { if self.cacheGeneration == generation { self.warmingRoster = nil } }
             for offset in stride(from: 0, to: reads.count, by: 24) {
@@ -739,10 +798,37 @@ actor BridgeRouteCoordinator {
                       (try? await self.ensureBridgeStillAuthorized()) != nil else { return }
                 let permitted = Set(batch.filter { self.persistent(.init(nativeRead: $0)) }
                     .compactMap { try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: $0)) })
+                let wikiKey = BridgeReadCachePolicy.layeredLists.first { $0.resource == .wikiPages }
+                    .flatMap { try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: $0)) }
                 for entry in entries where permitted.contains(entry.key) && entry.collected >= self.snapshotAfter {
                     self.disk?.save(entry)
+                    if entry.key == wikiKey { self.prewarmWiki(entry.data, generation: generation) }
                 }
             }
+        }
+    }
+
+    private func prewarmWiki(_ data: Data, generation: UUID) {
+        guard warmingWiki == nil, Date().timeIntervalSince(warmWikiAt) >= 120 else { return }
+        let reads = BridgeReadCachePolicy.wikiDetailReads(data)
+        guard !reads.isEmpty else { return }
+        warmWikiAt = Date()
+        warmingWiki = Task {
+            defer { if self.cacheGeneration == generation { self.warmingWiki = nil } }
+            guard !Task.isCancelled, self.cacheGeneration == generation,
+                  (try? await self.ensureBridgeStillAuthorized()) != nil else { return }
+            for read in reads {
+                if let key = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
+                   let baseline = self.disk?.load(key, after: self.snapshotAfter, age: BridgeReadCachePolicy.snapshotAge(read)) {
+                    await self.cloud.seedCachedEntry(route: self.route, entry: baseline)
+                }
+            }
+            guard !Task.isCancelled, self.cacheGeneration == generation else { return }
+            await self.cloud.prefetch(route: self.route, reads: reads, collectedAfter: self.snapshotAfter)
+            let entries = await self.cloud.prefetchedEntries(route: self.route, reads: reads)
+            guard !Task.isCancelled, self.cacheGeneration == generation,
+                  (try? await self.ensureBridgeStillAuthorized()) != nil else { return }
+            for entry in entries where entry.collected >= self.snapshotAfter { self.disk?.save(entry) }
         }
     }
 
@@ -780,8 +866,10 @@ actor BridgeRouteCoordinator {
                 self.logger.debug("Bridge presentation fetch completed in \(elapsedMS, privacy: .public) ms")
                 self.metrics.lastUpdated = collected
                 if result.status == 401 || result.status == 403 {
-                    self.invalidateReads()
-                    self.directProbeAfter = .distantPast
+                    if self.mode != .connected {
+                        self.recordDirect(.offline)
+                        self.invalidateReads()
+                    }
                 } else if cacheable {
                     self.cacheResult(result, key: key, collected: collected,
                         active: self.isActivePresentation(call, operation: operation, payload: payload), read: payload.nativeRead)
@@ -791,6 +879,10 @@ actor BridgeRouteCoordinator {
                     }
                     if payload.nativeRead?.resource == .sessions {
                         self.prewarmRoster(result.data, generation: generation)
+                    }
+                    if let wikiRead = payload.nativeRead, wikiRead.resource == .wikiPages,
+                       BridgeReadCachePolicy.layeredLists.contains(wikiRead) {
+                        self.prewarmWiki(result.data, generation: generation)
                     }
                 }
                 if result.headers["X-TM-Bridge-Partial"] == "1", cached == nil {
@@ -831,21 +923,22 @@ actor BridgeRouteCoordinator {
                 let started = Date()
                 let result = try await configuredClient().directResourceResponse(call)
                 if result.status == 401 || result.status == 403 {
-                    mode = .offline; directProbeAfter = .distantPast
-                } else { mode = .connected; directProbeAfter = .distantPast }
+                    recordDirect(.offline)
+                } else { recordDirect(.connected) }
                 return (result, started)
             } catch {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                    mode = .offline; directProbeAfter = .distantPast; invalidateReads(); throw error
+                    recordDirect(.offline); invalidateReads(); throw error
                 }
             }
         }
+        let bridgeEpoch = directEpoch
         if cacheable { metrics.cloudReads += 1 }
         if isActivePresentation(call, operation: operation, payload: payload),
            let snapshot = try? await cloud.activeRead(route: route, operation: operation, payload: payload,
                     collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)) {
             try await ensureBridgeStillAuthorized()
-            mode = .bridged
+            recordBridge(.bridged, epoch: bridgeEpoch)
             metrics.cloudHits += 1
             return ((200, snapshot.data, snapshot.partial == true ? ["X-TM-Bridge-Partial": "1"] : [:]), snapshot.collected)
         }
@@ -853,32 +946,33 @@ actor BridgeRouteCoordinator {
                        collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)),
            previousCollection == nil || snapshot.partial != true {
             try await ensureBridgeStillAuthorized()
-            mode = .bridged
+            recordBridge(.bridged, epoch: bridgeEpoch)
             metrics.cloudHits += 1
             return ((200, snapshot.data, snapshot.partial == true ? ["X-TM-Bridge-Partial": "1"] : [:]), snapshot.collected)
         }
         metrics.queuedReads += 1
         let started = Date()
-        return (try await executeBridge(operation: operation, payload: payload, timeout: call.timeout), started)
+        return (try await executeBridge(operation: operation, payload: payload, timeout: call.timeout, bridgeEpoch: bridgeEpoch), started)
     }
 
     private func executeBridge(operation: BridgeOperation, payload: BridgePayload,
-                               timeout: TimeInterval) async throws -> TaskManagerAPI.ResourceResult {
+                               timeout: TimeInterval, bridgeEpoch expectedEpoch: UUID? = nil) async throws -> TaskManagerAPI.ResourceResult {
+        let bridgeEpoch = expectedEpoch ?? directEpoch
         try Task.checkCancellation()
         let handle: BridgePendingHandle
         do { handle = try await cloud.prepare(route: route, operation: operation, payload: payload) }
-        catch { mode = .offline; throw error }
+        catch { recordBridge(.offline, epoch: bridgeEpoch); throw error }
         // Re-check both just before creating a request. An account switch or
         // changed server opt-in between discovery and send is not permission.
         guard await identityCheck() == identity, await fallbackCheck() else {
-            mode = .offline; throw BridgeRoutingError.accountChanged
+            recordBridge(.offline, epoch: bridgeEpoch); throw BridgeRoutingError.accountChanged
         }
         try Task.checkCancellation()
         let reply: BridgeReplyEnvelope
         do {
             try await cloud.submit(handle)
             reply = try await cloud.awaitResult(handle, wait: max(60, timeout))
-        } catch { mode = .offline; throw error }
+        } catch { recordBridge(.offline, epoch: bridgeEpoch); throw error }
         try await ensureBridgeStillAuthorized()
         switch reply.state {
         case .succeeded:
@@ -915,25 +1009,25 @@ actor BridgeRouteCoordinator {
                     try? await self.cloud.acknowledge(handle)
                 }
             }
-            mode = .bridged
+            recordBridge(.bridged, epoch: bridgeEpoch)
             return (status, response, [:])
         case .failed:
-            mode = .offline
+            recordBridge(.offline, epoch: bridgeEpoch)
             try? await cloud.acknowledge(handle)
             if let status = reply.httpStatus, !(200..<300).contains(status) {
                 return (status, Data(), [:])
             }
             throw BridgeClientIssue.invalidResponse
         case .expired:
-            mode = .offline
+            recordBridge(.offline, epoch: bridgeEpoch)
             try? await cloud.acknowledge(handle)
             throw BridgeClientIssue.expired
         case .uncertain:
-            mode = .offline
+            recordBridge(.offline, epoch: bridgeEpoch)
             // Keep durable evidence; user reconciliation is required.
             throw BridgeClientIssue.resultUncertain(reply.requestID)
         default:
-            mode = .offline
+            recordBridge(.offline, epoch: bridgeEpoch)
             throw BridgeClientIssue.resultPending(reply.requestID)
         }
     }

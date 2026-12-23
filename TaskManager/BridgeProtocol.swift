@@ -201,7 +201,7 @@ enum BridgeReadCachePolicy {
     static func permits(_ operation: BridgeOperation, _ payload: BridgePayload) -> Bool {
         guard operation == .nativeRead, let read = payload.nativeRead, read.validated else { return false }
         switch read.resource {
-        case .sessions, .groups, .tasks, .todos, .wikiPages, .wikiSearch, .messages,
+        case .sessions, .groups, .tasks, .todos, .wikiPages, .wikiSearch, .wikiPage, .messages,
              .messageSearch, .files, .skills, .metricsSheets, .notifications, .wikiInputs:
             return true
         default: return false
@@ -259,8 +259,26 @@ enum BridgeReadCachePolicy {
         if read.resource == .messages { return 180 }
         return max(75, listInterval(read) * 3)
     }
+    static func wikiDetail(_ read: BridgeNativeRead) -> Bool {
+        read.resource == .wikiPage && read.query.isEmpty && read.validated
+    }
+    static let wikiDetailLimit = 12
+    static let wikiDetailMaximumBytes = 512 * 1024
+    // Keep detail warming bounded and follow the directory's own ordering.
+    static func wikiDetailReads(_ data: Data) -> [BridgeNativeRead] {
+        struct Index: Decodable {
+            struct Row: Decodable { let id: String }
+            let rows: [Row]
+        }
+        guard let index = try? JSONDecoder().decode(Index.self, from: data) else { return [] }
+        var seen = Set<String>()
+        return Array(index.rows.prefix(200).compactMap { row in
+            let read = BridgeNativeRead(resource: .wikiPage, ids: [row.id], query: [])
+            return wikiDetail(read) && seen.insert(row.id).inserted ? read : nil
+        }.prefix(wikiDetailLimit))
+    }
     static func layered(_ read: BridgeNativeRead) -> Bool {
-        layeredLists.contains(read) || activeSession(.nativeRead, .init(nativeRead: read)) != nil
+        layeredLists.contains(read) || wikiDetail(read) || activeSession(.nativeRead, .init(nativeRead: read)) != nil
     }
 
     // Same server roster contract as the native client. Include sessions

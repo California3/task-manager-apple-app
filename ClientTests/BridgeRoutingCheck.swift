@@ -5,10 +5,11 @@ private final class RouteFixture: URLProtocol, @unchecked Sendable {
     static let lock = NSLock()
     nonisolated(unsafe) static var behavior: Behavior = .connected
     nonisolated(unsafe) static var writes = 0
+    nonisolated(unsafe) static var healthDelay: TimeInterval = 0
 
-    static func reset(_ value: Behavior) {
+    static func reset(_ value: Behavior, healthDelay delay: TimeInterval = 0) {
         lock.lock(); defer { lock.unlock() }
-        behavior = value; writes = 0
+        behavior = value; writes = 0; healthDelay = delay
     }
     static func countWrites() -> Int {
         lock.lock(); defer { lock.unlock() }
@@ -19,9 +20,11 @@ private final class RouteFixture: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         Self.lock.lock()
         let value = Self.behavior
+        let delay = Self.healthDelay
         let method = request.httpMethod ?? "GET"
         if method != "GET" { Self.writes += 1 }
         Self.lock.unlock()
+        if request.url?.path == "/api/health", delay > 0 { Thread.sleep(forTimeInterval: delay) }
         let response: Int
         switch value {
         case .offline:
@@ -247,6 +250,64 @@ private actor FakeBridge: BridgeClientTransport {
         let cachedSubmissions = await cachedBridge.count()
         precondition(cachedSubmissions == 3, "one mutation + two reads; no duplicate refresh")
         print("PASS warm snapshot, mutation invalidation, cache-first refresh and deduplication")
+
+        // A status-only foreground monitor recovers an idle ordinary route;
+        // a slow health check cannot block the status getter, and a late
+        // CloudKit receipt cannot roll the new direct mode back.
+        let recoveryJournal = BridgeJournal(file: temporary.appendingPathComponent("automatic-recovery"))
+        let recoveryCloud = FakeBridge(journal: recoveryJournal)
+        let recovering = BridgeRouteCoordinator(route: route, direct: client, cloud: recoveryCloud,
+            journal: recoveryJournal, identity: identity, identityCheck: { identity },
+            fallbackCheck: { true }, outageCooldown: 0.3)
+        await recoveryCloud.setWarm(.init(key: warmKey, data: Data("warm".utf8), collected: Date()))
+        RouteFixture.reset(.offline)
+        let initial = try await recovering.perform(read)
+        precondition(initial.data == Data("warm".utf8))
+        await recoveryCloud.setRead("late bridge", delay: 1.2)
+        let slowRead = TaskManagerAPI.ResourceCall(segments: ["api","tasks"], query: [],
+            method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 1,
+            includeToken: true)
+        let older = Task { try await recovering.perform(slowRead) }
+        try await Task.sleep(for: .milliseconds(80))
+        let initiated = await recoveryCloud.count()
+        precondition(initiated == 1, "read should already be waiting on Bridge")
+        RouteFixture.reset(.connected, healthDelay: 0.25)
+        try await Task.sleep(for: .milliseconds(260))
+        let recoveryClock = ContinuousClock(), probeStarted = recoveryClock.now
+        let beforeProbe = await recovering.currentMode()
+        precondition(beforeProbe == "bridged" && probeStarted.duration(to: recoveryClock.now) < .milliseconds(150))
+        try await Task.sleep(for: .milliseconds(400))
+        let recoveredMode = await recovering.currentMode()
+        precondition(recoveredMode == "connected")
+        let late = try await older.value
+        precondition(late.data == Data("late bridge".utf8))
+        let afterLate = await recovering.currentMode()
+        precondition(afterLate == "connected", "late Bridge result must not overwrite direct recovery")
+        let directAfterRecovery = try await recovering.perform(read)
+        let submissionsAfterRecovery = await recoveryCloud.count()
+        precondition(directAfterRecovery.data == Data(#"{"sessions":[]}"#.utf8) && submissionsAfterRecovery == 1)
+        RouteFixture.reset(.offline)
+
+        // An automatic status probe with a failing direct credential must
+        // clear cached presentation and must not submit a CloudKit retry.
+        let denialJournal = BridgeJournal(file: temporary.appendingPathComponent("automatic-recovery-denial"))
+        let denialCloud = FakeBridge(journal: denialJournal)
+        let deniedRecovery = BridgeRouteCoordinator(route: route, direct: client, cloud: denialCloud,
+            journal: denialJournal, identity: identity, identityCheck: { identity },
+            fallbackCheck: { true }, outageCooldown: 0.05)
+        await denialCloud.setWarm(.init(key: warmKey, data: Data("warm".utf8), collected: Date()))
+        _ = try await deniedRecovery.perform(read)
+        RouteFixture.reset(.unauthorized)
+        try await Task.sleep(for: .milliseconds(80))
+        _ = await deniedRecovery.currentMode()
+        try await Task.sleep(for: .milliseconds(150))
+        let rejectedMode = await deniedRecovery.currentMode()
+        precondition(rejectedMode == "offline")
+        let rejectedRead = try await deniedRecovery.perform(read)
+        let rejectedCount = await denialCloud.count()
+        precondition(rejectedRead.status == 401 && rejectedCount == 0)
+        RouteFixture.reset(.offline)
+        print("PASS idle nonblocking recovery, late Bridge receipt arbitration and automatic auth rejection")
         // A display-only state can be served from the active feed, but a
         // control/preflight read of the same endpoint MUST create a live job.
         let feedFixture = fixture("active-feed")
@@ -278,6 +339,25 @@ private actor FakeBridge: BridgeClientTransport {
         let prefetchCount = await prefetchFixture.1.count()
         precondition(prefetchCount == 1, "prefetch must not submit queued requests")
         print("PASS initial roster prefetches active history and lists without queue traffic")
+        let wikiFixture = fixture("wiki-detail")
+        let wikiCall = TaskManagerAPI.ResourceCall(segments: ["api","wiki","pages","page-a"], query: [],
+            method: "GET", body: nil, contentType: nil, headers: [:], rawText: false, timeout: 1,
+            includeToken: true, bridgePresentationOnly: true)
+        let wikiMapping = BridgeCallMapping.operation(wikiCall)!
+        let wikiKey = try BridgeReadCachePolicy.key(wikiMapping.0, wikiMapping.1)
+        let wikiBody = #"{"page":{"id":"page-a","title":"Fixture","content":"warm"}} "#
+        await wikiFixture.1.setWarm(.init(key: wikiKey, data: Data(wikiBody.utf8), collected: Date()))
+        let wikiDisplay = try await wikiFixture.0.perform(wikiCall)
+        let wikiWarmCount = await wikiFixture.1.count()
+        precondition(wikiDisplay.data == Data(wikiBody.utf8) && wikiWarmCount == 0)
+        await wikiFixture.1.setRead(#"{"page":{"id":"page-a","title":"Fixture","content":"live"}}"#)
+        var wikiLiveCall = wikiCall
+        wikiLiveCall.bridgePresentationOnly = false
+        let wikiLive = try await wikiFixture.0.perform(wikiLiveCall)
+        let wikiLiveCount = await wikiFixture.1.count()
+        precondition(wikiLive.data != wikiDisplay.data && wikiLiveCount == 1,
+            "Wiki write preflight never consumes cached detail")
+        print("PASS Wiki cached display and live edit preflight isolation")
         f = fixture("auth")
         RouteFixture.reset(.unauthorized)
         let forbidden = try await f.0.perform(read)

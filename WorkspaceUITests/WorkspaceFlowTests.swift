@@ -3558,20 +3558,31 @@ final class WorkspaceFlowTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] ?? "18443"
+        }
         XCUIDevice.shared.orientation = .portrait
         app.launch()
         let design = app.buttons["chat-group-alpha"]
         let sample = app.buttons["chat-session-sample"]
         let composer = app.textViews["chat-composer"]
-        for _ in 0..<2 {
+        for attempt in 0..<4 {
             XCTAssertTrue(design.waitForExistence(timeout: 12), app.debugDescription)
-            design.tap()
+            if attempt.isMultiple(of: 2) { design.tap() } else { design.doubleTap() }
             XCTAssertTrue(app.navigationBars["Design"].waitForExistence(timeout: 8), app.debugDescription)
             XCTAssertTrue(sample.isHittable)
             let unopened = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == YES"), object: composer)
             unopened.isInverted = true
             XCTAssertEqual(XCTWaiter.wait(for: [unopened], timeout: 1.5), .completed,
-                           "Choosing a group must not also open a conversation.")
+                           "Choosing or double-tapping a group must not also open a conversation.")
+            if attempt == 1 {
+                // A duplicate native push can show a second identical list
+                // without opening the composer; one Back must leave the list.
+                goBack(in: app, destination: "Groups")
+                XCTAssertTrue(design.isHittable)
+                continue
+            }
             sample.tap()
             XCTAssertTrue(composer.waitForExistence(timeout: 10), app.debugDescription)
             goBack(in: app, destination: "Design")

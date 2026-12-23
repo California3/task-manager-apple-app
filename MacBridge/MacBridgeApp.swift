@@ -247,6 +247,7 @@ final class BridgeHost {
     private var maintenance: Task<Void, Never>?
     private var availabilitySweep: Task<Void, Never>?
     private var activeJobs: [UUID: Task<Void, Never>] = [:]
+    private var wikiJobs: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var activeHostSchedule = BridgeHostSchedule()
     private var activeSessionSchedules: [UUID: BridgeActiveFeedSchedule] = [:]
     private var recentlyViewed: [UUID: [String: Date]] = [:]
@@ -338,6 +339,7 @@ final class BridgeHost {
             }
             try await store.clearActive(route: profile.bridgeIdentity, bridgeID: device)
             activePublished[id] = nil
+            wikiJobs[id]?.task.cancel(); wikiJobs[id] = nil
             layeredPublished[id] = nil; listFetched[id] = nil; legacyRoster[id] = nil
             var total = 0
             for _ in 0..<10 {
@@ -372,6 +374,7 @@ final class BridgeHost {
             enabled[id] = nil; clients[id] = nil; clientCredentials[id] = nil; statuses[id] = nil
             requestJobs[profile.resolvedServerUUID]?.cancel()
             activeJobs[profile.resolvedServerUUID]?.cancel()
+            wikiJobs[profile.resolvedServerUUID]?.task.cancel(); wikiJobs[profile.resolvedServerUUID] = nil
             recentlyViewed[profile.resolvedServerUUID] = nil
             runningRosters[profile.resolvedServerUUID] = nil; activeLoadBudgets[profile.resolvedServerUUID] = nil
             activeSessionSchedules[profile.resolvedServerUUID] = nil
@@ -419,6 +422,7 @@ final class BridgeHost {
             }
             requestJobs.values.forEach { $0.cancel() }; maintenance?.cancel(); availabilitySweep?.cancel()
             activeJobs.values.forEach { $0.cancel() }
+            wikiJobs.values.forEach { $0.task.cancel() }; wikiJobs.removeAll()
             recentlyViewed.removeAll(); runningRosters.removeAll(); activeSessionSchedules.removeAll(); activeLoadBudgets.removeAll(); activePublished.removeAll(); layeredPublished.removeAll(); listFetched.removeAll(); legacyRoster.removeAll()
             activeSessionSchedules.removeAll(); activeHostSchedule = BridgeHostSchedule()
             clients.removeAll(); clientCredentials.removeAll(); published.removeAll()
@@ -435,6 +439,7 @@ final class BridgeHost {
         if cloudIdentity != identity {
             requestJobs.values.forEach { $0.cancel() }; maintenance?.cancel(); availabilitySweep?.cancel()
             activeJobs.values.forEach { $0.cancel() }
+            wikiJobs.values.forEach { $0.task.cancel() }; wikiJobs.removeAll()
             recentlyViewed.removeAll(); runningRosters.removeAll(); activeSessionSchedules.removeAll(); activeLoadBudgets.removeAll(); activePublished.removeAll(); layeredPublished.removeAll(); listFetched.removeAll(); legacyRoster.removeAll()
             activeSessionSchedules.removeAll(); activeHostSchedule = BridgeHostSchedule()
             lastRecovery = nil; lastSweep = nil; schedule = BridgeHostSchedule()
@@ -471,6 +476,7 @@ final class BridgeHost {
                 if let uuid = UUID(uuidString: id) {
                     activePublished[uuid] = nil; activeSessionSchedules[uuid] = nil
                     runningRosters[uuid] = nil; activeLoadBudgets[uuid] = nil; recentlyViewed[uuid] = nil
+                    wikiJobs[uuid]?.task.cancel(); wikiJobs[uuid] = nil
                     layeredPublished[uuid] = nil; listFetched[uuid] = nil; legacyRoster[uuid] = nil
                 }
                 published[id] = nil
@@ -723,6 +729,15 @@ final class BridgeHost {
                     "\(read.resource.rawValue): HTTP \(response.status) · \(BridgeDiagnosticLog.elapsed(started))")
                 return nil
             }
+            if BridgeReadCachePolicy.wikiDetail(read) {
+                struct Result: Decodable {
+                    struct Page: Decodable { let id: String; let content: String? }
+                    let page: Page
+                }
+                guard response.data.count <= BridgeReadCachePolicy.wikiDetailMaximumBytes,
+                      let page = try? JSONDecoder().decode(Result.self, from: response.data).page,
+                      page.id == read.ids.first, page.content != nil else { return nil }
+            }
             guard let bounded = BridgeReadCachePolicy.boundedList(read, data: response.data,
                             maximumBytes: BridgeLayeredSnapshot.maximumLogicalBytes) else {
                 diagnostics.add(.warning, server: server, category: "Cache",
@@ -837,6 +852,48 @@ final class BridgeHost {
         } catch { handleCloudFailure(error, server: id, category: "Active cache publish") }
     }
 
+    private func scheduleWikiWarmup(_ data: Data, client: TaskManagerAPI, route: BridgeRouteIdentity,
+                                    material: Data, key: SymmetricKey, store: BridgeCloudStore,
+                                    profile: CloudServerProfile, identity: String, credentials: CloudServerCredentialSet) {
+        let id = route.serverID
+        let reads = BridgeReadCachePolicy.wikiDetailReads(data)
+        guard wikiJobs[id] == nil, !reads.isEmpty else { return }
+        let job = UUID()
+        let task = Task { @MainActor in
+            defer { if self.wikiJobs[id]?.id == job { self.wikiJobs[id] = nil } }
+            @MainActor func authorized() -> Bool {
+                !Task.isCancelled && self.isEnabled(profile) && self.profiles.bridgeAccountIdentity == identity &&
+                self.profiles.credentials(for: profile) == credentials && !self.purging.contains(id)
+            }
+            var collected: [(BridgeNativeRead, BridgeReadSnapshot.Entry)] = []
+            let started = Date()
+            // Speculative work is separate from heartbeats; only two slots at a time.
+            for offset in stride(from: 0, to: reads.count, by: 2) {
+                guard authorized() else { return }
+                let batch = Array(reads[offset..<min(offset + 2, reads.count)])
+                let entries = await withTaskGroup(of: (BridgeNativeRead, BridgeReadSnapshot.Entry)?.self) { group in
+                    for read in batch {
+                        group.addTask { @MainActor in await self.fetchLayered(read, client: client, server: id) }
+                    }
+                    var results: [(BridgeNativeRead, BridgeReadSnapshot.Entry)] = []
+                    for await value in group { if let value { results.append(value) } }
+                    return results
+                }
+                guard authorized() else { return }
+                collected += entries
+            }
+            guard authorized() else { return }
+            do {
+                // Batch manifest/block I/O rather than six CloudKit round trips.
+                try await self.publishLayered(collected, route: route, material: material, store: store, key: key)
+                if authorized() {
+                    self.diagnostics.add(server: id, category: "Wiki", "Warmed \(collected.count)/\(reads.count) pages · \(BridgeDiagnosticLog.elapsed(started))")
+                }
+            } catch { self.handleCloudFailure(error, server: id, category: "Wiki detail cache publish") }
+        }
+        wikiJobs[id] = (job, task)
+    }
+
     private func warmLists(client: TaskManagerAPI, route: BridgeRouteIdentity,
                            credentialMaterial: Data, key: SymmetricKey, store: BridgeCloudStore,
                            profile: CloudServerProfile, identity: String, credentials: CloudServerCredentialSet) async -> Data? {
@@ -867,6 +924,10 @@ final class BridgeHost {
         } catch { handleCloudFailure(error, server: id, category: "List cache publish") }
         guard !Task.isCancelled, isEnabled(profile), profiles.bridgeAccountIdentity == identity,
               profiles.credentials(for: profile) == credentials, !purging.contains(id) else { return nil }
+        if success, let wiki = results.first(where: { $0.0.resource == .wikiPages }) {
+            scheduleWikiWarmup(wiki.1.data, client: client, route: route, material: credentialMaterial,
+                key: key, store: store, profile: profile, identity: identity, credentials: credentials)
+        }
         let fetched = Set(results.map { $0.0.resource })
         for read in reads { recordList(read, server: id, success: success && fetched.contains(read.resource)) }
         if !reads.isEmpty { diagnostics.add(server: id, category: "Lists",
@@ -905,6 +966,7 @@ final class BridgeHost {
                    Date().timeIntervalSince(previous.lastSeen) < 30 { return }
                 client = current
             } else {
+                wikiJobs[profile.resolvedServerUUID]?.task.cancel(); wikiJobs[profile.resolvedServerUUID] = nil
                 layeredPublished[profile.resolvedServerUUID] = nil
                 listFetched[profile.resolvedServerUUID] = nil
                 runningRosters[profile.resolvedServerUUID] = nil; activeLoadBudgets[profile.resolvedServerUUID] = nil

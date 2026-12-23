@@ -126,3 +126,23 @@ Diagnostics category. No diagnostic log is uploaded by the Bridge.
   encrypted record payload bytes (not total transport overhead), block reuse,
   last fetch/cache age, errors and local disk usage. Clear only on-device
   presentation data there, never server data or the reliable write journal.
+
+### Bridge 7 / Apple Build 112: Wiki presentation
+- Keep the first 200 directory entries warm as before. Also sample the first
+  12 readable article bodies in directory order, with an individual 512 KiB
+  speculative size cap and two concurrent fetches. Publish verified encrypted
+  snapshots in a batch, on the low-frequency Wiki directory cadence. No
+  speculative task delays the Bridge heartbeat; misses and larger articles
+  continue to use the existing live read path.
+- Mobile prefetches article snapshots from the directory, retains them in its
+  encrypted local presentation cache, and bypasses the unrelated roster
+  prefetch wait when opening Wiki. The selected article refreshes on cache
+  notifications and the foreground refresh interval. Editor preflights use
+  a separate live read key and never use a cached page to authorize a write.
+- While the app is active, a lightweight route-state poll schedules a single
+  authenticated recovery probe after the normal 45-second outage backoff,
+  even on low-refresh pages. A successful probe restores configured direct
+  routing; late Bridge receipts cannot roll that status back. A rejected
+  credential or TLS error remains fail-closed. An already queued write is
+  not repeated. A recovered transcript rechecks live lifecycle before
+  reopening its stream; paused sessions never resume automatically.
