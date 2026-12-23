@@ -165,6 +165,11 @@ private struct MailItem: Decodable, Identifiable {
         case read = "isRead", hasAttachments
         case bodyText, bodyPreview, snippet, bodyHTML = "bodyHtml"
     }
+    static func linked(_ target: HomeMailTarget) -> Self {
+        .init(id: target.messageID, changekey: target.changekey, subject: nil, sender: nil,
+              senderName: nil, received: nil, read: nil, hasAttachments: nil, to: nil, cc: nil,
+              bodyText: nil, bodyPreview: nil, snippet: nil, bodyHTML: nil, attachments: nil)
+    }
     var title: String { subject.flatMap { $0.isEmpty ? nil : $0 } ?? "No subject" }
     var author: String { [senderName, sender].compactMap { $0 }.first { !$0.isEmpty } ?? "Unknown sender" }
     var date: Date? { received.flatMap { $0.isFinite ? Date(timeIntervalSince1970: $0) : nil } }
@@ -240,8 +245,10 @@ private extension TaskManagerAPI {
     }
 
     func mailMessage(account: String, item: MailItem) async throws -> MailItem {
-        try await request(["api", "mails", "accounts", account, "message"], method: "POST",
+        let message: MailItem = try await request(["api", "mails", "accounts", account, "message"], method: "POST",
                           body: JSONEncoder().encode(MailFetch(message_id: item.id, changekey: item.changekey)))
+        guard message.id == item.id else { throw Failure.invalidResponse }
+        return message
     }
 }
 
@@ -298,6 +305,8 @@ struct NativeMailView: View {
     @State private var mailbox: MailMailbox?
     @State private var selected: MailMessageReference?
     @Binding var showsMailSettings: Bool
+    var homeMessage: HomeMailTarget? = nil
+    @State private var resolvedHomeMessage = false
     @State private var opensNewAccountFromEmpty = false
     @State private var showsMailboxes = false
     @State private var wide = false
@@ -310,7 +319,7 @@ struct NativeMailView: View {
             case .loading:
                 ProgressView("Loading mail accounts").frame(maxWidth: .infinity, maxHeight: .infinity)
             case .failed:
-                MailLoadFailure(message: "Couldn’t load mail accounts.", retry: load)
+                MailLoadFailure(message: homeMessage == nil ? "Couldn’t load mail accounts." : "Couldn’t open the linked mailbox.", retry: load)
             case .loaded:
                 if accounts.isEmpty {
                     ContentUnavailableView {
@@ -322,6 +331,12 @@ struct NativeMailView: View {
                     }
                 } else if isWide(geometry.size) {
                     wideBrowser(width: geometry.size.width)
+                } else if homeMessage != nil, let selected {
+                    MailMessageDetail(api: api, account: selected.account, item: selected.item, showAccountContext: true)
+                        .id(selected.id)
+                } else if homeMessage != nil, let mailbox {
+                    MailMessageList(api: api, mailbox: mailbox)
+                        .id(mailbox.id)
                 } else {
                     mailboxCatalog(inDrawer: false).widePageRail(.directory)
                 }
@@ -329,7 +344,7 @@ struct NativeMailView: View {
         }
         .background { palette.detail.ignoresSafeArea(.container) }
         .onGeometryChange(for: Bool.self) { isWide($0.size) } action: { wide = $0 }
-        .navigationTitle(wide ? "" : "Mailboxes")
+        .navigationTitle(wide ? "" : (homeMessage != nil ? "Message" : "Mailboxes"))
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .toolbar {
@@ -342,6 +357,15 @@ struct NativeMailView: View {
                         }
                         .labelStyle(.iconOnly)
                         .accessibilityIdentifier(showsMailboxes ? "mail-hide-mailboxes" : "mail-show-mailboxes")
+                    }
+                } else if homeMessage != nil, let mailbox {
+                    ToolbarItem(placement: .primaryAction) {
+                        NavigationLink {
+                            MailMessageList(api: api, mailbox: mailbox)
+                        } label: {
+                            Label("Open Inbox", systemImage: "tray")
+                        }
+                        .accessibilityIdentifier("mail-home-open-inbox")
                     }
                 } else {
                     ToolbarItem(placement: .primaryAction) {
@@ -550,6 +574,22 @@ struct NativeMailView: View {
             let old = mailbox
             accounts = loadedAccounts
             rules = loadedRules
+
+            if let target = homeMessage, !resolvedHomeMessage {
+                guard let account = loadedAccounts.first(where: { $0.id == target.accountID }),
+                      !target.messageID.isEmpty else {
+                    mailbox = nil
+                    selected = nil
+                    phase = .failed
+                    return
+                }
+                mailbox = MailMailbox(account: account)
+                selected = MailMessageReference(account: account, item: .linked(target))
+                showsMailboxes = false
+                resolvedHomeMessage = true
+                phase = .loaded
+                return
+            }
 
             if let old, !old.allInboxes,
                let account = loadedAccounts.first(where: { $0.id == old.accounts.first?.id }),
@@ -1329,6 +1369,7 @@ private struct MailMessageDetail: View {
     let account: MailAccount
     let item: MailItem
     var embedded = false
+    var showAccountContext = false
     @State private var detail: MailItem?
     @State private var bodyBlocks: [MailBodyDocument.Block] = []
     @State private var isDownloading = false
@@ -1419,6 +1460,11 @@ private struct MailMessageDetail: View {
 
     private func messageHeader(_ message: MailItem) -> some View {
         VStack(alignment: .leading, spacing: 13) {
+            if showAccountContext {
+                Label(account.title + " · Inbox", systemImage: "tray")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("mail-home-account-context")
+            }
             HStack(alignment: .top, spacing: 11) {
                 MailAvatar(author: message.author, size: 42)
                 VStack(alignment: .leading, spacing: 3) {

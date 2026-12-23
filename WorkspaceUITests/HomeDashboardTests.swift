@@ -74,6 +74,161 @@ final class HomeDashboardTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeExactMailNotebookAndSystemStatus() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the isolated Home fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.prefix(23)) + "-000000000260"
+        if let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] {
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port
+        }
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        }
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+
+        let side = app.buttons["workspace-side-tab-home"].firstMatch
+        let native = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier == %@", "Home", "house")).firstMatch
+        let home = side.exists ? side : native.exists ? native : app.tabBars.buttons["Home"].firstMatch
+        XCTAssertTrue(home.waitForExistence(timeout: 15))
+        home.tap()
+        let scroll = app.scrollViews["home-dashboard"].firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+
+        func reveal(_ element: XCUIElement) {
+            // Start from the preserved Home scroll position. If we've passed
+            // the target, return up and then reveal it normally.
+            for _ in 0..<8 {
+                if element.isHittable { return }
+                if element.exists && element.frame.midY < scroll.frame.minY {
+                    scroll.swipeDown(velocity: .slow)
+                } else {
+                    scroll.swipeUp(velocity: .slow)
+                }
+            }
+            XCTAssertTrue(element.isHittable, app.debugDescription)
+        }
+
+        func capture(_ name: String) {
+            let image = XCTAttachment(screenshot: app.screenshot())
+            image.name = name + (wide ? " iPad" : " iPhone")
+            image.lifetime = .keepAlways
+            add(image)
+        }
+
+        let mail = app.buttons["home-row-mail-home-archive:shared:opaque"].firstMatch
+        let mailHeader = app.buttons["home-module-mail"].firstMatch
+        reveal(mailHeader)
+        XCTAssertTrue(mail.waitForExistence(timeout: 15), app.debugDescription)
+        reveal(mail)
+        mail.tap()
+        let subject = app.staticTexts["mail-message-subject"].firstMatch
+        XCTAssertTrue(subject.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertEqual(subject.label, "Archive fixture digest")
+        XCTAssertTrue(app.staticTexts["Archive account exact body"].firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["Primary account exact body"].firstMatch.exists)
+        if !wide {
+            let account = app.descendants(matching: .any)["mail-home-account-context"].firstMatch
+            XCTAssertTrue(account.exists)
+            XCTAssertTrue(account.label.contains("Archive fixture mailbox"))
+            XCTAssertTrue(app.buttons["mail-home-open-inbox"].firstMatch.exists)
+        } else {
+            XCTAssertTrue(app.staticTexts["Archive fixture mailbox"].firstMatch.exists)
+        }
+        capture("Home exact Mail message")
+
+        let back = app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+            ?? app.navigationBars.firstMatch.buttons.firstMatch
+        XCTAssertTrue(back.isHittable, app.debugDescription)
+        back.tap()
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+
+        let note = app.buttons["home-row-note-home-exact-note"].firstMatch
+        let noteHeader = app.buttons["home-module-notebook"].firstMatch
+        reveal(noteHeader)
+        XCTAssertTrue(note.waitForExistence(timeout: 12), app.debugDescription)
+        reveal(note)
+        note.tap()
+        let noteTitle = app.staticTexts["notebook-detail-title"].firstMatch
+        XCTAssertTrue(noteTitle.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertEqual(noteTitle.label, "Home exact notebook note")
+        let folder = app.descendants(matching: .any)["notebook-detail-folder"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(folder.label.contains("Archive notes"), folder.debugDescription)
+        capture("Home exact Notebook note")
+        let close = try XCTUnwrap(app.buttons.matching(identifier: "notebook-close").allElementsBoundByIndex.first(where: \.isHittable))
+        close.tap()
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+
+        let systemHeader = app.buttons["home-module-system"].firstMatch
+        reveal(systemHeader)
+        let cpu = app.descendants(matching: .any)["home-system-cpu"].firstMatch
+        XCTAssertTrue(cpu.waitForExistence(timeout: 12), app.debugDescription)
+        reveal(cpu)
+        XCTAssertEqual(cpu.value as? String, "23%")
+        let memory = app.descendants(matching: .any)["home-system-memory"].firstMatch
+        XCTAssertEqual(memory.value as? String, "89%, High usage")
+        let disk = app.descendants(matching: .any)["home-system-disk"].firstMatch
+        XCTAssertEqual(disk.value as? String, "95%, Critical usage")
+        // Default text sizing permits true side-by-side rings, not giant bars.
+        XCTAssertLessThan(abs(cpu.frame.midY - memory.frame.midY), 25)
+        XCTAssertGreaterThan(memory.frame.midX, cpu.frame.midX)
+        XCTAssertGreaterThan(disk.frame.midX, memory.frame.midX)
+        capture("Home compact system gauge rings")
+
+        if wide {
+            // At full iPad size these cards occupy independent columns.
+            // Wiki's unsupported fixture endpoint intentionally makes it
+            // shorter than Tasks or Chats, exposing row-height gaps that a
+            // regular LazyVGrid would insert.
+            let ch = app.buttons["home-module-chats"].firstMatch
+            let ta = app.buttons["home-module-tasks"].firstMatch
+            let wi = app.buttons["home-module-wiki"].firstMatch
+            let no = app.buttons["home-module-notifications"].firstMatch
+            let td = app.buttons["home-module-todos"].firstMatch
+            let fi = app.buttons["home-module-files"].firstMatch
+            reveal(ch)
+            let twoColumns = abs(wi.frame.minX - ch.frame.minX) < 4
+            if twoColumns {
+                XCTAssertGreaterThan(abs(wi.frame.minY - no.frame.minY), 7,
+                                     "Second-row cards should advance by their own column heights.")
+            } else {
+                XCTAssertGreaterThan(max(no.frame.minY, max(td.frame.minY, fi.frame.minY)) -
+                                     min(no.frame.minY, min(td.frame.minY, fi.frame.minY)), 7,
+                                     "Second-row cards should advance by their own column heights.")
+            }
+            XCTAssertGreaterThan(ta.frame.minX, ch.frame.minX)
+            let nextInChatColumn = twoColumns ? wi : no
+            let chatRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-row-chat-"))
+                .allElementsBoundByIndex.filter { abs($0.frame.minX - ch.frame.minX) < 5 && $0.frame.minY >= ch.frame.maxY }
+            let lastChatRowBottom = try XCTUnwrap(chatRows.map { $0.frame.maxY }.max())
+            XCTAssertLessThanOrEqual(nextInChatColumn.frame.minY - lastChatRowBottom, 54,
+                                    "Avoid reserving the tallest neighboring card's height; next card follows with just native insets and spacing.")
+            let columnsBefore = [ch, ta, wi, no, td, fi].map { $0.frame.minX }
+            let refresh = app.buttons["home-refresh"].firstMatch
+            XCTAssertTrue(refresh.isHittable)
+            if !refresh.isEnabled {
+                let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: refresh)
+                XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 12), .completed)
+            }
+            refresh.tap()
+            let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: refresh)
+            XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 15), .completed)
+            for (before, after) in zip(columnsBefore, [ch, ta, wi, no, td, fi].map { $0.frame.minX }) {
+                XCTAssertEqual(before, after, accuracy: 2, "Refresh must not migrate a card to another column.")
+            }
+            capture("Home independent masonry columns")
+        }
+        #endif
+    }
+
+    @MainActor
     func testHomePortraitTabletopRespectsReservedDivision() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires synthetic Duo division geometry.")

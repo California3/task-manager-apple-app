@@ -453,6 +453,46 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.replace_header("Authorization", "Bearer simulator-only")
         return False
 
+    def home_mail_fixture(self):
+        """Home test only: two EWS accounts deliberately share one opaque item ID."""
+        request = urlsplit(self.path)
+        instance, separator, suffix = request.path.partition("/api/mails/")
+        if not separator or not instance.endswith("-000000000260"):
+            return False
+        if self.headers.get("Authorization") != "Bearer simulator-only":
+            self.reply(403, {})
+            return True
+        accounts = [
+            {"id": "home-primary", "name": "Primary fixture mailbox", "email": "primary@example.invalid", "protocol": "ews"},
+            {"id": "home-archive", "name": "Archive fixture mailbox", "email": "archive@example.invalid", "protocol": "ews"},
+        ]
+        rows = {
+            "home-primary": {"id": "shared:opaque", "changekey": "primary-ck", "subject": "Primary fixture digest",
+                             "from_name": "Primary Fixture", "datetime_received": time.time() - 60, "is_read": False},
+            "home-archive": {"id": "shared:opaque", "changekey": "archive-ck", "subject": "Archive fixture digest",
+                             "from_name": "Archive Fixture", "datetime_received": time.time() - 120, "is_read": False},
+        }
+        if self.command == "GET" and suffix == "accounts":
+            self.reply(200, {"accounts": accounts})
+        elif self.command == "GET" and suffix == "rules":
+            self.reply(200, {"rules": []})
+        else:
+            segments = suffix.split("/")
+            account = segments[1] if len(segments) == 3 and segments[0] == "accounts" else None
+            row = rows.get(account)
+            if row and self.command == "GET" and segments[-1] == "messages":
+                self.reply(200, {"messages": [row]})
+            elif row and self.command == "POST" and segments[-1] == "message":
+                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if payload != {"message_id": row["id"], "changekey": row["changekey"]}:
+                    self.reply(422, {"error": "Incorrect account-scoped item identity"})
+                else:
+                    name = "Archive" if account == "home-archive" else "Primary"
+                    self.reply(200, dict(row, body_text=name + " account exact body"))
+            else:
+                self.reply(404, {})
+        return True
+
     def notebook_fixture(self):
         request = urlsplit(self.path)
         if request.path.startswith("/test-") and unquote(request.path).endswith("/plugins/notebook/assets/sample/fixture.png"):
@@ -479,6 +519,10 @@ class Handler(BaseHTTPRequestHandler):
                 "notes": {"sample": {"id":"sample","title":"Fixture Session Note","content":"## First note\nSynthetic content.\n\n![Fixture image](assets/sample/fixture.png)","folder":"work","rev":1}}
             })
             notes = store["notes"]
+            if instance.endswith("-000000000260") and "home-exact-note" not in notes:
+                store["folders"].append({"id": "archive-notes", "name": "Archive notes"})
+                notes["home-exact-note"] = {"id": "home-exact-note", "title": "Home exact notebook note",
+                   "content": "Exact folder note body", "folder": "archive-notes", "rev": 1}
             if self.command == "GET" and suffix == "folders":
                 self.reply(200, {"folders":store["folders"]})
             elif self.command == "GET" and suffix == "notes":
@@ -502,6 +546,8 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def do_GET(self):
+        if self.home_mail_fixture():
+            return
         if self.notebook_fixture():
             return
         if self.executor_lock_route():
@@ -667,6 +713,10 @@ document.querySelector('#write').onclick=async()=>{
                 artifacts.append({"id": "report-art", "title": "Change report", "kind": "html"})
             return self.reply(200, {"artifacts": artifacts})
         if path == ["system", "status"]:
+            if instance.endswith("-000000000260"):
+                return self.reply(200, {"ts": time.time(), "cpu": {"percent": 23.0},
+                    "memory": {"virtual": {"percent": 89.0, "total_gb": 64.0}},
+                    "disk": {"percent": 95.0, "total_gb": 100.0}})
             return self.reply(200, {
                 "ts": time.time(),
                 "cpu": {"percent": 42.5, "cores_logical": 16, "load_1m": 0.62},
@@ -1130,6 +1180,8 @@ document.querySelector('#write').onclick=async()=>{
             pass
 
     def write_chat(self):
+        if self.home_mail_fixture():
+            return
         if self.notebook_fixture():
             return
         if self.executor_lock_route():

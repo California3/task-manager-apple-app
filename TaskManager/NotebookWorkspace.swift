@@ -6,6 +6,7 @@ import UIKit
 struct NotebookWorkspace: View {
     let api: TaskManagerAPI
     var session: Conversation? = nil
+    let homeTarget: HomeNotebookTarget?
     let close: () -> Void
     @Environment(\.workspacePanePalette) private var palette
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -23,6 +24,8 @@ struct NotebookWorkspace: View {
     @State private var folderToDelete: TaskManagerAPI.NotebookFolder?
     @State private var newNote = false
     @State private var listRevision = UUID()
+    @State private var resolvedHomeTarget = false
+    @State private var preservingFolderSelection: FolderScope?
 
     private enum FolderScope: Hashable {
         case all, unfiled, named(String)
@@ -33,12 +36,18 @@ struct NotebookWorkspace: View {
         let id: String?
     }
 
-    init(api: TaskManagerAPI, session: Conversation? = nil, close: @escaping () -> Void) {
+    init(api: TaskManagerAPI, session: Conversation? = nil, homeTarget: HomeNotebookTarget? = nil,
+         close: @escaping () -> Void) {
         self.api = api
         self.session = session
+        self.homeTarget = homeTarget
         self.close = close
-        _selected = State(initialValue: session?.id)
-        _compactColumn = State(initialValue: session == nil ? .sidebar : .detail)
+        let targetID = session?.id ?? homeTarget?.noteID
+        _selected = State(initialValue: targetID)
+        _compactColumn = State(initialValue: targetID == nil ? .sidebar : .detail)
+        if let homeTarget {
+            _folder = State(initialValue: homeTarget.folderID.map(FolderScope.named) ?? .unfiled)
+        }
     }
 
     private var filtered: [TaskManagerAPI.NotebookEntry] {
@@ -162,6 +171,11 @@ struct NotebookWorkspace: View {
             await load()
         }
         .onChange(of: folder) { _, next in
+            if let retained = preservingFolderSelection, next == retained {
+                preservingFolderSelection = nil
+                return
+            }
+            preservingFolderSelection = nil
             if next != nil { compactColumn = .content }
             selected = nil
         }
@@ -224,7 +238,25 @@ struct NotebookWorkspace: View {
             guard !Task.isCancelled, query == q else { return }
             entries = result.0
             folders = result.1
-            if case .named(let id) = folder, !folders.contains(where: { $0.id == id }) { folder = .all }
+            if let target = homeTarget, !resolvedHomeTarget, selected == target.noteID {
+                // The note may have moved since Home fetched its metadata.
+                // Resolve its actual folder from the fresh index, but keep
+                // the original note ID selected even if it is now missing.
+                let existing = entries.first(where: { $0.id == target.noteID })
+                let scope: FolderScope
+                if let existing {
+                    if let id = existing.folder, folders.contains(where: { $0.id == id }) { scope = .named(id) }
+                    else { scope = .unfiled }
+                } else { scope = .all }
+                if folder != scope {
+                    preservingFolderSelection = scope
+                    folder = scope
+                }
+                compactColumn = .detail
+                resolvedHomeTarget = true
+            } else if case .named(let id) = folder, !folders.contains(where: { $0.id == id }) {
+                folder = .all
+            }
             error = nil
         } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
     }
@@ -260,6 +292,14 @@ private struct NotebookDetail: View {
                         if let session {
                             Label(session.displayTitle, systemImage: "bubble.left")
                                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                        } else if let folderID = note.folder, let folder = folders.first(where: { $0.id == folderID }) {
+                            Label(folder.name, systemImage: "folder")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("notebook-detail-folder")
+                        } else if note.folder == nil {
+                            Label("Unfiled", systemImage: "tray")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("notebook-detail-folder")
                         }
                         Text(note.title?.isEmpty == false ? note.title! : "Untitled")
                             .font(.largeTitle.bold()).textSelection(.enabled)

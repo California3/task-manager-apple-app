@@ -13,9 +13,69 @@ enum HomeDestination {
     case notification(WorkspaceNotification)
 }
 
+// Opaque message IDs are scoped to an account, not necessarily globally
+// unique. EWS additionally requires its list response's changekey.
+struct HomeMailTarget: Hashable, Identifiable {
+    let accountID: String
+    let messageID: String
+    let changekey: String?
+    var id: Self { self }
+}
+
+struct HomeNotebookTarget: Hashable, Identifiable {
+    let noteID: String
+    let folderID: String?
+    var id: Self { self }
+}
+
+// A small, finite dashboard doesn't need a lazy row grid. Keep each card in
+// a fixed column by source index so a refresh changing heights never shuffles
+// cards, then advance just that column's next origin. SwiftUI still performs
+// measurement, layout, hit testing and accessibility in source order.
+private struct HomeMasonryLayout: Layout {
+    let columns: Int
+    let spacing: CGFloat
+
+    private func geometry(_ subviews: Subviews, width: CGFloat) -> (width: CGFloat, sizes: [CGSize], y: [CGFloat], height: CGFloat) {
+        let count = max(1, columns)
+        let cellWidth = max(1, (width - CGFloat(count - 1) * spacing) / CGFloat(count))
+        var heights = Array(repeating: CGFloat.zero, count: count)
+        var sizes: [CGSize] = []
+        var positions: [CGFloat] = []
+        for (index, card) in subviews.enumerated() {
+            let column = index % count
+            let size = card.sizeThatFits(ProposedViewSize(width: cellWidth, height: nil))
+            sizes.append(size)
+            positions.append(heights[column])
+            heights[column] += size.height + spacing
+        }
+        return (cellWidth, sizes, positions, max(0, (heights.max() ?? 0) - spacing))
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let count = max(1, columns)
+        let fallback = (subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0) * CGFloat(count)
+            + CGFloat(count - 1) * spacing
+        let width = max(1, proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? fallback)
+        return CGSize(width: width, height: geometry(subviews, width: width).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let grid = geometry(subviews, width: bounds.width)
+        let count = max(1, columns)
+        for (index, card) in subviews.enumerated() {
+            let column = index % count
+            card.place(at: CGPoint(x: bounds.minX + CGFloat(column) * (grid.width + spacing),
+                                     y: bounds.minY + grid.y[index]),
+                       anchor: .topLeading, proposal: ProposedViewSize(width: grid.width, height: grid.sizes[index].height))
+        }
+    }
+}
+
 struct HomeDashboardView: View {
     let api: TaskManagerAPI
     let isVisible: Bool
+    @Binding var usesReadingSurface: Bool
     let open: (HomeDestination) -> Void
     let openSettings: () -> Void
 
@@ -30,6 +90,9 @@ struct HomeDashboardView: View {
     @State private var lastSuccess: Date?
     @State private var partiallyOpen = false
     @State private var horizontalDivision: CGRect?
+    @State private var openedMail: HomeMailTarget?
+    @State private var openedNote: HomeNotebookTarget?
+    @State private var detailShowsMailSettings = false
 
     private enum Section: String, CaseIterable {
         case chats, tasks, wiki, notifications, todos, files, mail, notebook, system
@@ -97,6 +160,8 @@ struct HomeDashboardView: View {
         var icon: String = "circle.fill"
         var progress: Double? = nil
         let destination: HomeDestination
+        var mailTarget: HomeMailTarget? = nil
+        var notebookTarget: HomeNotebookTarget? = nil
     }
 
     private struct Snapshot {
@@ -112,6 +177,24 @@ struct HomeDashboardView: View {
         let title: String
         let value: Double?
         var id: String { title }
+        var measured: Double? { value.flatMap { $0.isFinite && (0...100).contains($0) ? $0 : nil } }
+        var percentage: String {
+            measured.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "Not reported"
+        }
+        var level: String? {
+            guard let measured else { return nil }
+            if measured >= 90 { return "Critical" }
+            if measured >= 80 { return "High" }
+            return nil
+        }
+        var tint: Color {
+            if level == "Critical" { return .red }
+            if level == "High" { return .orange }
+            return .teal
+        }
+        var accessibilitySummary: String {
+            level.map { percentage + ", " + $0 + " usage" } ?? percentage
+        }
     }
 
     // Only aggregate metadata is decoded. Home never loads message bodies,
@@ -125,6 +208,7 @@ struct HomeDashboardView: View {
         struct Message: Decodable {
             let id: String
             let subject: String?
+            let changekey: String?
             let datetimeReceived: Double?
         }
         let messages: [Message]
@@ -221,6 +305,10 @@ struct HomeDashboardView: View {
                     DuoHorizontalDivisionProbe(observesHinge: partiallyOpen) { horizontalDivision = $0 }
                 }
             }
+            .navigationDestination(item: $openedMail) { target in
+                NativeMailView(api: api, showsMailSettings: $detailShowsMailSettings, homeMessage: target)
+                    .background(palette.detail.ignoresSafeArea(.container))
+            }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -235,8 +323,17 @@ struct HomeDashboardView: View {
                 }
             }
         }
-        .task(id: isVisible && scenePhase == .active) {
-            guard isVisible && scenePhase == .active else { return }
+        .fullScreenCover(item: $openedNote) { target in
+            NotebookWorkspace(api: api, homeTarget: target) { openedNote = nil }
+        }
+        .onChange(of: openedMail != nil && !detailShowsMailSettings, initial: true) { _, reading in
+            usesReadingSurface = reading
+        }
+        .onChange(of: openedMail) { _, route in
+            if route == nil { detailShowsMailSettings = false }
+        }
+        .task(id: isVisible && scenePhase == .active && openedMail == nil && openedNote == nil) {
+            guard isVisible && scenePhase == .active && openedMail == nil && openedNote == nil else { return }
             // Lifecycle-bound, read-only polling. Other tabs and background
             // scenes do not keep the dashboard querying the server.
             while !Task.isCancelled {
@@ -257,8 +354,7 @@ struct HomeDashboardView: View {
     }
 
     private func cardGrid(_ sections: [Section], columns: Int) -> some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 14, alignment: .top),
-                                  count: columns), alignment: .leading, spacing: 14) {
+        HomeMasonryLayout(columns: columns, spacing: 14) {
             ForEach(sections, id: \.self) { section in
                 moduleCard(section)
             }
@@ -404,9 +500,7 @@ struct HomeDashboardView: View {
                         .foregroundStyle(.secondary)
                 }
                 if !data.gauges.isEmpty {
-                    ForEach(data.gauges) { metric in
-                        gauge(metric)
-                    }
+                    systemGauges(data.gauges)
                 }
                 if data.rows.isEmpty && data.gauges.isEmpty {
                     Text(section == .notifications ? "No events in the last 12 hours" : "No recent items")
@@ -438,7 +532,11 @@ struct HomeDashboardView: View {
     }
 
     private func activityRow(_ entry: Entry) -> some View {
-        Button { open(entry.destination) } label: {
+        Button {
+            if let mail = entry.mailTarget { openedMail = mail }
+            else if let note = entry.notebookTarget { openedNote = note }
+            else { open(entry.destination) }
+        } label: {
             HStack(alignment: .top, spacing: 9) {
                 Image(systemName: entry.icon)
                     .font(.caption.weight(.semibold))
@@ -480,24 +578,92 @@ struct HomeDashboardView: View {
         .accessibilityIdentifier("home-row-" + entry.id)
     }
 
-    @ViewBuilder private func gauge(_ metric: GaugeValue) -> some View {
-        if let value = metric.value, value.isFinite {
-            Gauge(value: min(100, max(0, value)), in: 0...100) {
-                Text(metric.title).font(.caption)
-            } currentValueLabel: {
-                Text(value.formatted(.number.precision(.fractionLength(0))) + "%")
-                    .font(.caption.monospacedDigit())
-            }
-            .gaugeStyle(.linearCapacity)
-            .tint(value >= 90 ? .orange : .teal)
+    @ViewBuilder private func systemGauges(_ metrics: [GaugeValue]) -> some View {
+        if typeSize.isAccessibilitySize {
+            VStack(spacing: 10) { ForEach(metrics) { compactGauge($0) } }
         } else {
-            LabeledContent(metric.title, value: "Not reported")
-                .font(.caption)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(metrics) { metric in
+                        gaugeRing(metric).fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                VStack(spacing: 10) {
+                    ForEach(metrics) { compactGauge($0) }
+                }
+            }
         }
     }
 
+    private func gaugeRing(_ metric: GaugeValue) -> some View {
+        VStack(spacing: 5) {
+            if let value = metric.measured {
+                Gauge(value: value, in: 0...100) {
+                    Text(metric.title)
+                } currentValueLabel: {
+                    Text(metric.percentage)
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                }
+                .gaugeStyle(.accessoryCircularCapacity)
+                .tint(metric.tint)
+                .frame(width: 62, height: 62)
+                .accessibilityHidden(true)
+            } else {
+                ZStack {
+                    Circle().strokeBorder(.secondary.opacity(0.20), lineWidth: 5)
+                        .padding(6)
+                    Text("—").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                .frame(width: 62, height: 62)
+            }
+            Text(metric.title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+            if let level = metric.level {
+                HStack(spacing: 3) {
+                    Image(systemName: level == "Critical" ? "exclamationmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(metric.tint)
+                    Text(level).foregroundStyle(.secondary)
+                }
+                .font(.caption2)
+            }
+            if metric.measured == nil {
+                Text("N/A").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        .frame(minWidth: 65)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(metric.title)
+        .accessibilityValue(metric.accessibilitySummary)
+        .accessibilityIdentifier("home-system-" + metric.title.lowercased())
+    }
+
+    private func compactGauge(_ metric: GaugeValue) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(metric.title).font(.subheadline.weight(.medium))
+                Spacer(minLength: 6)
+                Text(metric.percentage).font(.subheadline.monospacedDigit())
+            }
+            if let value = metric.measured {
+                ProgressView(value: value, total: 100)
+                    .tint(metric.tint)
+                if let level = metric.level {
+                    Label(level + " usage", systemImage: level == "Critical" ? "exclamationmark.circle" : "exclamationmark.triangle")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(metric.title)
+        .accessibilityValue(metric.accessibilitySummary)
+        .accessibilityIdentifier("home-system-" + metric.title.lowercased())
+    }
+
     @MainActor private func refresh(force: Bool) async {
-        guard !running, isVisible, scenePhase == .active, !Task.isCancelled else { return }
+        guard !running, isVisible, scenePhase == .active, openedMail == nil, openedNote == nil, !Task.isCancelled else { return }
         running = true
         defer { running = false }
 
@@ -629,9 +795,10 @@ struct HomeDashboardView: View {
             if let page: MailIndex = try? await api.request(["api", "mails", "accounts", account.id, "messages"],
                                                              query: [.init(name: "limit", value: "100")]) {
                 success += 1
-                entries += page.messages.map { message in
+                entries += page.messages.filter { !$0.id.isEmpty }.map { message in
                     Entry(id: "mail-" + account.id + ":" + message.id, title: message.subject.flatMap { $0.isEmpty ? nil : $0 } ?? "No subject",
-                          detail: "Received", date: date(message.datetimeReceived), icon: "envelope", destination: .module(.mails))
+                          detail: "Received", date: date(message.datetimeReceived), icon: "envelope", destination: .module(.mails),
+                          mailTarget: .init(accountID: account.id, messageID: message.id, changekey: message.changekey))
                 }
             }
         }
@@ -643,11 +810,11 @@ struct HomeDashboardView: View {
     private func notebookSnapshot() async throws -> Snapshot {
         // Direct-only when the existing Notebook API is not available via the
         // CloudKit bridge allow-list; do not fall back to a different server.
-        let notes = try await api.notebookEntries(query: "").sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
+        let notes = try await api.notebookEntries(query: "").filter { !$0.id.isEmpty }.sorted { ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0) }
         return Snapshot(detail: "\(notes.count) notes · recent edits", rows: notes.prefix(3).map {
             Entry(id: "note-" + $0.id, title: $0.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled",
                   detail: "Updated", date: date($0.updatedAt), icon: "note.text",
-                  destination: .module(.notebook))
+                  destination: .module(.notebook), notebookTarget: .init(noteID: $0.id, folderID: $0.folder))
         })
     }
 

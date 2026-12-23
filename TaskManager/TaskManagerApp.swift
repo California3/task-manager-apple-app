@@ -86,6 +86,7 @@ private struct AppWindow: View {
 
     @State private var viewportSize: CGSize = .zero
     @State private var selectedTab: WorkspaceTab = .chats
+    @State private var homeUsesReadingSurface = false
     @State private var chatsUsesGroupedSurface = false
     @State private var wikiUsesGroupedSurface = false
     @State private var moreUsesReadingSurface = false
@@ -124,7 +125,7 @@ private struct AppWindow: View {
                             if usesSideTabs || wideViewport {
                                 // One surface underneath the whole window and
                                 // the glass rail, not a separately painted strip.
-                                let grouped = selectedTab == .home || selectedTab == .tasks ||
+                                let grouped = (selectedTab == .home && !homeUsesReadingSurface) || selectedTab == .tasks ||
                                     (selectedTab == .chats && chatsUsesGroupedSurface) ||
                                     (selectedTab == .wiki && wikiUsesGroupedSurface) ||
                                     (selectedTab == .more && !moreUsesReadingSurface)
@@ -431,7 +432,7 @@ private struct AppWindow: View {
         switch tab {
         case .home:
             HomeDashboardView(api: api, isVisible: selectedTab == .home && !showingSettings,
-                              open: { openHomeDestination($0, api: api) },
+                              usesReadingSurface: $homeUsesReadingSurface, open: { openHomeDestination($0, api: api) },
                               openSettings: { showingSettings = true })
         case .chats:
             ConversationsView(
