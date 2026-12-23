@@ -526,6 +526,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_CLOUD_PROFILES"] = "1"
         app.launchEnvironment["TM_UI_BRIDGE_FIXTURE"] = "1"
+        app.launchEnvironment["TM_UI_BRIDGE_METRICS_FIXTURE"] = "1"
         XCUIDevice.shared.orientation = .portrait
         app.launch()
         let sync = app.switches["server-icloud-sync"]
@@ -543,7 +544,10 @@ final class WorkspaceFlowTests: XCTestCase {
         let fallback = app.switches["server-bridge-fallback"]
         for _ in 0..<8 where !fallback.isHittable { app.swipeUp() }
         XCTAssertTrue(fallback.waitForExistence(timeout: 12), app.debugDescription)
-        XCTAssertTrue(app.staticTexts["Mac Bridge QA Fixture"].waitForExistence(timeout: 20), app.debugDescription)
+        let fixtureHost = app.staticTexts["Mac Bridge QA Fixture"]
+        // The diagnostics row can push the host below the visible viewport.
+        for _ in 0..<5 where !fixtureHost.isHittable { app.swipeUp() }
+        XCTAssertTrue(fixtureHost.waitForExistence(timeout: 20), app.debugDescription)
         let availability = app.descendants(matching: .any)["server-bridge-availability"].firstMatch
         XCTAssertTrue(availability.exists)
         XCTAssertLessThan(availability.frame.height, 100, "Bridge status must remain a compact row")
@@ -555,6 +559,19 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertEqual(fallback.value as? String, "1")
         capture("iCloud Bridge availability and fallback")
+        let diagnostics = app.descendants(matching: .any)["server-bridge-diagnostics"].firstMatch
+        for _ in 0..<5 where !diagnostics.isHittable { app.swipeDown() }
+        XCTAssertTrue(diagnostics.waitForExistence(timeout: 10))
+        diagnostics.tap()
+        XCTAssertTrue(app.navigationBars["Bridge Diagnostics"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Memory hits"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Disk hits"].exists)
+        capture("Bridge local cache and transfer diagnostics")
+        app.navigationBars["Bridge Diagnostics"].buttons.firstMatch.tap()
+        XCTAssertTrue(app.navigationBars["Connect to Server"].waitForExistence(timeout: 10))
+        for _ in 0..<5 where !fallback.isHittable { app.swipeUp() }
+        for _ in 0..<5 where !fallback.isHittable { app.swipeDown() }
+        XCTAssertTrue(fallback.waitForExistence(timeout: 8))
         fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
         waitForValue("0", in: fallback)
         // Switching to another address must not retain this Bridge grant.

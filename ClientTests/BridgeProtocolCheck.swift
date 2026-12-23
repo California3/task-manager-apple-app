@@ -77,6 +77,35 @@ import Foundation
         let changedSelection = scheduler.take(ready: [servers[8]], active: [slow])
         precondition(changedSelection == [servers[8]])
         print("PASS bounded multi-server scheduling without starvation or overlapping route jobs")
+        let active = (0..<14).map { "session-\($0)" }
+        let replying = Set(active.prefix(5))
+        var feed = BridgeActiveFeedSchedule()
+        var seen = Set<String>()
+        for cycle in 0..<5 {
+            let chosen = feed.choose(viewed: [active[0]: now], active: active,
+                now: now.addingTimeInterval(Double(cycle * 4)), replying: replying, capacity: 5)
+            precondition(chosen.first == active[0] && chosen.count == 5)
+            precondition(!Set(chosen.dropFirst()).isDisjoint(with: replying))
+            seen.formUnion(chosen)
+        }
+        precondition(seen == Set(active), "14 active sessions must rotate without starvation")
+        let rosterData = Data(#"{"sessions":[{"id":"reply","replying":true},{"id":"background","running_bg_tasks":2},{"id":"locked","running":true,"locked":true}]}"#.utf8)
+        let roster = BridgeReadCachePolicy.activeRosterDetails(rosterData)
+        precondition(roster?.ids == ["reply", "background"] && roster?.replying == ["reply"])
+        var budget = BridgeActiveLoadBudget()
+        precondition(budget.allowed(busy: true) == 3)
+        budget.observe(elapsed: 2, failed: false, busy: false)
+        precondition(budget.capacity == 6)
+        for _ in 0..<5 { budget.observe(elapsed: 20, failed: true, busy: true) }
+        precondition(budget.capacity == 3)
+        var retry = BridgeRetrySchedule()
+        retry.record(success: false, now: now, interval: 60)
+        precondition(!retry.due(at: now.addingTimeInterval(59)))
+        retry.record(success: false, now: now, interval: 60)
+        precondition(retry.due(at: now.addingTimeInterval(120)))
+        retry.record(success: true, now: now, interval: 60)
+        precondition(retry.due(at: now.addingTimeInterval(60)))
+        print("PASS active priority, fair rotation, load adaptation and retry cooldown")
         print("Bridge protocol checks passed")
     }
 }

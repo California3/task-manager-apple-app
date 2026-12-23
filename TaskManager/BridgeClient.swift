@@ -31,6 +31,10 @@ protocol BridgeClientTransport: Sendable {
     func warmRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                   collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry?
     func prefetch(route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async
+    func prefetchedEntries(route: BridgeRouteIdentity, reads: [BridgeNativeRead]) async -> [BridgeReadSnapshot.Entry]
+    func transferStats() async -> (bytes: Int, records: Int, reused: Int)?
+    func seedCachedEntry(route: BridgeRouteIdentity, entry: BridgeReadSnapshot.Entry) async
+    func clearPresentation(route: BridgeRouteIdentity) async
     func prepare(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload) async throws -> BridgePendingHandle
     func submit(_ handle: BridgePendingHandle) async throws
     func awaitResult(_ handle: BridgePendingHandle, wait: TimeInterval) async throws -> BridgeReplyEnvelope
@@ -40,6 +44,10 @@ protocol BridgeClientTransport: Sendable {
 }
 
 extension BridgeClientTransport {
+    func clearPresentation(route: BridgeRouteIdentity) async {}
+    func seedCachedEntry(route: BridgeRouteIdentity, entry: BridgeReadSnapshot.Entry) async {}
+    func transferStats() async -> (bytes: Int, records: Int, reused: Int)? { nil }
+    func prefetchedEntries(route: BridgeRouteIdentity, reads: [BridgeNativeRead]) async -> [BridgeReadSnapshot.Entry] { [] }
     func prefetch(route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async {}
     func activeRead(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload,
                     collectedAfter: Date) async throws -> BridgeReadSnapshot.Entry? { nil }
@@ -60,6 +68,8 @@ actor BridgeClient: BridgeClientTransport {
     private var activeFeeds: [BridgeRouteIdentity: (at: Date, feeds: [ActiveHostFeed])] = [:]
     private var fetchingActive: [BridgeRouteIdentity: Task<[ActiveHostFeed], Error>] = [:]
     private var layered: [BridgeRouteIdentity: [Data: (entry: BridgeReadSnapshot.Entry, checked: Date)]] = [:]
+    private var cacheEpoch: [BridgeRouteIdentity: UUID] = [:]
+    private var diskBaseline: [BridgeRouteIdentity: [Data: BridgeReadSnapshot.Entry]] = [:]
     private var prefetching: [BridgeRouteIdentity: (id: UUID, task: Task<Void, Never>)] = [:]
     private var viewedHints: [BridgeRouteIdentity: [String: Date]] = [:]
 
@@ -102,24 +112,65 @@ actor BridgeClient: BridgeClientTransport {
         if prefetching[route]?.id == id { prefetching[route] = nil }
     }
 
+    func clearPresentation(route: BridgeRouteIdentity) async {
+        cacheEpoch[route] = UUID()
+        prefetching[route]?.task.cancel()
+        prefetching[route] = nil
+        fetchingActive[route]?.cancel()
+        fetchingActive[route] = nil
+        activeFeeds[route] = nil
+        diskBaseline[route] = nil
+        layered[route] = nil
+        viewedHints[route] = nil
+    }
+
+    func seedCachedEntry(route: BridgeRouteIdentity, entry: BridgeReadSnapshot.Entry) async {
+        guard entry.data.count <= 8 * 1024 * 1024,
+              layered[route]?[entry.key] == nil else { return }
+        diskBaseline[route, default: [:]][entry.key] = entry
+        while let values = diskBaseline[route], values.count > 144 ||
+                    values.values.reduce(0, { $0 + $1.data.count }) > 32 * 1024 * 1024 {
+            guard let oldest = values.min(by: { $0.value.collected < $1.value.collected })?.key else { break }
+            diskBaseline[route]?[oldest] = nil
+        }
+    }
+
+    func transferStats() async -> (bytes: Int, records: Int, reused: Int)? {
+        let stats = await store.layeredTransferStats()
+        return (stats.bytesRead, stats.recordsRead, stats.chunksReused)
+    }
+
+    func prefetchedEntries(route: BridgeRouteIdentity, reads: [BridgeNativeRead]) async -> [BridgeReadSnapshot.Entry] {
+        reads.compactMap { read in
+            guard let key = try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
+                  let value = layered[route]?[key],
+                  Date().timeIntervalSince(value.entry.collected) <= BridgeReadCachePolicy.snapshotAge(read) else { return nil }
+            return value.entry
+        }
+    }
+
     private func fetchLayered(_ route: BridgeRouteIdentity, reads: [BridgeNativeRead], collectedAfter: Date) async {
+        let epoch = cacheEpoch[route]
         guard let material = snapshotCredential,
-              let hosts = try? await availability(for: route) else { return }
+              let hosts = try? await availability(for: route), cacheEpoch[route] == epoch else { return }
         for host in hosts.filter({ $0.available(at: Date(), for: .nativeRead) }).sorted(by: { $0.lastSeen > $1.lastSeen }).prefix(2) {
             guard let key = try? BridgeSharedKeychain.bridgeKey(host.bridgeID) else { continue }
             for offset in stride(from: 0, to: reads.count, by: 32) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, cacheEpoch[route] == epoch else { return }
                 let batch = Array(reads[offset..<min(reads.count, offset + 32)])
                 guard let entries = try? await store.layeredReads(route: route, bridgeID: host.bridgeID, reads: batch,
-                    material: material, key: key) else { continue }
+                    material: material, key: key, cached: (diskBaseline[route] ?? [:]).merging(
+                        layered[route]?.mapValues(\.entry) ?? [:], uniquingKeysWith: { _, newer in newer })) else { continue }
+                guard !Task.isCancelled, cacheEpoch[route] == epoch else { return }
                 for entry in entries where entry.collected >= collectedAfter {
                     if let old = layered[route]?[entry.key], old.entry.collected > entry.collected { continue }
                     layered[route, default: [:]][entry.key] = (entry, Date())
+                    diskBaseline[route]?[entry.key] = nil
                 }
                 // Cache bounded by both count and bytes; prune before
                 // starting another batch. Never keep an offline chat DB.
                 while let entries = layered[route], entries.count > 144 ||
-                      entries.values.reduce(0, { $0 + $1.entry.data.count }) > 16 * 1024 * 1024 {
+                      entries.values.reduce(0, { $0 + $1.entry.data.count }) > 32 * 1024 * 1024 {
                     guard let oldest = entries.min(by: { $0.value.entry.collected < $1.value.entry.collected })?.key else { break }
                     layered[route]?[oldest] = nil
                 }
@@ -136,18 +187,11 @@ actor BridgeClient: BridgeClientTransport {
             return value.entry
         }
         let interval: TimeInterval = read.resource == .messages || read.resource == .session ? 5 : BridgeReadCachePolicy.listInterval(read)
-        if let entry = cached() {
-            if let value = layered[route]?[key], Date().timeIntervalSince(value.checked) >= interval,
-               prefetching[route] == nil {
-                let id = UUID()
-                let task = Task {
-                    await self.fetchLayered(route, reads: [read], collectedAfter: collectedAfter)
-                    if self.prefetching[route]?.id == id { self.prefetching[route] = nil }
-                }
-                prefetching[route] = (id, task)
-            }
-            return entry
-        }
+        // Coordinator already returns presentation cache instantly. A
+        // background refresh must await the manifest rather than return the
+        // previous entry and defer the change to an extra polling cycle.
+        if let entry = cached(), let value = layered[route]?[key],
+           Date().timeIntervalSince(value.checked) < interval { return entry }
         // First click during the roster prefetch shares that fetch. Cached
         // snapshots are display-only and checked again by the coordinator.
         if let prior = prefetching[route] { await prior.task.value }

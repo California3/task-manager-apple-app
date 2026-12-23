@@ -80,7 +80,11 @@ struct BridgeAPIRunner {
                 let result = try await client.resourceResponse(call.segments, query: call.query,
                     method: call.method, body: call.body, contentType: nil, headers: [:], rawText: call.rawText)
                 code = result.status
-                let oversized = result.data.count > 350 * 1024
+                // Only typed presentation/native reads may use the existing
+                // encrypted asset transport for a bounded large response.
+                // Mutation receipts and all other operations keep their cap.
+                let limit = request.operation == .nativeRead ? BridgeLayeredSnapshot.maximumLogicalBytes : 350 * 1024
+                let oversized = result.data.count > limit
                 if oversized {
                     state = request.operation.isMutation ? .uncertain : .failed
                 } else if (200..<300).contains(result.status) {
@@ -105,4 +109,44 @@ struct BridgeAPIRunner {
         return .init(requestID: request.requestID, route: request.route, bridgeID: request.bridgeID,
                      state: state, httpStatus: code, response: response, completed: Date())
     }
+
+    /// Keep the existing claim/receipt protocol. A large, successful typed GET
+    /// can carry an authenticated asset receipt instead of overflowing the
+    /// inline envelope. No write/command operation takes this path.
+    static func complete(_ reply: BridgeReplyEnvelope, request: BridgeRequestEnvelope,
+                         store: BridgeCloudStore, key: SymmetricKey,
+                         authorized: @MainActor @Sendable () -> Bool) async throws -> BridgeReplyEnvelope {
+        guard await authorized(), reply.requestID == request.requestID, reply.route == request.route,
+              reply.bridgeID == request.bridgeID else { throw BridgeCloudError.invalidTransition }
+        guard request.operation == .nativeRead, reply.state == .succeeded,
+              let data = reply.response, data.count > 350 * 1024 else {
+            try await store.complete(reply, key: key)
+            return reply
+        }
+        guard data.count <= BridgeLayeredSnapshot.maximumLogicalBytes, reply.attachment == nil,
+              let read = request.payload.nativeRead, read.validated else { throw BridgeCloudError.payloadTooLarge }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("TMBridge-read-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let plain = folder.appendingPathComponent("response")
+        let sealed = folder.appendingPathComponent("ciphertext")
+        do {
+            try data.write(to: plain, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: plain.path)
+            let receipt = try BridgeFileCipher.encrypt(source: plain, target: sealed, key: key, binding: reply.binding)
+            try FileManager.default.removeItem(at: plain)
+            try Task.checkCancellation()
+            guard await authorized() else { throw BridgeCloudError.invalidTransition }
+            let large = BridgeReplyEnvelope(requestID: reply.requestID, route: reply.route, bridgeID: reply.bridgeID,
+                state: .succeeded, httpStatus: reply.httpStatus, response: nil, completed: Date(), attachment: receipt)
+            try await store.complete(large, key: key, sealedAsset: sealed)
+            return large
+        } catch {
+            // If asset submission was uncertain never issue a second
+            // completion; the original claimed request is recovered as before.
+            throw error
+        }
+    }
+
 }

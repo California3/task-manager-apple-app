@@ -9,6 +9,8 @@ struct ServerSettings: View {
     let initialError: String?
     let profileSync: ServerProfileSync
     var activeMode: () async -> String? = { nil }
+    var activeMetrics: () async -> BridgeClientMetrics? = { nil }
+    var clearLocalCache: () async -> Void = {}
     let onConnect: (TaskManagerAPI, ServerRoute) -> Void
     let onDemo: () -> Void
 
@@ -53,6 +55,7 @@ struct ServerSettings: View {
     @State private var error: String?
     @State private var bridgeCandidates: [BridgeAvailability] = []
     @State private var displayedMode: String? = nil
+    @State private var supportsDiagnostics = false
     @State private var bridgeLoading = false
     @State private var bridgeLookupFailed = false
     @State private var bridgeRefreshRevision = 0
@@ -103,6 +106,32 @@ struct ServerSettings: View {
         return bridgeOnline(profile)
     }
 
+    private var diagnosticsFixture: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        ProcessInfo.processInfo.environment["TM_UI_BRIDGE_METRICS_FIXTURE"] == "1"
+        #else
+        false
+        #endif
+    }
+
+    @MainActor private func diagnosticMetrics() async -> BridgeClientMetrics? {
+        if diagnosticsFixture {
+            var fixture = BridgeClientMetrics()
+            fixture.memoryHits = 17; fixture.diskHits = 4
+            fixture.cloudHits = 3; fixture.cloudReads = 3; fixture.cloudRecords = 9
+            fixture.cloudBytes = 24000; fixture.reusedChunks = 12
+            fixture.lastFetchMS = 480; fixture.lastCacheAgeSeconds = 2
+            fixture.lastUpdated = Date(); fixture.diskEntries = 5; fixture.diskBytes = 89000
+            return fixture
+        }
+        return await activeMetrics()
+    }
+
+    @MainActor private func diagnosticMode() async -> String? {
+        if diagnosticsFixture { return "bridged" }
+        return await activeMode()
+    }
+
     @ViewBuilder
     private var bridgeSection: some View {
         if let profile = selectedBridgeProfile {
@@ -128,6 +157,16 @@ struct ServerSettings: View {
                 if profile.address == currentAddress, let displayedMode {
                     LabeledContent("Connection", value: displayedMode.capitalized)
                         .accessibilityIdentifier("server-bridge-mode")
+                }
+                if (profile.address == currentAddress || diagnosticsFixture), supportsDiagnostics {
+                    NavigationLink {
+                        MobileBridgeDiagnosticsView(metrics: { await diagnosticMetrics() },
+                                                    mode: { await diagnosticMode() },
+                                                    clearCache: clearLocalCache)
+                    } label: {
+                        Label("Bridge Diagnostics", systemImage: "waveform.path.ecg")
+                    }
+                    .accessibilityIdentifier("server-bridge-diagnostics")
                 }
                 Toggle("Automatic Bridge fallback", isOn: Binding(
                     get: { _ = fallbackRevision; return BridgeMobileConnection.fallbackEnabled(for: profile) },
@@ -176,6 +215,7 @@ struct ServerSettings: View {
     @MainActor private func monitorBridge() async {
         while !Task.isCancelled {
             displayedMode = await activeMode()
+            supportsDiagnostics = await diagnosticMetrics() != nil
             if let selectedBridgeProfile {
                 bridgePending = await BridgeMobileConnection.pending(for: selectedBridgeProfile, sync: profileSync)
             } else { bridgePending = [] }
@@ -507,9 +547,6 @@ struct ServerSettings: View {
                 }
             }
             .interactiveDismissDisabled(testing)
-            .onDisappear {
-                if provisionalTailnet && !submitted { Task { await tailnet.disconnect() } }
-            }
             .onChange(of: credentialProfile?.credentialScope) { _, scope in
                 if scope != loadedPrivilegeScope { loadPrivileges() }
             }
@@ -532,15 +569,20 @@ struct ServerSettings: View {
                 bridgeLookupFailed = false
                 await monitorBridge()
             }
-            .onAppear {
-                profileSync.refresh()
-                selectedCloudProfile = nil
-                address = currentAddress
-                loadCredential(for: currentAddress)
-                loadRoute(for: currentAddress, legacyDefault: true)
-                loadPrivileges()
-                if error == nil { error = initialError }
-            }
+        }
+        // A pushed diagnostics page is not an exit from the server editor.
+        // Scope setup and provisional transport teardown to the entire stack.
+        .onAppear {
+            profileSync.refresh()
+            selectedCloudProfile = nil
+            address = currentAddress
+            loadCredential(for: currentAddress)
+            loadRoute(for: currentAddress, legacyDefault: true)
+            loadPrivileges()
+            if error == nil { error = initialError }
+        }
+        .onDisappear {
+            if provisionalTailnet && !submitted { Task { await tailnet.disconnect() } }
         }
     }
 
@@ -758,6 +800,98 @@ struct ServerSettings: View {
             onConnect(prepared, selected)
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+
+/// An explicit diagnostics destination, keeping the Connect form compact.
+/// No raw logs, identities, content or credentials enter this view.
+private struct MobileBridgeDiagnosticsView: View {
+    let metrics: () async -> BridgeClientMetrics?
+    let mode: () async -> String?
+    let clearCache: () async -> Void
+    @Environment(\.scenePhase) private var phase
+    @State private var value: BridgeClientMetrics?
+    @State private var currentMode = ""
+    @State private var confirmsClear = false
+    @State private var clearing = false
+
+    private func count(_ value: Int) -> String { value.formatted(.number) }
+    private func bytes(_ value: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(max(0, value)), countStyle: .file) }
+    private func duration(_ ms: Double?) -> String {
+        guard let ms else { return "—" }
+        return ms < 1000 ? "\(Int(ms.rounded())) ms" : String(format: "%.2f s", ms / 1000)
+    }
+    private func age(_ seconds: Double?) -> String {
+        guard let seconds else { return "—" }
+        let interval = max(0, seconds)
+        return interval < 60 ? "\(Int(interval.rounded())) s" : "\(Int(interval / 60)) min"
+    }
+    var body: some View {
+        Form {
+            if let value {
+                Section {
+                    LabeledContent("Connection", value: currentMode.capitalized)
+                    LabeledContent("Collected since", value: value.startedAt.formatted(date: .omitted, time: .shortened))
+                    LabeledContent("Latest cache age", value: age(value.lastCacheAgeSeconds))
+                    if let updated = value.lastUpdated {
+                        LabeledContent("Last update", value: updated.formatted(date: .omitted, time: .standard))
+                    }
+                } header: { Text("Status") }
+                Section {
+                    LabeledContent("Memory hits", value: count(value.memoryHits))
+                    LabeledContent("Disk hits", value: count(value.diskHits))
+                    LabeledContent("iCloud hits", value: count(value.cloudHits))
+                    LabeledContent("Cache misses", value: count(value.cacheMisses))
+                    LabeledContent("Queued reads", value: count(value.queuedReads))
+                } header: { Text("Cache") } footer: {
+                    Text("Counts reflect this connection. Hits may be satisfied by local data or a verified iCloud snapshot; queued reads are the slower live-request fallback.")
+                }
+                Section {
+                    LabeledContent("iCloud reads", value: count(value.cloudReads))
+                    LabeledContent("Downloaded ciphertext", value: bytes(value.cloudBytes))
+                    LabeledContent("Cloud records read", value: count(value.cloudRecords))
+                    LabeledContent("Reused data blocks", value: count(value.reusedChunks))
+                    LabeledContent("Last fetch", value: duration(value.lastFetchMS))
+                    LabeledContent("Read errors", value: count(value.readErrors))
+                } header: { Text("Sync") } footer: {
+                    Text("Ciphertext bytes measure encrypted record payloads, not CloudKit transport overhead. An unavailable or unchanged snapshot is not a message send.")
+                }
+                Section {
+                    LabeledContent("Local cached entries", value: count(value.diskEntries))
+                    LabeledContent("Local cache size", value: bytes(value.diskBytes))
+                    Button("Clear Local Bridge Cache", systemImage: "trash", role: .destructive) {
+                        confirmsClear = true
+                    }.disabled(clearing)
+                } header: { Text("On-device cache") } footer: {
+                    Text("Clears only the encrypted presentation cache on this device. Server data, saved servers, iCloud Bridge snapshots and pending writes remain unchanged.")
+                }
+            } else {
+                ContentUnavailableView("No active Bridge connection", systemImage: "icloud.slash",
+                                       description: Text("Connect to a synced server to see read-path statistics."))
+            }
+        }
+        .navigationTitle("Bridge Diagnostics")
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                value = await metrics()
+                currentMode = await mode() ?? "offline"
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+        .confirmationDialog("Clear the local presentation cache?", isPresented: $confirmsClear) {
+            Button("Clear Local Cache", role: .destructive) {
+                clearing = true
+                Task {
+                    await clearCache()
+                    value = await metrics()
+                    clearing = false
+                }
+            }
+            Button("Cancel", role: .cancel) {}
         }
     }
 }

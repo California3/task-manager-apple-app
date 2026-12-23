@@ -255,6 +255,28 @@ extension Notification.Name {
     static let bridgeReadCacheUpdated = Notification.Name("TaskManager.bridgeReadCacheUpdated")
 }
 
+/// Read-only, session-scoped metrics. Counters and timing only, with no
+/// credentials, server addresses, message bodies or session identifiers.
+struct BridgeClientMetrics: Sendable {
+    var memoryHits = 0
+    var diskHits = 0
+    var cloudHits = 0
+    var queuedReads = 0
+    var cacheMisses = 0
+    var cloudReads = 0
+    var cloudBytes = 0
+    var cloudRecords = 0
+    var reusedChunks = 0
+    var readErrors = 0
+    var lastFetchMS: Double? = nil
+    var lastCacheAgeSeconds: Double? = nil
+    var lastUpdated: Date? = nil
+    var diskEntries = 0
+    var diskBytes = 0
+    let startedAt = Date()
+    static let empty = BridgeClientMetrics()
+}
+
 struct TaskManagerAPI {
     struct ResourceCall {
         let segments: [String]
@@ -282,6 +304,8 @@ struct TaskManagerAPI {
     typealias ResourceResult = (status: Int, data: Data, headers: [String: String])
     private var resourceRouter: ((ResourceCall) async throws -> ResourceResult)? = nil
     private var routeMode: (() async -> String)? = nil
+    private var bridgeMetricsProvider: (() async -> BridgeClientMetrics)? = nil
+    private var bridgeCacheClearer: (() async -> Void)? = nil
     private(set) var bridgeCacheID: UUID? = nil
     private var normalRouteProbe: (() async -> Bool)? = nil
     private var normalRouteResolver: (() async -> TaskManagerAPI?)? = nil
@@ -296,11 +320,15 @@ struct TaskManagerAPI {
                             probeNormalRoute: (() async -> Bool)? = nil,
                             deferred: Bool = false,
                             resolveNormalRoute: (() async -> TaskManagerAPI?)? = nil,
-                            cacheID: UUID? = nil) -> Self {
+                            cacheID: UUID? = nil,
+                            bridgeMetrics: (() async -> BridgeClientMetrics)? = nil,
+                            clearBridgeCache: (() async -> Void)? = nil) -> Self {
         var copy = self
         copy.resourceRouter = router
         copy.routeMode = mode
         copy.bridgeCacheID = cacheID
+        copy.bridgeMetricsProvider = bridgeMetrics
+        copy.bridgeCacheClearer = clearBridgeCache
         copy.downloadRouter = download
         copy.normalRouteProbe = probeNormalRoute
         copy.hasDeferredNormalRoute = deferred
@@ -316,6 +344,8 @@ struct TaskManagerAPI {
 
     var hasResourceRouter: Bool { resourceRouter != nil }
     func currentRouteMode() async -> String { await routeMode?() ?? "connected" }
+    func bridgeMetrics() async -> BridgeClientMetrics? { await bridgeMetricsProvider?() }
+    func clearLocalBridgeCache() async { await bridgeCacheClearer?() }
     func normalRouteAvailable() async -> Bool {
         // A deferred value has no authenticated raw/web transport. The root
         // replaces it with materializedNormalRoute() before opening WebViews.
@@ -328,6 +358,8 @@ struct TaskManagerAPI {
         result.resourceRouter = resourceRouter
         result.routeMode = routeMode
         result.bridgeCacheID = bridgeCacheID
+        result.bridgeMetricsProvider = bridgeMetricsProvider
+        result.bridgeCacheClearer = bridgeCacheClearer
         result.downloadRouter = downloadRouter
         result.normalRouteProbe = normalRouteProbe
         result.normalRouteResolver = nil

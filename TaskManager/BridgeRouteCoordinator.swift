@@ -1,6 +1,9 @@
 import Foundation
 import CloudKit
 import Network
+import CryptoKit
+import Security
+import OSLog
 
 enum BridgeRoutingError: LocalizedError {
     case unsupported, accountChanged, unavailable
@@ -136,6 +139,164 @@ enum BridgeFailureClassifier {
     }
 }
 
+/// Device-only encrypted presentation cache. Filenames and AES-GCM AAD
+/// are HMACs of account, actual credential material, route and exact read key.
+/// No payload, token, account or session identifier is stored in plaintext.
+struct BridgePresentationDisk {
+    private struct Stored: Codable {
+        let collected: Date
+        let data: Data
+        let partial: Bool
+    }
+    private let directory: URL
+    private let secret: SymmetricKey
+    private let namespace: String
+    private let fm = FileManager.default
+    private static let maxBytes = 64 * 1024 * 1024
+    private static let maxEntry = 8 * 1024 * 1024
+    private static let maxAge: TimeInterval = 540
+
+    init?(identity: String, route: BridgeRouteIdentity, credential: Data?,
+          root: URL? = nil, testKey: Data? = nil) {
+        guard let credential, !credential.isEmpty,
+              let key = testKey ?? Self.deviceKey(),
+              let base = root ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        secret = SymmetricKey(data: key)
+        var input = Data("TM-bridge-local-cache-v1".utf8)
+        input.append(Data(identity.utf8))
+        input.append(0)
+        input.append(Data(route.serverID.uuidString.utf8))
+        input.append(Data(route.credentialScope.utf8))
+        input.append(credential)
+        namespace = Self.hex(HMAC<SHA256>.authenticationCode(for: input, using: secret))
+        directory = base.appendingPathComponent("TaskManagerBridgePresentation-v1", isDirectory: true)
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+    }
+
+    private static func deviceKey() -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "TaskManager.BridgePresentation.v1",
+            kSecAttrAccount as String: "device-local",
+            kSecAttrSynchronizable as String: false,
+            kSecUseDataProtectionKeychain as String: true
+        ]
+        func load() -> Data? {
+            var lookup = query
+            lookup[kSecReturnData as String] = true
+            lookup[kSecMatchLimit as String] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(lookup as CFDictionary, &result) == errSecSuccess,
+                  let bytes = result as? Data, bytes.count == 32 else { return nil }
+            return bytes
+        }
+        if let key = load() { return key }
+        let bytes = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        var add = query
+        add[kSecValueData as String] = bytes
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecSuccess { return bytes }
+        if status == errSecDuplicateItem { return load() }
+        return nil // Fail closed while locked or if Keychain is unavailable.
+    }
+
+    private static func hex<T: Sequence>(_ bytes: T) -> String where T.Element == UInt8 {
+        bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func file(_ key: Data) -> URL {
+        let suffix = Self.hex(HMAC<SHA256>.authenticationCode(for: key, using: secret))
+        return directory.appendingPathComponent(namespace + "-" + suffix)
+    }
+
+    private func seal<T: Encodable>(_ value: T, at url: URL) {
+        guard let bytes = try? JSONEncoder().encode(value),
+              let sealed = try? AES.GCM.seal(bytes, using: secret, authenticating: Data(url.lastPathComponent.utf8)),
+              let encrypted = sealed.combined else { return }
+        do {
+            #if os(iOS)
+            try encrypted.write(to: url, options: [.atomic, .completeFileProtection])
+            #else
+            try encrypted.write(to: url, options: .atomic)
+            #endif
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch { try? fm.removeItem(at: url) }
+    }
+
+    private func open<T: Decodable>(_ type: T.Type, at url: URL) -> T? {
+        guard let bytes = try? Data(contentsOf: url), bytes.count < Self.maxEntry * 2,
+              let sealed = try? AES.GCM.SealedBox(combined: bytes),
+              let decoded = try? AES.GCM.open(sealed, using: secret, authenticating: Data(url.lastPathComponent.utf8))
+              else { return nil }
+        return try? JSONDecoder().decode(type, from: decoded)
+    }
+
+    private var marker: URL { file(Data("mutation-cutoff".utf8)) }
+    var cutoff: Date { open(Date.self, at: marker) ?? .distantPast }
+
+    func load(_ key: Data, after: Date, age: TimeInterval) -> BridgeReadSnapshot.Entry? {
+        let url = file(key)
+        guard let value = open(Stored.self, at: url),
+              value.data.count <= Self.maxEntry, value.collected >= max(after, cutoff),
+              value.collected.timeIntervalSinceNow <= 10,
+              Date().timeIntervalSince(value.collected) <= min(age, Self.maxAge) else {
+            try? fm.removeItem(at: url)
+            return nil
+        }
+        return .init(key: key, data: value.data, collected: value.collected, partial: value.partial)
+    }
+
+    func save(_ entry: BridgeReadSnapshot.Entry) {
+        guard entry.data.count <= Self.maxEntry, entry.collected >= cutoff,
+              entry.collected.timeIntervalSinceNow <= 10,
+              Date().timeIntervalSince(entry.collected) <= Self.maxAge else { return }
+        if let old = load(entry.key, after: cutoff, age: Self.maxAge),
+           old.collected > entry.collected || (old.partial != true && entry.partial == true) ||
+           (old.collected == entry.collected && old.data == entry.data && old.partial == entry.partial) { return }
+        seal(Stored(collected: entry.collected, data: entry.data, partial: entry.partial == true), at: file(entry.key))
+        prune()
+    }
+
+    func clear(after: Date? = nil) {
+        for f in files() where f.lastPathComponent.hasPrefix(namespace + "-") && f != marker {
+            try? fm.removeItem(at: f)
+        }
+        if let after { seal(after, at: marker) }
+    }
+
+    private func files() -> [URL] {
+        (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                                     options: [.skipsHiddenFiles])) ?? []
+    }
+
+    func stats() -> (Int, Int) {
+        let entries = files().filter { $0.lastPathComponent.hasPrefix(namespace + "-") && $0 != marker }
+        return (entries.count, entries.reduce(0) { $0 + ((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) })
+    }
+
+    func prune() {
+        var total = 0
+        var kept: [(URL, Int, Date)] = []
+        for file in files() {
+            guard let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = values.fileSize, let date = values.contentModificationDate else { continue }
+            if Date().timeIntervalSince(date) > Self.maxAge {
+                try? fm.removeItem(at: file)
+            } else {
+                total += size; kept.append((file, size, date))
+            }
+        }
+        var count = kept.count
+        for (file, size, _) in kept.sorted(by: { $0.2 < $1.2 }) {
+            guard total > Self.maxBytes || count > 256 else { break }
+            try? fm.removeItem(at: file); total -= size; count -= 1
+        }
+    }
+}
+
 actor BridgeRouteCoordinator {
     private let route: BridgeRouteIdentity
     private var direct: TaskManagerAPI?
@@ -162,6 +323,10 @@ actor BridgeRouteCoordinator {
     private var inFlightReads: [Data: ReadJob] = [:]
     private var cacheGeneration = UUID()
     private var snapshotAfter = Date.distantPast
+    private var authorizationInvalidated = false
+    private let disk: BridgePresentationDisk?
+    private var metrics = BridgeClientMetrics.empty
+    private let logger = Logger(subsystem: "TaskManager", category: "BridgeClient")
     private let staleLifetime: TimeInterval = 300
     private let refreshInterval: TimeInterval
     private var refreshBackoff: [Data: Date] = [:]
@@ -179,7 +344,34 @@ actor BridgeRouteCoordinator {
         inFlightReads.removeAll()
         // A Mac clock can lead the phone; do not reuse a pre-write
         // snapshot merely because its timestamp is slightly in the future.
-        if rejectEarlierSnapshots { snapshotAfter = Date().addingTimeInterval(30) }
+        if rejectEarlierSnapshots {
+            snapshotAfter = Date().addingTimeInterval(30)
+            disk?.clear(after: snapshotAfter)
+        }
+    }
+
+    private func persistent(_ payload: BridgePayload) -> Bool {
+        guard let read = payload.nativeRead else { return false }
+        return BridgeReadCachePolicy.layeredLists.contains(read) ||
+            (read.resource == .messages && BridgeReadCachePolicy.activeSession(.nativeRead, payload) != nil)
+    }
+
+    func diagnostics() async -> BridgeClientMetrics {
+        if let transfer = await cloud.transferStats() {
+            metrics.cloudBytes = transfer.bytes
+            metrics.cloudRecords = transfer.records
+            metrics.reusedChunks = transfer.reused
+        }
+        disk?.prune()
+        let stats = disk?.stats() ?? (0, 0)
+        metrics.diskEntries = stats.0; metrics.diskBytes = stats.1
+        return metrics
+    }
+
+    func clearPresentationCache() async {
+        invalidateReads(rejectEarlierSnapshots: false)
+        disk?.clear()
+        await cloud.clearPresentation(route: route)
     }
 
     private func isActivePresentation(_ call: TaskManagerAPI.ResourceCall, operation: BridgeOperation, payload: BridgePayload) -> Bool {
@@ -208,7 +400,7 @@ actor BridgeRouteCoordinator {
 
     private func cacheResult(_ result: TaskManagerAPI.ResourceResult, key: Data, collected: Date,
                              active: Bool = false, read: BridgeNativeRead? = nil) {
-        guard (200..<300).contains(result.status), result.data.count <= 500 * 1024 else { return }
+        guard (200..<300).contains(result.status), result.data.count <= 8 * 1024 * 1024 else { return }
         if let previous = readCache[key] {
             if previous.collected > collected { return }
             if previous.result.headers["X-TM-Bridge-Partial"] != "1", result.headers["X-TM-Bridge-Partial"] == "1" { return }
@@ -219,7 +411,7 @@ actor BridgeRouteCoordinator {
             refreshAfter: now.addingTimeInterval(active ? min(5, refreshInterval) :
                 (read.map { BridgeReadCachePolicy.layeredLists.contains($0) ? (refreshInterval == 15 ? BridgeReadCachePolicy.listInterval($0) : refreshInterval) : refreshInterval } ?? refreshInterval)), result: result)
         // Evict oldest entries rather than wiping the entire cache.
-        while readCache.count > 64 || readCache.values.reduce(0, { $0 + $1.result.data.count }) > 8 * 1024 * 1024 {
+        while readCache.count > 64 || readCache.values.reduce(0, { $0 + $1.result.data.count }) > 32 * 1024 * 1024 {
             guard let oldest = readCache.min(by: { $0.value.collected < $1.value.collected })?.key else { break }
             readCache[oldest] = nil
         }
@@ -237,7 +429,7 @@ actor BridgeRouteCoordinator {
 
     init(route: BridgeRouteIdentity, direct: TaskManagerAPI, cloud: any BridgeClientTransport, journal: BridgeJournal,
          identity: String, identityCheck: @escaping @MainActor () -> String?,
-         fallbackCheck: @escaping @MainActor () -> Bool, cacheRefreshInterval: TimeInterval = 15) {
+         fallbackCheck: @escaping @MainActor () -> Bool, cacheRefreshInterval: TimeInterval = 15, cacheCredential: Data? = nil) {
         self.refreshInterval = cacheRefreshInterval
         self.route = route
         self.direct = direct
@@ -247,12 +439,15 @@ actor BridgeRouteCoordinator {
         self.identity = identity
         self.identityCheck = identityCheck
         self.fallbackCheck = fallbackCheck
+        let disk = BridgePresentationDisk(identity: identity, route: route, credential: cacheCredential)
+        self.disk = disk
+        self.snapshotAfter = disk?.cutoff ?? .distantPast
     }
 
     init(route: BridgeRouteIdentity, normalProvider: @escaping @MainActor () async throws -> TaskManagerAPI,
          cloud: any BridgeClientTransport, journal: BridgeJournal, identity: String,
          identityCheck: @escaping @MainActor () -> String?, fallbackCheck: @escaping @MainActor () -> Bool,
-         initialOutageCooldown: TimeInterval = 15, cacheRefreshInterval: TimeInterval = 15) {
+         initialOutageCooldown: TimeInterval = 15, cacheRefreshInterval: TimeInterval = 15, cacheCredential: Data? = nil) {
         self.refreshInterval = cacheRefreshInterval
         self.route = route
         self.direct = nil
@@ -262,6 +457,9 @@ actor BridgeRouteCoordinator {
         self.identity = identity
         self.identityCheck = identityCheck
         self.fallbackCheck = fallbackCheck
+        let disk = BridgePresentationDisk(identity: identity, route: route, credential: cacheCredential)
+        self.disk = disk
+        self.snapshotAfter = disk?.cutoff ?? .distantPast
         self.mode = .offline
         self.directProbeAfter = Date().addingTimeInterval(initialOutageCooldown)
     }
@@ -293,11 +491,18 @@ actor BridgeRouteCoordinator {
     }
 
     func currentMode() async -> String {
-        if mode != .connected, await identityCheck() != identity {
-            invalidateReads()
-            directProbeAfter = .distantPast
-            mode = .offline
-        }
+        let authorizedIdentity = await identityCheck() == identity
+        let authorizedFallback = await fallbackCheck()
+        if !authorizedIdentity || !authorizedFallback {
+            if !authorizationInvalidated {
+                invalidateReads(); authorizationInvalidated = true
+                await cloud.clearPresentation(route: route)
+            }
+            if mode != .connected {
+                directProbeAfter = .distantPast
+                mode = .offline
+            }
+        } else { authorizationInvalidated = false }
         if mode == .offline, directProbeAfter != .distantPast,
            readCache.values.contains(where: { Date().timeIntervalSince($0.collected) < staleLifetime }) {
             return "cached"
@@ -448,10 +653,12 @@ actor BridgeRouteCoordinator {
     private func ensureBridgeStillAuthorized() async throws {
         guard await identityCheck() == identity else {
             mode = .offline; invalidateReads()
+            await cloud.clearPresentation(route: route)
             throw BridgeRoutingError.accountChanged
         }
         guard await fallbackCheck() else {
             mode = .offline; invalidateReads()
+            await cloud.clearPresentation(route: route)
             throw BridgeRoutingError.unavailable
         }
     }
@@ -466,6 +673,24 @@ actor BridgeRouteCoordinator {
         let cacheable = cacheable(call, operation: operation, payload: payload)
         let now = Date()
         let generation = cacheGeneration
+        var loadedDisk = false
+        if cacheable, persistent(payload), readCache[key] == nil,
+           let diskEntry = disk?.load(key, after: snapshotAfter, age: allowedCacheAge(payload)) {
+            cacheResult((200, diskEntry.data, diskEntry.partial == true ? ["X-TM-Bridge-Partial":"1"] : [:]),
+                        key: key, collected: diskEntry.collected, read: payload.nativeRead)
+            await cloud.seedCachedEntry(route: route, entry: diskEntry)
+            try await ensureBridgeStillAuthorized()
+            guard generation == cacheGeneration else { throw CancellationError() }
+            loadedDisk = true
+            metrics.diskHits += 1
+            logger.debug("Bridge presentation disk hit")
+            // A restart cache hit still asks CloudKit to validate its version.
+            if let read = payload.nativeRead {
+                _ = startRead(call, operation: operation, payload: payload, key: key,
+                              generation: generation, cached: readCache[key], cacheable: true)
+                if read.resource == .sessions { prewarmRoster(diskEntry.data, generation: generation) }
+            }
+        }
         if cacheable, let cached = readCache[key], now.timeIntervalSince(cached.collected) < allowedCacheAge(payload) {
             let probeDue = now >= directProbeAfter
             if (now >= cached.refreshAfter || probeDue || cached.result.headers["X-TM-Bridge-Partial"] == "1"), inFlightReads[key] == nil,
@@ -473,8 +698,12 @@ actor BridgeRouteCoordinator {
                 _ = startRead(call, operation: operation, payload: payload, key: key,
                               generation: generation, cached: cached, cacheable: true)
             }
+            if !loadedDisk { metrics.memoryHits += 1 }
+            metrics.lastCacheAgeSeconds = max(0, now.timeIntervalSince(cached.collected))
+            metrics.lastUpdated = cached.collected
             return cached.result
         }
+        metrics.cacheMisses += 1
         let job = inFlightReads[key] ?? startRead(call, operation: operation, payload: payload, key: key,
                                                    generation: generation, cached: nil, cacheable: cacheable)
         let result = try await job.task.value
@@ -495,8 +724,24 @@ actor BridgeRouteCoordinator {
             for offset in stride(from: 0, to: reads.count, by: 24) {
                 guard !Task.isCancelled, self.cacheGeneration == generation,
                       (try? await self.ensureBridgeStillAuthorized()) != nil else { return }
-                await self.cloud.prefetch(route: self.route, reads: Array(reads[offset..<min(reads.count, offset + 24)]),
-                                          collectedAfter: self.snapshotAfter)
+                let batch = Array(reads[offset..<min(reads.count, offset + 24)])
+                for read in batch where self.persistent(.init(nativeRead: read)) {
+                    let payload = BridgePayload(nativeRead: read)
+                    if let key = try? BridgeReadCachePolicy.key(.nativeRead, payload),
+                       let baseline = self.disk?.load(key, after: self.snapshotAfter, age: self.allowedCacheAge(payload)) {
+                        await self.cloud.seedCachedEntry(route: self.route, entry: baseline)
+                    }
+                }
+                guard !Task.isCancelled, self.cacheGeneration == generation else { return }
+                await self.cloud.prefetch(route: self.route, reads: batch, collectedAfter: self.snapshotAfter)
+                let entries = await self.cloud.prefetchedEntries(route: self.route, reads: batch)
+                guard !Task.isCancelled, self.cacheGeneration == generation,
+                      (try? await self.ensureBridgeStillAuthorized()) != nil else { return }
+                let permitted = Set(batch.filter { self.persistent(.init(nativeRead: $0)) }
+                    .compactMap { try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: $0)) })
+                for entry in entries where permitted.contains(entry.key) && entry.collected >= self.snapshotAfter {
+                    self.disk?.save(entry)
+                }
             }
         }
     }
@@ -522,6 +767,7 @@ actor BridgeRouteCoordinator {
         let id = UUID()
         let task = Task {
             defer { if self.inFlightReads[key]?.id == id { self.inFlightReads[key] = nil } }
+            let started = Date()
             do {
                 let (result, collected) = try await self.freshRead(call, operation: operation, payload: payload,
                     cacheable: cacheable, previousCollection: cached?.collected,
@@ -529,12 +775,20 @@ actor BridgeRouteCoordinator {
                 try await self.ensureBridgeStillAuthorized()
                 guard self.cacheGeneration == generation, !Task.isCancelled else { throw CancellationError() }
                 self.refreshBackoff[key] = nil
+                let elapsedMS = Date().timeIntervalSince(started) * 1000
+                self.metrics.lastFetchMS = elapsedMS
+                self.logger.debug("Bridge presentation fetch completed in \(elapsedMS, privacy: .public) ms")
+                self.metrics.lastUpdated = collected
                 if result.status == 401 || result.status == 403 {
                     self.invalidateReads()
                     self.directProbeAfter = .distantPast
                 } else if cacheable {
                     self.cacheResult(result, key: key, collected: collected,
                         active: self.isActivePresentation(call, operation: operation, payload: payload), read: payload.nativeRead)
+                    if self.mode == .bridged, self.persistent(payload), (200..<300).contains(result.status) {
+                        self.disk?.save(.init(key: key, data: result.data, collected: collected,
+                            partial: result.headers["X-TM-Bridge-Partial"] == "1"))
+                    }
                     if payload.nativeRead?.resource == .sessions {
                         self.prewarmRoster(result.data, generation: generation)
                     }
@@ -549,6 +803,7 @@ actor BridgeRouteCoordinator {
                 }
                 return result
             } catch {
+                self.metrics.readErrors += 1
                 if self.cacheGeneration == generation {
                     self.refreshBackoff[key] = Date().addingTimeInterval(20)
                 }
@@ -585,11 +840,13 @@ actor BridgeRouteCoordinator {
                 }
             }
         }
+        if cacheable { metrics.cloudReads += 1 }
         if isActivePresentation(call, operation: operation, payload: payload),
            let snapshot = try? await cloud.activeRead(route: route, operation: operation, payload: payload,
                     collectedAfter: max(snapshotAfter, previousCollection ?? .distantPast)) {
             try await ensureBridgeStillAuthorized()
             mode = .bridged
+            metrics.cloudHits += 1
             return ((200, snapshot.data, snapshot.partial == true ? ["X-TM-Bridge-Partial": "1"] : [:]), snapshot.collected)
         }
         if cacheable, !forceFull, let snapshot = try? await cloud.warmRead(route: route, operation: operation, payload: payload,
@@ -597,8 +854,10 @@ actor BridgeRouteCoordinator {
            previousCollection == nil || snapshot.partial != true {
             try await ensureBridgeStillAuthorized()
             mode = .bridged
+            metrics.cloudHits += 1
             return ((200, snapshot.data, snapshot.partial == true ? ["X-TM-Bridge-Partial": "1"] : [:]), snapshot.collected)
         }
+        metrics.queuedReads += 1
         let started = Date()
         return (try await executeBridge(operation: operation, payload: payload, timeout: call.timeout), started)
     }
@@ -623,8 +882,30 @@ actor BridgeRouteCoordinator {
         try await ensureBridgeStillAuthorized()
         switch reply.state {
         case .succeeded:
-            guard let response = reply.response, let status = reply.httpStatus, (200..<300).contains(status)
+            guard let status = reply.httpStatus, (200..<300).contains(status)
             else { throw BridgeClientIssue.invalidResponse }
+            let response: Data
+            if let inline = reply.response {
+                response = inline
+            } else if operation == .nativeRead, let receipt = reply.attachment,
+                      receipt.bytes >= 0, receipt.bytes <= 8 * 1024 * 1024 {
+                // Large read-only responses are separately authenticated
+                // assets. Never use this path for a mutation or file export.
+                let folder = FileManager.default.temporaryDirectory.appendingPathComponent("bridge-read-" + UUID().uuidString)
+                var attrs: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+                #if os(iOS)
+                attrs[.protectionKey] = FileProtectionType.complete
+                #endif
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: attrs)
+                defer { try? FileManager.default.removeItem(at: folder) }
+                let target = folder.appendingPathComponent("response")
+                try await cloud.downloadAsset(handle, receipt: receipt, destination: target)
+                try await ensureBridgeStillAuthorized()
+                guard let size = try target.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                      size == receipt.bytes, size <= 8 * 1024 * 1024 else { throw BridgeClientIssue.invalidResponse }
+                response = try Data(contentsOf: target)
+                guard response.count == size else { throw BridgeClientIssue.invalidResponse }
+            } else { throw BridgeClientIssue.invalidResponse }
             if operation.isMutation {
                 try? await cloud.acknowledge(handle)
                 try await ensureBridgeStillAuthorized()

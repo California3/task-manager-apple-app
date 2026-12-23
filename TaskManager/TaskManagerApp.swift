@@ -374,7 +374,9 @@ private struct AppWindow: View {
     private func settings(allowCancel: Bool) -> some View {
         ServerSettings(currentAddress: savedServer, allowCancel: allowCancel, tailnet: tailnet,
                        initialError: restoreMessage, profileSync: profileSync,
-                       activeMode: { await api?.currentRouteMode() }) { client, route in
+                       activeMode: { await api?.currentRouteMode() },
+                       activeMetrics: { await api?.bridgeMetrics() },
+                       clearLocalCache: { await api?.clearLocalBridgeCache() }) { client, route in
             if activeRoute != .direct { api?.transport.invalidateAndCancel() }
             restoringTailnet = false
             restoreMessage = nil

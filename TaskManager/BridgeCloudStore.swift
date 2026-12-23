@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import CloudKit
+import Compression
 
 enum BridgeCloudError: LocalizedError {
     case invalidRecord, invalidKey, invalidTransition, payloadTooLarge
@@ -109,6 +110,7 @@ struct BridgeActiveSnapshot: Codable, Sendable {
 
 /// Independently encrypted record for one exact list / session read.
 struct BridgeLayeredSnapshot: Codable, Sendable {
+    static let maximumLogicalBytes = 8 * 1024 * 1024
     let route: BridgeRouteIdentity
     let bridgeID: UUID
     let credentialProof: Data
@@ -130,6 +132,131 @@ struct BridgeLayeredSnapshot: Codable, Sendable {
     }
 }
 
+/// Versioned manifest and immutable content-addressed blocks. Compression and
+/// hashes are authenticated inside ciphertext; record names are keyed and scoped.
+struct BridgeLayeredManifest: Codable, Sendable {
+    struct Block: Codable, Hashable, Sendable {
+        let hash: Data
+        let bytes: Int
+    }
+    let version: Int
+    let route: BridgeRouteIdentity
+    let bridgeID: UUID
+    let credentialProof: Data
+    let readKey: Data
+    let collected: Date
+    let partial: Bool?
+    let bytes: Int
+    let hash: Data
+    let blocks: [Block]
+
+    static let minimumBlock = 32 * 1024
+    static let maximumBlock = 192 * 1024
+    static let maximumBlocks = BridgeLayeredSnapshot.maximumLogicalBytes / minimumBlock + 1
+    static func digest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
+
+    // Gear-style rolling segmentation: an insertion does not shift every
+    // subsequent block as a fixed-size split would. Bound even pathological input.
+    private static let gear: [UInt64] = (0..<256).map { i in
+        var x = UInt64(i) &+ 0x9e3779b97f4a7c15
+        x = (x ^ (x >> 30)) &* 0xbf58476d1ce4e5b9
+        x = (x ^ (x >> 27)) &* 0x94d049bb133111eb
+        return x ^ (x >> 31)
+    }
+    static func split(_ data: Data) -> [Data] {
+        guard data.count <= BridgeLayeredSnapshot.maximumLogicalBytes else { return [] }
+        var result = [Data]()
+        var start = 0, index = 0
+        var rolling: UInt64 = 0
+        for byte in data {
+            rolling = (rolling << 1) &+ gear[Int(byte)]
+            index += 1
+            let size = index - start
+            if size >= maximumBlock || (size >= minimumBlock && rolling & 0xffff == 0) {
+                result.append(Data(data[data.startIndex + start..<data.startIndex + index]))
+                start = index
+                rolling = 0
+            }
+        }
+        if start < index { result.append(Data(data[data.startIndex + start..<data.endIndex])) }
+        return result
+    }
+    static func name(route: BridgeRouteIdentity, bridgeID: UUID, readKey: Data, key: SymmetricKey) -> String {
+        "cache2." + String(BridgeLayeredSnapshot.name(route: route, bridgeID: bridgeID, readKey: readKey, key: key).dropFirst(6))
+    }
+    func blockName(_ block: Block, key: SymmetricKey) -> String {
+        var input = Data("tmbridge.v2.block".utf8)
+        input.append(credentialProof)
+        input.append(Self.digest(readKey))
+        input.append(block.hash)
+        let suffix = HMAC<SHA256>.authenticationCode(for: input, using: key)
+            .map { String(format: "%02x", $0) }.joined()
+        return "chunk2." + bridgeID.uuidString + "." + route.serverID.uuidString + "." + route.credentialScope + "." + suffix
+    }
+    func valid(read: BridgeNativeRead, route: BridgeRouteIdentity, bridgeID: UUID,
+               material: Data, key: SymmetricKey, now: Date = Date()) -> Bool {
+        guard version == 2, self.route == route, self.bridgeID == bridgeID,
+              credentialProof == BridgeReadSnapshot.proof(material, key: key),
+              BridgeReadCachePolicy.layered(read),
+              readKey == (try? BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read))),
+              collected <= now.addingTimeInterval(10),
+              now.timeIntervalSince(collected) <= BridgeReadCachePolicy.snapshotAge(read),
+              (0...BridgeLayeredSnapshot.maximumLogicalBytes).contains(bytes),
+              hash.count == 32, blocks.count <= Self.maximumBlocks,
+              blocks.allSatisfy({ $0.hash.count == 32 && (1...Self.maximumBlock).contains($0.bytes) }),
+              blocks.reduce(0, { $0 + $1.bytes }) == bytes else { return false }
+        return true
+    }
+    func entry(_ data: Data) -> BridgeReadSnapshot.Entry? {
+        guard data.count == bytes, Self.digest(data) == hash else { return nil }
+        return .init(key: readKey, data: data, collected: collected, partial: partial)
+    }
+}
+
+struct BridgeLayeredBlock: Codable, Sendable {
+    let bytes: Int
+    let compressed: Bool
+    let data: Data
+
+    init(_ raw: Data) {
+        bytes = raw.count
+        var target = Data(count: raw.count)
+        let capacity = target.count
+        let size = target.withUnsafeMutableBytes { out in
+            raw.withUnsafeBytes { input in
+                guard let dest = out.bindMemory(to: UInt8.self).baseAddress,
+                      let source = input.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(dest, capacity, source, raw.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        compressed = size > 0 && size < raw.count
+        data = compressed ? Data(target.prefix(size)) : raw
+    }
+
+    func decoded(expected: BridgeLayeredManifest.Block) -> Data? {
+        guard bytes == expected.bytes, (1...BridgeLayeredManifest.maximumBlock).contains(bytes),
+              data.count <= bytes, !data.isEmpty else { return nil }
+        let raw: Data
+        if compressed {
+            // Fixed-size destination plus one byte detects expansion beyond the
+            // declared bound, without allocating attacker-controlled output.
+            var target = Data(count: bytes + 1)
+            let capacity = target.count
+            let size = target.withUnsafeMutableBytes { out in
+                data.withUnsafeBytes { input in
+                    guard let dest = out.bindMemory(to: UInt8.self).baseAddress,
+                          let source = input.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(dest, capacity, source, data.count, nil, COMPRESSION_ZLIB)
+                }
+            }
+            guard size == bytes else { return nil }
+            raw = Data(target.prefix(size))
+        } else { raw = data }
+        guard raw.count == bytes, BridgeLayeredManifest.digest(raw) == expected.hash else { return nil }
+        return raw
+    }
+}
+
 struct BridgeReplyEnvelope: Codable, Equatable, Sendable {
     let requestID: UUID
     let route: BridgeRouteIdentity
@@ -141,6 +268,19 @@ struct BridgeReplyEnvelope: Codable, Equatable, Sendable {
     var attachment: BridgeAttachmentReceipt? = nil
 
     var binding: String { "tmbridge.v1.reply." + requestID.uuidString + "." + bridgeID.uuidString }
+}
+
+/// Cumulative encrypted data fields, excluding CloudKit headers and metadata.
+struct BridgeLayeredTransferStats: Sendable {
+    var bytesRead = 0
+    var bytesSaved = 0
+    var recordsRead = 0
+    var recordsSaved = 0
+    var manifestsRead = 0
+    var manifestsSaved = 0
+    var chunksRead = 0
+    var chunksSaved = 0
+    var chunksReused = 0
 }
 
 /// Private CloudKit database only. Only opaque identifiers, queue state and
@@ -275,7 +415,7 @@ actor BridgeCloudStore {
 
     /// Existing terminal snapshot schema, exact bounded keys, batched CAS.
     /// No plaintext session identifier or new production schema is needed.
-    func publishLayered(route: BridgeRouteIdentity, bridgeID: UUID, material: Data,
+    private func publishLegacyLayered(route: BridgeRouteIdentity, bridgeID: UUID, material: Data,
                         entries: [(BridgeNativeRead, BridgeReadSnapshot.Entry)], key: SymmetricKey) async throws {
         guard route.valid, entries.count <= 32 else { throw BridgeCloudError.invalidRecord }
         let records = try entries.map { read, entry -> (CKRecord.ID, BridgeLayeredSnapshot, TimeInterval) in
@@ -286,7 +426,7 @@ actor BridgeCloudStore {
             return (CKRecord.ID(recordName: name, zoneID: zoneID), snapshot, BridgeReadCachePolicy.snapshotAge(read))
         }
         guard !records.isEmpty else { return }
-        let existing = try await database.records(for: records.map(\.0))
+        let existing = try await database.records(for: records.map(\.0), desiredKeys: ["completed"])
         let saves = try records.map { id, snapshot, age -> CKRecord in
             let record: CKRecord
             if let item = existing[id] {
@@ -308,13 +448,250 @@ actor BridgeCloudStore {
             return record
         }
         let result = try await database.modifyRecords(saving: saves, deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: false)
-        for id in saves.map(\.recordID) {
-            guard let saved = result.saveResults[id] else { throw BridgeCloudError.invalidRecord }
+        for record in saves {
+            guard let saved = result.saveResults[record.recordID] else { throw BridgeCloudError.invalidRecord }
             _ = try saved.get()
+            countLayerRecord(record, saving: true)
+        }
+    }
+
+    private var transferStats = BridgeLayeredTransferStats()
+    func layeredTransferStats() -> BridgeLayeredTransferStats { transferStats }
+    private func countLayerRecord(_ record: CKRecord, saving: Bool) {
+        guard let bytes = (record["sealedReply"] as? Data)?.count else { return }
+        let name = record.recordID.recordName
+        if saving {
+            transferStats.bytesSaved += bytes
+            transferStats.recordsSaved += 1
+            if name.hasPrefix("cache2.") { transferStats.manifestsSaved += 1 }
+            if name.hasPrefix("chunk2.") { transferStats.chunksSaved += 1 }
+        } else {
+            transferStats.bytesRead += bytes
+            transferStats.recordsRead += 1
+            if name.hasPrefix("cache2.") { transferStats.manifestsRead += 1 }
+            if name.hasPrefix("chunk2.") { transferStats.chunksRead += 1 }
+        }
+    }
+    private var lastLegacyPublication: [CKRecord.ID: Date] = [:]
+
+    private let layerFields = ["state", "serverID", "scope", "bridgeID", "completed", "expires", "sealedReply"]
+
+    private func layerRecordValid(_ record: CKRecord, route: BridgeRouteIdentity, bridgeID: UUID) -> Bool {
+        record["state"] as? String == BridgeRequestState.succeeded.rawValue &&
+        record["serverID"] as? String == route.serverID.uuidString &&
+        record["scope"] as? String == route.credentialScope &&
+        record["bridgeID"] as? String == bridgeID.uuidString
+    }
+
+    private func layerRecord(_ id: CKRecord.ID, route: BridgeRouteIdentity, bridgeID: UUID,
+                             collected: Date, age: TimeInterval, sealed: Data,
+                             previous: CKRecord?) -> CKRecord {
+        let record = previous ?? CKRecord(recordType: Self.requestType, recordID: id)
+        record["bridgeID"] = bridgeID.uuidString as CKRecordValue
+        record["serverID"] = route.serverID.uuidString as CKRecordValue
+        record["scope"] = route.credentialScope as CKRecordValue
+        record["state"] = BridgeRequestState.succeeded.rawValue as CKRecordValue
+        record["created"] = collected as CKRecordValue
+        record["completed"] = collected as CKRecordValue
+        record["expires"] = collected.addingTimeInterval(age) as CKRecordValue
+        record["snapshot"] = 1 as CKRecordValue
+        record["acknowledged"] = 1 as CKRecordValue
+        record["sealedReply"] = sealed as CKRecordValue
+        return record
+    }
+
+    private func layerFetch(_ ids: [CKRecord.ID], fields: [String]) async throws -> [CKRecord.ID: CKRecord] {
+        var output: [CKRecord.ID: CKRecord] = [:]
+        for offset in stride(from: 0, to: ids.count, by: 32) {
+            let batch = Array(ids[offset..<min(offset + 32, ids.count)])
+            let results = try await database.records(for: batch, desiredKeys: fields)
+            for id in batch {
+                guard let item = results[id] else { throw BridgeCloudError.invalidRecord }
+                do {
+                    let record = try item.get()
+                    output[id] = record
+                    countLayerRecord(record, saving: false)
+                }
+                catch let error as CKError where error.code == .unknownItem { continue }
+            }
+        }
+        return output
+    }
+
+    private func layerSave(_ records: [CKRecord]) async throws {
+        for offset in stride(from: 0, to: records.count, by: 16) {
+            let batch = Array(records[offset..<min(offset + 16, records.count)])
+            let result = try await database.modifyRecords(saving: batch, deleting: [],
+                savePolicy: .ifServerRecordUnchanged, atomically: false)
+            for record in batch {
+                guard let saved = result.saveResults[record.recordID] else { throw BridgeCloudError.invalidRecord }
+                _ = try saved.get()
+                countLayerRecord(record, saving: true)
+            }
+        }
+    }
+
+    func publishLayered(route: BridgeRouteIdentity, bridgeID: UUID, material: Data,
+                        entries: [(BridgeNativeRead, BridgeReadSnapshot.Entry)], key: SymmetricKey) async throws {
+        guard route.valid, entries.count <= 32 else { throw BridgeCloudError.invalidRecord }
+        let proof = BridgeReadSnapshot.proof(material, key: key)
+        var prepared: [(BridgeLayeredManifest, CKRecord.ID, TimeInterval, [CKRecord.ID: Data])] = []
+        var seen: Set<CKRecord.ID> = []
+        for (read, entry) in entries {
+            guard entry.data.count <= BridgeLayeredSnapshot.maximumLogicalBytes else { throw BridgeCloudError.payloadTooLarge }
+            let raw = BridgeLayeredManifest.split(entry.data)
+            let refs = raw.map { BridgeLayeredManifest.Block(hash: BridgeLayeredManifest.digest($0), bytes: $0.count) }
+            let manifest = BridgeLayeredManifest(version: 2, route: route, bridgeID: bridgeID,
+                credentialProof: proof, readKey: entry.key, collected: entry.collected, partial: entry.partial,
+                bytes: entry.data.count, hash: BridgeLayeredManifest.digest(entry.data), blocks: refs)
+            guard manifest.valid(read: read, route: route, bridgeID: bridgeID, material: material, key: key) else {
+                throw BridgeCloudError.invalidRecord
+            }
+            let age = BridgeReadCachePolicy.snapshotAge(read)
+            let mid = CKRecord.ID(recordName: BridgeLayeredManifest.name(route: route, bridgeID: bridgeID,
+                readKey: entry.key, key: key), zoneID: zoneID)
+            var chunks: [CKRecord.ID: Data] = [:]
+            for (ref, bytes) in zip(refs, raw) {
+                chunks[CKRecord.ID(recordName: manifest.blockName(ref, key: key), zoneID: zoneID)] = bytes
+            }
+            guard seen.insert(mid).inserted else { throw BridgeCloudError.invalidRecord }
+            prepared.append((manifest, mid, age, chunks))
+        }
+        let old = try await layerFetch(prepared.map { $0.1 }, fields: ["completed"])
+        prepared = prepared.filter { item in
+            guard let date = old[item.1]?["completed"] as? Date else { return true }
+            return date <= item.0.collected
+        }
+        let allChunks = Set(prepared.flatMap { $0.3.keys })
+        let current = try await layerFetch(Array(allChunks), fields: ["state", "serverID", "scope", "bridgeID", "completed", "expires"])
+        var needed: [CKRecord.ID] = []
+        for (manifest, _, _, chunks) in prepared {
+            for id in chunks.keys {
+                if let prior = current[id], layerRecordValid(prior, route: route, bridgeID: bridgeID),
+                   let date = prior["completed"] as? Date,
+                   manifest.collected.timeIntervalSince(date) < 1800 {
+                    transferStats.chunksReused += 1
+                    continue
+                }
+                needed.append(id)
+            }
+        }
+        // Fetch full records only for renewal; the common unchanged case
+        // downloads metadata, not ciphertext. Use the latest change tag.
+        let renewing = try await layerFetch(needed.filter { current[$0] != nil }, fields: layerFields)
+        let neededSet = Set(needed)
+        var saves: [CKRecord] = []
+        for (manifest, _, age, chunks) in prepared {
+            for (id, bytes) in chunks where neededSet.contains(id) {
+                let sealed = try BridgeCipher.seal(BridgeLayeredBlock(bytes), key: key, binding: id.recordName)
+                saves.append(layerRecord(id, route: route, bridgeID: bridgeID, collected: manifest.collected,
+                    age: max(age, 3600), sealed: sealed, previous: renewing[id]))
+            }
+        }
+        try await layerSave(saves)
+        // All block writes must finish before any manifest is committed.
+        let manifests = try prepared.map { manifest, mid, age, _ in
+            let sealed = try BridgeCipher.seal(manifest, key: key, binding: mid.recordName)
+            return layerRecord(mid, route: route, bridgeID: bridgeID, collected: manifest.collected,
+                age: age, sealed: sealed, previous: old[mid])
+        }
+        try await layerSave(manifests)
+        // Compatibility for still-installed Build110. Publish old small exact
+        // records only at half their freshness window and never before v2.
+        // Bound the in-memory cadence index to avoid long-running growth.
+        if lastLegacyPublication.count > 1024 { lastLegacyPublication.removeAll() }
+        let legacy = entries.filter { read, entry in
+            guard entry.data.count <= BridgeReadSnapshot.maximumBytes else { return false }
+            let id = CKRecord.ID(recordName: BridgeLayeredSnapshot.name(route: route, bridgeID: bridgeID,
+                readKey: entry.key, key: key), zoneID: zoneID)
+            return entry.collected.timeIntervalSince(lastLegacyPublication[id] ?? .distantPast) >=
+                BridgeReadCachePolicy.snapshotAge(read) / 2
+        }
+        if !legacy.isEmpty {
+            do {
+                try await publishLegacyLayered(route: route, bridgeID: bridgeID, material: material, entries: legacy, key: key)
+                for (_, entry) in legacy {
+                    let id = CKRecord.ID(recordName: BridgeLayeredSnapshot.name(route: route, bridgeID: bridgeID,
+                        readKey: entry.key, key: key), zoneID: zoneID)
+                    lastLegacyPublication[id] = entry.collected
+                }
+            } catch { /* v2 committed successfully; Build110 retains queue fallback */ }
         }
     }
 
     func layeredReads(route: BridgeRouteIdentity, bridgeID: UUID, reads: [BridgeNativeRead],
+                      material: Data, key: SymmetricKey,
+                      cached: [Data: BridgeReadSnapshot.Entry] = [:]) async throws -> [BridgeReadSnapshot.Entry] {
+        guard route.valid, reads.count <= 64 else { throw BridgeCloudError.invalidRecord }
+        var exact: [CKRecord.ID: BridgeNativeRead] = [:]
+        for read in reads where BridgeReadCachePolicy.layered(read) {
+            let readKey = try BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read))
+            exact[CKRecord.ID(recordName: BridgeLayeredManifest.name(route: route, bridgeID: bridgeID,
+                readKey: readKey, key: key), zoneID: zoneID)] = read
+        }
+        let records = try await layerFetch(Array(exact.keys), fields: layerFields)
+        var entries: [BridgeReadSnapshot.Entry] = []
+        var fallback: [BridgeNativeRead] = []
+        var pending: [(BridgeNativeRead, BridgeLayeredManifest, [Data: Data])] = []
+        var missing: Set<CKRecord.ID> = []
+        var logicalPending = 0
+        // Match and authenticate every manifest first. Batch all changed
+        // blocks across all requested lists/sessions instead of one network
+        // round trip per session. Limit total assembly to 32 MiB per call.
+        for (id, read) in exact {
+            guard let record = records[id], layerRecordValid(record, route: route, bridgeID: bridgeID),
+                  let sealed = record["sealedReply"] as? Data,
+                  let manifest = try? BridgeCipher.open(BridgeLayeredManifest.self, data: sealed,
+                          key: key, binding: id.recordName),
+                  manifest.valid(read: read, route: route, bridgeID: bridgeID, material: material, key: key) else {
+                fallback.append(read)
+                continue
+            }
+            if let old = cached[manifest.readKey], let same = manifest.entry(old.data) {
+                entries.append(same)
+                transferStats.chunksReused += manifest.blocks.count
+                continue
+            }
+            // The next on-demand read can address any key skipped by this
+            // speculative batch. Do not turn a large prefetch into a memory spike.
+            guard logicalPending + manifest.bytes <= 32 * 1024 * 1024 else { continue }
+            logicalPending += manifest.bytes
+            var local: [Data: Data] = [:]
+            if let old = cached[manifest.readKey] {
+                for bytes in BridgeLayeredManifest.split(old.data) { local[BridgeLayeredManifest.digest(bytes)] = bytes }
+            }
+            for ref in manifest.blocks where local[ref.hash]?.count != ref.bytes {
+                missing.insert(CKRecord.ID(recordName: manifest.blockName(ref, key: key), zoneID: zoneID))
+            }
+            pending.append((read, manifest, local))
+        }
+        let blocks = try await layerFetch(Array(missing), fields: layerFields)
+        for (read, manifest, local) in pending {
+            var assembled = Data()
+            assembled.reserveCapacity(manifest.bytes)
+            for ref in manifest.blocks {
+                if let raw = local[ref.hash], raw.count == ref.bytes {
+                    assembled.append(raw)
+                    transferStats.chunksReused += 1
+                    continue
+                }
+                let bid = CKRecord.ID(recordName: manifest.blockName(ref, key: key), zoneID: zoneID)
+                guard let stored = blocks[bid], layerRecordValid(stored, route: route, bridgeID: bridgeID),
+                      let sealed = stored["sealedReply"] as? Data,
+                      let block = try? BridgeCipher.open(BridgeLayeredBlock.self, data: sealed, key: key, binding: bid.recordName),
+                      let raw = block.decoded(expected: ref) else { break }
+                assembled.append(raw)
+            }
+            if let entry = manifest.entry(assembled) { entries.append(entry) }
+            else { fallback.append(read) }
+        }
+        if !fallback.isEmpty {
+            entries += try await legacyLayeredReads(route: route, bridgeID: bridgeID, reads: fallback, material: material, key: key)
+        }
+        return entries
+    }
+
+    private func legacyLayeredReads(route: BridgeRouteIdentity, bridgeID: UUID, reads: [BridgeNativeRead],
                       material: Data, key: SymmetricKey) async throws -> [BridgeReadSnapshot.Entry] {
         guard reads.count <= 64 else { throw BridgeCloudError.invalidRecord }
         var exact: [CKRecord.ID: BridgeNativeRead] = [:]
@@ -325,6 +702,9 @@ actor BridgeCloudStore {
         }
         guard !exact.isEmpty else { return [] }
         let records = try await database.records(for: Array(exact.keys), desiredKeys: ["state", "serverID", "scope", "bridgeID", "sealedReply"])
+        for item in records.values {
+            if let record = try? item.get() { countLayerRecord(record, saving: false) }
+        }
         return records.compactMap { id, result in
             guard let read = exact[id], let record = try? result.get(),
                   record["state"] as? String == BridgeRequestState.succeeded.rawValue,
@@ -430,9 +810,11 @@ actor BridgeCloudStore {
 
     func fetchAttachment(_ request: BridgeTicket, receipt: BridgeAttachmentReceipt,
                          key: SymmetricKey, destination: URL) async throws {
-        guard request.operation == .downloadFile,
+        let nativeReadAsset = request.operation == .nativeRead &&
+            receipt.bytes > 350 * 1024 && receipt.bytes <= BridgeLayeredSnapshot.maximumLogicalBytes
+        guard request.operation == .downloadFile || nativeReadAsset,
               let reply = try await result(for: request, key: key), reply.state == .succeeded,
-              reply.attachment == receipt else { throw BridgeCloudError.invalidRecord }
+              reply.attachment == receipt, !nativeReadAsset || reply.response == nil else { throw BridgeCloudError.invalidRecord }
         let record = try await database.record(for: requestID(request.id))
         guard let source = (record["sealedAsset"] as? CKAsset)?.fileURL,
               record["bridgeID"] as? String == request.bridgeID.uuidString,

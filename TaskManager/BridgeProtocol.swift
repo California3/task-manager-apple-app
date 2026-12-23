@@ -265,7 +265,12 @@ enum BridgeReadCachePolicy {
 
     // Same server roster contract as the native client. Include sessions
     // with background work, waiting questions or watchers, not just replies.
-    static func activeRoster(_ data: Data) -> [String]? {
+    struct ActiveRoster {
+        let ids: [String]
+        let replying: Set<String>
+    }
+    static func activeRoster(_ data: Data) -> [String]? { activeRosterDetails(data)?.ids }
+    static func activeRosterDetails(_ data: Data) -> ActiveRoster? {
         struct Roster: Decodable {
             struct Session: Decodable {
                 let id: String
@@ -282,10 +287,11 @@ enum BridgeReadCachePolicy {
         }
         let decoder = JSONDecoder(); decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let roster = try? decoder.decode(Roster.self, from: data) else { return nil }
-        return roster.sessions.filter(\.active).sorted {
+        let active = roster.sessions.filter(\.active).sorted {
             if ($0.replying == true) != ($1.replying == true) { return $0.replying == true }
             return ($0.updatedAt ?? 0) > ($1.updatedAt ?? 0)
-        }.prefix(64).map(\.id)
+        }.prefix(64)
+        return .init(ids: active.map(\.id), replying: Set(active.filter { $0.replying == true }.map(\.id)))
     }
 
     // The native directory expects its full unfiltered result. A bounded
@@ -318,23 +324,53 @@ enum BridgeReadCachePolicy {
 struct BridgeActiveFeedSchedule {
     static let maximum = 3
     private var sampled: [String: Date] = [:]
-    mutating func choose(viewed: [String: Date], active: [String], now: Date) -> [String] {
+    mutating func choose(viewed: [String: Date], active: [String], now: Date,
+                         replying: Set<String> = [], capacity: Int = Self.maximum) -> [String] {
+        let capacity = max(1, min(8, capacity))
         let recent = viewed.filter { now.timeIntervalSince($0.value) < 180 }
             .sorted { $0.value > $1.value }.map(\.key)
         let all = Set(recent + active)
         sampled = sampled.filter { all.contains($0.key) }
-        var result = Array(recent.prefix(1))
+        var result = Array(recent.prefix(capacity > 1 ? 1 : 0))
         let priority = Dictionary(active.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: min)
-        let rest = all.subtracting(result).sorted {
+        func oldest(_ ids: Set<String>) -> [String] { ids.sorted {
             let a = sampled[$0] ?? .distantPast, b = sampled[$1] ?? .distantPast
             if a != b { return a < b }
             let x = priority[$0] ?? Int.max, y = priority[$1] ?? Int.max
             return x == y ? $0 < $1 : x < y
         }
-        result += rest.prefix(Self.maximum - result.count)
+        }
+        // Reserve one rotating reply slot, then preserve at least one fair
+        // slot for waiting/background sessions. All of them age equally.
+        if capacity - result.count > 1, let hot = oldest(replying.intersection(all).subtracting(result)).first {
+            result.append(hot)
+        }
+        result += oldest(all.subtracting(result)).prefix(capacity - result.count)
         for id in result { sampled[id] = now }
         return result
     }
+}
+
+/// Adapt speculative fetch fan-out to route throughput and foreground pressure.
+struct BridgeActiveLoadBudget {
+    private(set) var capacity = 5
+    mutating func observe(elapsed: TimeInterval, failed: Bool, busy: Bool) {
+        if busy || failed || elapsed > 10 { capacity = max(3, capacity - 1) }
+        else if elapsed < 5 { capacity = min(6, capacity + 1) }
+    }
+    func allowed(busy: Bool) -> Int { busy ? min(3, capacity) : capacity }
+}
+
+/// Failed reads are retried with bounded backoff, not every heartbeat.
+struct BridgeRetrySchedule {
+    private var failures = 0
+    private(set) var next = Date.distantPast
+    mutating func record(success: Bool, now: Date, interval: TimeInterval) {
+        failures = success ? 0 : min(5, failures + 1)
+        let delay = success ? interval : min(300, max(15, interval) * pow(2, Double(failures - 1)))
+        next = now.addingTimeInterval(delay)
+    }
+    func due(at now: Date) -> Bool { now >= next }
 }
 
 struct BridgeQueryValue: Codable, Equatable, Sendable {

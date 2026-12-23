@@ -80,3 +80,49 @@ Each record uses an opaque short server label; no credentials, raw URLs,
 session IDs, message bodies, file names or server response bodies are logged.
 Sanitized events also appear in macOS unified logging under the Bridge
 Diagnostics category. No diagnostic log is uploaded by the Bridge.
+
+### Bridge 6 / Apple Build 111: versioned cache and diagnostics
+
+- **Large reads:** Mac accepts bounded typed presentation snapshots up to 8 MiB
+  per logical result. It encrypts a versioned manifest and content-defined
+  32–192 KiB blocks (ZLIB when smaller). The manifest is committed only after
+  its referenced blocks; verified changed blocks are batched and unchanged
+  blocks reused. Read batches assemble at most 32 MiB of changed payload.
+  Exact route, bridge, credential proof, read key, version and digests are
+  checked before rendering. Existing private CloudKit record types/fields and
+  acknowledged-data retention remain in use. Older small Build 110 records
+  remain best-effort compatible; larger reads require the new client.
+- **Cache misses:** a typed native read above the old 350 KiB inline envelope
+  limit and at most 8 MiB can use the existing authenticated encrypted asset
+  receipt. Ordinary file export, authorization, state checks and mutation
+  handling remain separate and unchanged. Beyond the bound, refine a query
+  or use the normal connection.
+- **Mac scheduling:** active sessions rotate fairly, with priority for replying
+  and recently viewed/sent sessions. Adaptive batches target 3–6 sessions and
+  bounded speculative fetch concurrency leaves room for user operations.
+  Failed list prefetches back off up to five minutes instead of repeatedly
+  reading an oversized response at every heartbeat. Query the current server
+  latest history page authoritatively: its existing pagination supports
+  `before`, not a verified `after` cursor. Delta transfer occurs at the
+  CloudKit block layer; UI reconciliation still merges canonical event IDs.
+- **Mobile presentation:** exact permitted lists and latest session history
+  can be retained as encrypted, device-only cache entries (maximum 64 MiB
+  physical cache, 256 files, per-resource freshness bounded by 540 seconds).
+  The AES-GCM key is device-local Keychain material, never synchronized.
+  Account, route and credential changes or mutations invalidate the cache.
+  Present a valid local snapshot only after the configured normal route has
+  established a network outage; authentication and TLS failures never
+  fall back. Revalidate a local baseline using batched encrypted manifests
+  and only fetch missing changed blocks.
+- **Change detection:** use foreground exact-key version checks, batched
+  prefetch, and local cache notifications. Apple's CloudKit zone subscription
+  and change-token mechanism is a future push option; the app does not claim
+  silent push delivery without APNs/background capability and testing.
+  See [Apple Remote Records](https://developer.apple.com/documentation/cloudkit/remote-records).
+- **Diagnostics:** Mac Bridge Logs show logical payload, changed/renewed
+  snapshots, read/queue/publish phases, backoffs and cumulative ciphertext
+  bytes/blocks, without sensitive data. The connected client's Servers →
+  Bridge Diagnostics page shows memory/disk/iCloud hits, fallback reads,
+  encrypted record payload bytes (not total transport overhead), block reuse,
+  last fetch/cache age, errors and local disk usage. Clear only on-device
+  presentation data there, never server data or the reliable write journal.

@@ -87,15 +87,37 @@ enum BridgeCloudSelfTest {
             let secondRead = BridgeReadCachePolicy.activeReads("fixture-b")[1]
             let wikiRead = BridgeReadCachePolicy.layeredLists.first { $0.resource == .wikiPages }!
             let reads = [firstRead, secondRead, wikiRead]
+            var layeredIDs: Set<CKRecord.ID> = []
+            func trackLayer(_ entry: BridgeReadSnapshot.Entry) {
+                if entry.data.count <= BridgeReadSnapshot.maximumBytes {
+                    layeredIDs.insert(.init(recordName: BridgeLayeredSnapshot.name(route: route,
+                        bridgeID: bridge, readKey: entry.key, key: key), zoneID: fixtureZone))
+                }
+                layeredIDs.insert(.init(recordName: BridgeLayeredManifest.name(route: route, bridgeID: bridge,
+                    readKey: entry.key, key: key), zoneID: fixtureZone))
+                let refs = BridgeLayeredManifest.split(entry.data).map {
+                    BridgeLayeredManifest.Block(hash: BridgeLayeredManifest.digest($0), bytes: $0.count)
+                }
+                let manifest = BridgeLayeredManifest(version: 2, route: route, bridgeID: bridge,
+                    credentialProof: BridgeReadSnapshot.proof(snapshotMaterial, key: key), readKey: entry.key,
+                    collected: entry.collected, partial: entry.partial, bytes: entry.data.count,
+                    hash: BridgeLayeredManifest.digest(entry.data), blocks: refs)
+                for ref in refs {
+                    layeredIDs.insert(.init(recordName: manifest.blockName(ref, key: key), zoneID: fixtureZone))
+                }
+                // Track before publishing, even if the write is only partially successful.
+                fixtureRecords += layeredIDs.filter { !fixtureRecords.contains($0) }
+            }
             let samples = try reads.enumerated().map { index, read in
                 let entry = BridgeReadSnapshot.Entry(key: try BridgeReadCachePolicy.key(.nativeRead, .init(nativeRead: read)),
                     data: Data("synthetic cache \(index)".utf8), collected: Date())
-                let name = BridgeLayeredSnapshot.name(route: route, bridgeID: bridge, readKey: entry.key, key: key)
-                fixtureRecords.append(.init(recordName: name, zoneID: fixtureZone))
+                trackLayer(entry)
                 return (read, entry)
             }
             try await store.publishLayered(route: route, bridgeID: bridge, material: snapshotMaterial, entries: samples, key: key)
-            let revised = BridgeReadSnapshot.Entry(key: samples[0].1.key, data: Data("updated".utf8), collected: Date())
+            let revised = BridgeReadSnapshot.Entry(key: samples[0].1.key,
+                data: Data(repeating: 65, count: 2 * 1024 * 1024), collected: Date())
+            trackLayer(revised)
             try await store.publishLayered(route: route, bridgeID: bridge, material: snapshotMaterial, entries: [(firstRead, revised)], key: key)
             let fetched = try await store.layeredReads(route: route, bridgeID: bridge, reads: reads,
                 material: snapshotMaterial, key: key)
@@ -107,9 +129,43 @@ enum BridgeCloudSelfTest {
             let wrong = try await store.layeredReads(route: route, bridgeID: bridge, reads: reads,
                 material: Data("wrong".utf8), key: key)
             guard wrong.isEmpty else { throw BridgeCloudError.invalidKey }
-            for id in fixtureRecords.suffix(3) { _ = try await container.privateCloudDatabase.deleteRecord(withID: id) }
-            fixtureRecords.removeLast(3)
-            print("Independent layered list/session snapshots, batched update, credential proof and exact cleanup passed")
+            let statsBefore = await store.layeredTransferStats()
+            let cached = Dictionary(uniqueKeysWithValues: fetched.map { ($0.key, $0) })
+            let unchanged = try await store.layeredReads(route: route, bridgeID: bridge, reads: reads,
+                material: snapshotMaterial, key: key, cached: cached)
+            let statsAfter = await store.layeredTransferStats()
+            guard unchanged.count == 3, statsAfter.chunksRead == statsBefore.chunksRead,
+                  statsAfter.chunksReused > statsBefore.chunksReused else { throw BridgeCloudError.invalidRecord }
+            for id in layeredIDs {
+                do { _ = try await container.privateCloudDatabase.deleteRecord(withID: id) }
+                catch let error as CKError where error.code == .unknownItem { }
+            }
+            fixtureRecords.removeAll { layeredIDs.contains($0) }
+            print("Independent layered snapshots, 2 MiB encrypted chunks, manifest-only refresh, credential proof and exact cleanup passed")
+            // A cold/filtered large native read uses a protected asset only
+            // for the typed read, never for a mutation or arbitrary request.
+            let largeRead = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .nativeRead,
+                payload: .init(nativeRead: .init(resource: .tasks, ids: [], query: [])))
+            track(largeRead)
+            try await store.enqueue(largeRead, key: key)
+            _ = try await store.claim(largeRead.requestID, availability: availability, key: key)
+            let readData = Data(repeating: 42, count: 2 * 1024 * 1024)
+            let readReply = BridgeReplyEnvelope(requestID: largeRead.requestID, route: route, bridgeID: bridge,
+                state: .succeeded, httpStatus: 200, response: readData, completed: Date())
+            let readReceipt = try await BridgeAPIRunner.complete(readReply, request: largeRead,
+                store: store, key: key, authorized: { true })
+            guard readReceipt.response == nil, let receipt = readReceipt.attachment else { throw BridgeCloudError.invalidRecord }
+            let readFolder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: readFolder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: readFolder) }
+            let readDestination = readFolder.appendingPathComponent("read")
+            try await store.fetchAttachment(BridgeTicket(largeRead), receipt: receipt, key: key, destination: readDestination)
+            guard try Data(contentsOf: readDestination) == readData else { throw BridgeCloudError.invalidRecord }
+            try await store.acknowledge(BridgeTicket(largeRead), key: key)
+            let largeReadID = CKRecord.ID(recordName: "request." + largeRead.requestID.uuidString, zoneID: fixtureZone)
+            _ = try await container.privateCloudDatabase.deleteRecord(withID: largeReadID)
+            fixtureRecords.removeAll { $0 == largeReadID }
+            print("2 MiB cold native read encrypted asset receipt and exact cleanup passed")
             let health = BridgeRequestEnvelope(route: route, bridgeID: bridge, operation: .health)
             track(health)
             try await store.enqueue(health, key: key)

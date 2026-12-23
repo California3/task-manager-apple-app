@@ -52,6 +52,8 @@ private actor FakeBridge: BridgeClientTransport {
     private var pending = false
     private var readBody = Data(#"{"sessions":[]}"#.utf8)
     private var readDelay: TimeInterval = 0
+    private var readAsset = false
+    func enableReadAsset() { readAsset = true }
     private var warmed: BridgeReadSnapshot.Entry?
     private var active: BridgeReadSnapshot.Entry?
     private(set) var warmHits = 0
@@ -105,7 +107,10 @@ private actor FakeBridge: BridgeClientTransport {
         }
         var reply = BridgeReplyEnvelope(requestID: req.requestID, route: req.route, bridgeID: req.bridgeID,
                         state: .succeeded, httpStatus: 200,
-                        response: req.operation.isMutation ? Data(#"{"ok":true}"#.utf8) : readBody, completed: Date())
+                        response: req.operation == .nativeRead && readAsset ? nil : (req.operation.isMutation ? Data(#"{"ok":true}"#.utf8) : readBody), completed: Date())
+        if req.operation == .nativeRead && readAsset {
+            reply.attachment = BridgeAttachmentReceipt(bytes: 7, chunks: 1, sha256: String(repeating: "a", count: 64))
+        }
         if req.operation == .downloadFile {
             reply.attachment = BridgeAttachmentReceipt(bytes: 7, chunks: 1, sha256: String(repeating: "a", count: 64))
         }
@@ -119,7 +124,7 @@ private actor FakeBridge: BridgeClientTransport {
     func reconcile(_ ticket: BridgeTicket) async throws -> BridgeReplyEnvelope? { nil }
     func acknowledge(_ handle: BridgePendingHandle) async throws {}
     func downloadAsset(_ handle: BridgePendingHandle, receipt: BridgeAttachmentReceipt, destination: URL) async throws {
-        guard handle.request.operation == .downloadFile, receipt.bytes == 7 else { throw BridgeClientIssue.invalidResponse }
+        guard handle.request.operation == .downloadFile || (handle.request.operation == .nativeRead && readAsset), receipt.bytes == 7 else { throw BridgeClientIssue.invalidResponse }
         try Data("fixture".utf8).write(to: destination)
         if let onDownload { await onDownload() }
     }
@@ -146,6 +151,52 @@ private actor FakeBridge: BridgeClientTransport {
                 identity: identity, identityCheck: { identity }, fallbackCheck: { true })
             return (coordinator, bridge, journal)
         }
+        // Real AES-GCM persistence under deterministic test key, sandboxed
+        // directory only: no Keychain account or live CloudKit required.
+        let diskRoot = temporary.appendingPathComponent("disk")
+        let credential = Data("synthetic credential".utf8)
+        let testKey = Data(repeating: 7, count: 32)
+        let disk = BridgePresentationDisk(identity: identity, route: route, credential: credential,
+                                          root: diskRoot, testKey: testKey)!
+        let key = Data("private test session id".utf8)
+        let body = Data("confidential transcript marker".utf8)
+        let now = Date()
+        disk.save(.init(key: key, data: body, collected: now))
+        precondition(disk.load(key, after: .distantPast, age: 60)?.data == body)
+        let reopened = BridgePresentationDisk(identity: identity, route: route, credential: credential,
+                                              root: diskRoot, testKey: testKey)!
+        precondition(reopened.load(key, after: .distantPast, age: 60)?.data == body)
+        let other = BridgePresentationDisk(identity: "another", route: route, credential: credential,
+                                          root: diskRoot, testKey: testKey)!
+        let rotated = BridgePresentationDisk(identity: identity, route: route, credential: Data("new".utf8),
+                                            root: diskRoot, testKey: testKey)!
+        let differentRoute = BridgePresentationDisk(identity: identity,
+            route: .init(serverID: UUID(), credentialScope: identity), credential: credential,
+            root: diskRoot, testKey: testKey)!
+        precondition(differentRoute.load(key, after: .distantPast, age: 60) == nil)
+        precondition(other.load(key, after: .distantPast, age: 60) == nil)
+        precondition(rotated.load(key, after: .distantPast, age: 60) == nil)
+        let directory = diskRoot.appendingPathComponent("TaskManagerBridgePresentation-v1")
+        let file = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).first!
+        let ciphertext = try Data(contentsOf: file)
+        precondition(ciphertext.range(of: body) == nil && !file.lastPathComponent.contains("private test"))
+        var corrupt = ciphertext; corrupt[corrupt.startIndex] ^= 0xff
+        try corrupt.write(to: file)
+        precondition(disk.load(key, after: .distantPast, age: 60) == nil)
+        disk.save(.init(key: key, data: body, collected: now.addingTimeInterval(-120)))
+        precondition(disk.load(key, after: .distantPast, age: 60) == nil)
+        let cutoff = now.addingTimeInterval(30)
+        disk.clear(after: cutoff)
+        reopened.save(.init(key: key, data: body, collected: now))
+        precondition(reopened.load(key, after: .distantPast, age: 60) == nil)
+        precondition(abs(reopened.cutoff.timeIntervalSince(cutoff)) < 0.1)
+        let futureKey = Data("future".utf8)
+        other.save(.init(key: futureKey, data: body, collected: now.addingTimeInterval(120)))
+        precondition(other.load(futureKey, after: .distantPast, age: 300) == nil)
+        other.save(.init(key: key, data: body, collected: now))
+        other.clear()
+        precondition(other.load(key, after: .distantPast, age: 300) == nil)
+        print("PASS device-local encrypted disk cache, account and credential scoping, tamper/TTL/mutation cutoffs")
         var f = fixture("connected")
         RouteFixture.reset(.connected)
         let connected = try await f.0.perform(read)
@@ -160,6 +211,11 @@ private actor FakeBridge: BridgeClientTransport {
         let bridgedCount = await f.1.count()
         let mode = await f.0.currentMode()
         precondition(bridgedCount == 1 && mode == "bridged")
+        let assetFixture = fixture("read-asset")
+        await assetFixture.1.enableReadAsset()
+        let large = try await assetFixture.0.perform(read)
+        precondition(large.data == Data("fixture".utf8))
+        print("PASS bounded read-only queued asset retrieval")
         // A warm list is returned without creating a request; stale reads
         // return immediately, then a delayed refresh updates the cache.
         let cacheJournal = BridgeJournal(file: temporary.appendingPathComponent("cache"))

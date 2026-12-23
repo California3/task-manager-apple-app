@@ -93,6 +93,42 @@ import CryptoKit
         precondition(independent.verified(read: oneRead, material: Data("wrong".utf8), key: key, now: now) == nil)
         precondition(independent.verified(read: oneRead, material: material, key: key, now: now.addingTimeInterval(181)) == nil)
         precondition(BridgeReadCachePolicy.listInterval(list) > BridgeReadCachePolicy.listInterval(BridgeReadCachePolicy.warmReads[0]))
+        // Deterministic non-repetitive content tests chunk bounds, delta
+        // resynchronization, encryption, compression and exact integrity.
+        var rng: UInt64 = 12345
+        let large = Data((0..<(2 * 1024 * 1024)).map { _ -> UInt8 in
+            rng = rng &* 6364136223846793005 &+ 1
+            return UInt8(truncatingIfNeeded: rng >> 32)
+        })
+        let blocks = BridgeLayeredManifest.split(large)
+        precondition(blocks.count > 1 && blocks.count <= BridgeLayeredManifest.maximumBlocks)
+        precondition(blocks.allSatisfy { $0.count <= BridgeLayeredManifest.maximumBlock })
+        precondition(blocks.reduce(into: Data()) { $0.append($1) } == large)
+        var changed = large
+        changed.insert(contentsOf: Data("inserted message".utf8), at: 1024 * 1024)
+        let hashes = Set(blocks.map(BridgeLayeredManifest.digest))
+        let changedHashes = Set(BridgeLayeredManifest.split(changed).map(BridgeLayeredManifest.digest))
+        precondition(hashes.intersection(changedHashes).count >= blocks.count / 2)
+        let refs = blocks.map { BridgeLayeredManifest.Block(hash: BridgeLayeredManifest.digest($0), bytes: $0.count) }
+        let manifest = BridgeLayeredManifest(version: 2, route: route, bridgeID: hostID,
+            credentialProof: BridgeReadSnapshot.proof(material, key: key), readKey: oneKey,
+            collected: now, partial: true, bytes: large.count,
+            hash: BridgeLayeredManifest.digest(large), blocks: refs)
+        precondition(manifest.valid(read: oneRead, route: route, bridgeID: hostID, material: material, key: key, now: now))
+        precondition(!manifest.valid(read: twoRead, route: route, bridgeID: hostID, material: material, key: key, now: now))
+        precondition(!manifest.valid(read: oneRead, route: route, bridgeID: hostID, material: Data("wrong".utf8), key: key, now: now))
+        precondition(manifest.entry(large)?.partial == true && manifest.entry(changed) == nil)
+        let repetitive = Data(repeating: 65, count: BridgeLayeredManifest.maximumBlock)
+        let expected = BridgeLayeredManifest.Block(hash: BridgeLayeredManifest.digest(repetitive), bytes: repetitive.count)
+        let block = BridgeLayeredBlock(repetitive)
+        precondition(block.compressed && block.data.count < repetitive.count / 10)
+        precondition(block.decoded(expected: expected) == repetitive)
+        precondition(block.decoded(expected: refs[0]) == nil)
+        let binding = manifest.blockName(refs[0], key: key)
+        let sealedBlock = try BridgeCipher.seal(BridgeLayeredBlock(blocks[0]), key: key, binding: binding)
+        let openedBlock = try BridgeCipher.open(BridgeLayeredBlock.self, data: sealedBlock, key: key, binding: binding)
+        precondition(openedBlock.decoded(expected: refs[0]) == blocks[0])
+        print("PASS bounded 2 MiB incremental encrypted chunks, compression, expiry and credential integrity")
         print("PASS independent encrypted active keys, 200-page Wiki prefix, active roster and tiered TTL")
         print("Bridge active feed expiry, credential check and fair recently-viewed priority passed")
         print("Bridge snapshot encryption, credential binding, expiry and read-only policy passed")
