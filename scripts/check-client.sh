@@ -34,7 +34,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
   "$work/check-markdown"
 fi
 
-"$compiler" "${args[@]}" TaskManager/ScopedPluginRoute.swift ClientTests/ScopedPluginRouteCheck.swift -o "$work/check-plugin-route"
+"$compiler" "${args[@]}" TaskManager/WorkspaceNotification.swift TaskManager/ScopedPluginRoute.swift ClientTests/ScopedPluginRouteCheck.swift -o "$work/check-plugin-route"
 "$work/check-plugin-route"
 
 "$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift ClientTests/BridgeProtocolCheck.swift -o "$work/check-bridge-protocol"

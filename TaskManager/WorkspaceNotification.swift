@@ -14,18 +14,68 @@ struct WorkspaceNotification: Decodable, Identifiable, Hashable {
     var title: String { heading.isEmpty ? "Untitled notification" : heading }
     var kind: String { event.replacingOccurrences(of: "_", with: " ").capitalized }
 
-    /// The server stores the very same link in history and in webhook payloads.
-    /// Never infer an entity from the body/title or use the log's numeric ID.
+    /// The history contains the same link as the outbound Webhook payload.
     func destination(base: URL) -> WorkspaceNotificationDestination? {
-        guard let raw = link?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty, raw.utf8.count <= 8_192,
-              !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              !raw.hasPrefix("//"), !raw.contains("\\"),
-              let url = URL(string: raw, relativeTo: base)?.absoluteURL,
-              let u = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let b = URLComponents(url: base, resolvingAgainstBaseURL: false),
+        guard let link else { return nil }
+        return WorkspaceServerLink.destination(link, base: base,
+            allowSessionAlias: ["session_done", "claude-awaiting-user", "claude-session-exit"].contains(event))
+    }
+}
+
+/// Only the Task Manager service's own loopback port is a server alias.
+/// Never rewrite arbitrary local ports or external hosts. Keep the saved
+/// scheme, port and reverse-proxy mount, and never attach credentials to URLs.
+enum WorkspaceServerLink {
+    static func resolve(_ raw: String, base: URL) -> URL? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value.utf8.count <= 8_192,
+              !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !value.hasPrefix("//"), !value.contains("\\") else { return nil }
+        // Some notification producers omit the scheme.
+        if value.range(of: #"^(?i:127\.0\.0\.1|localhost|\[::1\]):7729(?:[/?#]|$)"#, options: .regularExpression) != nil {
+            value = "http://" + value
+        }
+        guard var directory = URLComponents(url: base, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(directory.scheme?.lowercased() ?? ""),
+              directory.host != nil, directory.user == nil, directory.password == nil,
+              directory.query == nil, directory.fragment == nil else { return nil }
+        if !directory.percentEncodedPath.hasSuffix("/") { directory.percentEncodedPath += "/" }
+        guard let directoryURL = directory.url,
+              let url = URL(string: value, relativeTo: directoryURL)?.absoluteURL,
+              let source = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(source.scheme?.lowercased() ?? ""),
+              source.host != nil, source.user == nil, source.password == nil else { return nil }
+        guard isLoopbackAlias(url) else { return url }
+        let path = source.percentEncodedPath
+        let lower = path.lowercased()
+        guard !lower.contains("%2f"), !lower.contains("%5c"), !lower.contains("%25"),
+              let decoded = path.removingPercentEncoding,
+              !decoded.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !decoded.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { return nil }
+        // The service link is root relative. Append its path exactly once to
+        // this device's saved proxy mount (including Executor Lock).
+        let mount = String(directory.percentEncodedPath.dropLast())
+        let sameOrigin = source.scheme?.lowercased() == directory.scheme?.lowercased()
+            && source.host?.lowercased() == directory.host?.lowercased() && source.port == directory.port
+        let alreadyMounted = sameOrigin && !mount.isEmpty && (path == mount || path.hasPrefix(mount + "/"))
+        directory.percentEncodedPath = alreadyMounted ? path : mount + (path.isEmpty ? "/" : path)
+        directory.percentEncodedQuery = source.percentEncodedQuery
+        directory.percentEncodedFragment = source.percentEncodedFragment
+        return directory.url
+    }
+
+    static func isLoopbackAlias(_ url: URL) -> Bool {
+        guard let u = URLComponents(url: url, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(u.scheme?.lowercased() ?? ""),
-              u.host != nil, u.user == nil, u.password == nil else { return nil }
+              u.port == 7729, u.user == nil, u.password == nil,
+              let host = u.host?.lowercased() else { return false }
+        return ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host)
+    }
+
+    static func destination(_ raw: String, base: URL, allowSessionAlias: Bool = false) -> WorkspaceNotificationDestination? {
+        guard let url = resolve(raw, base: base),
+              let u = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let b = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
         let sameOrigin = u.scheme?.lowercased() == b.scheme?.lowercased()
             && u.host?.lowercased() == b.host?.lowercased()
             && (u.port ?? (u.scheme == "https" ? 443 : 80)) == (b.port ?? (b.scheme == "https" ? 443 : 80))
@@ -35,11 +85,10 @@ struct WorkspaceNotification: Decodable, Identifiable, Hashable {
         // The backend emits absolute root links from its last observed Web
         // origin, which may be different from this device's saved address.
         // Only its known session events may resolve that alias locally.
-        let sessionAlias = root && ["session_done", "claude-awaiting-user", "claude-session-exit"].contains(event)
+        let sessionAlias = root && allowSessionAlias
         if u.query == nil, ((sameOrigin && (root || mount)) || sessionAlias),
-           let fragment = u.percentEncodedFragment {
-            var parser = URLComponents()
-            parser.percentEncodedQuery = fragment
+           let fragment = u.percentEncodedFragment,
+           let parser = URLComponents(string: "?" + fragment), parser.fragment == nil {
             let pairs = parser.queryItems ?? []
             let names = pairs.map(\.name)
             if Set(names).count == names.count {

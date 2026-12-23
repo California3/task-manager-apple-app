@@ -366,7 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.instances[instance] = roster
                 if instance.endswith("-000000000007"):
                     sample = self.server.instances[instance]["sample"]
-                    sample.turns = [sample.turn("assistant", "[Local fixture](https://127.0.0.1:18443/api/health)")]
+                    sample.turns = [sample.turn("assistant", "[Local fixture](http://127.0.0.1:7729/web-demo?mode=one#marker)")]
                 if instance.endswith("-000000000083"):
                     sample = self.server.instances[instance]["sample"]
                     sample.announce_ready = False
@@ -457,6 +457,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.executor_lock_route():
             return
         request = urlsplit(self.path)
+        if request.path.endswith("/web-demo") and request.path.startswith("/test-"):
+            if self.headers.get("Authorization") or self.headers.get("X-Settings-Token") or self.headers.get("X-Tab-Token") or self.headers.get("X-Proxy-Auth"):
+                return self.reply(403, {"error": "Native credentials must never reach a general web page"})
+            if parse_qs(request.query) != {"mode": ["one"]}:
+                return self.reply(400, {"error": "Query lost"})
+            body = b"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>In-app browser fixture</title><h1>In-app browser fixture</h1><p id="marker">Server route preserved</p><p id="result">Waiting</p><script>document.getElementById('result').textContent=location.hash==='#marker'?'Fragment preserved':'Fragment missing';</script>"""
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if (request.path.startswith("/admin-auth-test-") or request.path.startswith("/test-00000000-0000-0000-0000-000000000101/")) and "/plugins/pi-runner/" in request.path and "/api/plugins/pi-runner/" not in request.path:
             if request.path.endswith("/plugins/pi-runner/"):
                 content = b"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -631,10 +643,14 @@ document.querySelector('#write').onclick=async()=>{
                 {"id": 42, "ts": baseline - 30, "event": "attention", "heading": "Question is waiting",
                  "body": "Fixture notification details", "bark": 1, "webhook": 2},
             ]
-            linked = instance.endswith("-000000000116")
+            loopback = instance.endswith("-000000000117")
+            linked = instance.endswith("-000000000116") or loopback
             if linked:
                 events[1]["event"] = "claude-awaiting-user"
                 events[1]["link"] = "https://previous-web-host.invalid/#tab=claudes&claude=sample"
+                if loopback:
+                    events[1]["event"] = "webhook"
+                    events[1]["link"] = "127.0.0.1:7729/#tab=claudes&claude=sample"
             if linked or instance.endswith("-000000000115"):
                 with self.server.store_lock:
                     if not hasattr(self.server, "notice_arrivals"):
@@ -650,6 +666,9 @@ document.querySelector('#write').onclick=async()=>{
                     if linked:
                         events[-1]["event"] = "claude-session-exit"
                         events[-1]["link"] = "https://previous-web-host.invalid/#tab=claudes&claude=paused"
+                        if loopback:
+                            events[-1]["event"] = "webhook"
+                            events[-1]["link"] = "http://127.0.0.1:7729/#tab=claudes&claude=paused"
             return self.reply(200, {"events": events})
         if path == ["health"]:
             return self.reply(200, {"ok": True, "known_statuses": []})

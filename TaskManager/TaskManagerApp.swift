@@ -90,7 +90,7 @@ private struct AppWindow: View {
     @State private var moreUsesReadingSurface = false
     @State private var requestedNotification: WorkspaceNotification?
     @State private var requestedEntity: WorkspaceNotificationNavigation?
-    @State private var notificationWebPage: ScopedPluginRoute?
+    @State private var notificationWebPage: WorkspaceWebPresentation?
     @Environment(\.colorScheme) private var colorScheme
 
     private var wideViewport: Bool {
@@ -138,9 +138,9 @@ private struct AppWindow: View {
                                 selectedTab = .more
                             }
                         })
-                        .modifier(InternalPluginLinkRouter(api: api))
-                        .fullScreenCover(item: $notificationWebPage) { route in
-                            PluginWebPage(route: route, api: api)
+                        .modifier(InternalPluginLinkRouter(api: api, openEntity: { openNotificationEntity($0, api: api) }))
+                        .fullScreenCover(item: $notificationWebPage) { page in
+                            WorkspaceWebPage(page: page, api: api)
                         }
                     } else {
                         WorkspaceView(api: nil) { showingSettings = true }
@@ -182,6 +182,16 @@ private struct AppWindow: View {
             if let key = launchEnvironment["TM_UI_FIXTURE"],
                let instance = UUID(uuidString: key),
                let url = URL(string: "\(fixtureScheme)://127.0.0.1:\(fixturePort)/test-" + instance.uuidString) {
+                if let kind = launchEnvironment["TM_UI_FIXTURE_PROXY_KIND"].flatMap(ServerRoute.init(rawValue:)),
+                   kind.isProxy, let port = launchEnvironment["TM_UI_FIXTURE_PROXY_PORT"],
+                   var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+                    components.host = "tm-browser-fixture.local"
+                    if let proxiedURL = components.url,
+                       let proxy = try? ServerProxySettings(host: "127.0.0.1", port: port, username: "").tunnel(route: kind, password: "") {
+                        api = TaskManagerAPI(baseURL: proxiedURL, token: "simulator-only", appScopedProxy: proxy)
+                        return
+                    }
+                }
                 api = TaskManagerAPI(baseURL: url, token: "simulator-only")
                 return
             }
@@ -364,14 +374,7 @@ private struct AppWindow: View {
             requestedEntity = .init(destination: target)
             selectedTab = .wiki
         case .web(let url):
-            // Known scoped server pages keep the active connection and its
-            // authentication. Other explicit HTTP(S) links open normally,
-            // without native credentials or app proxy privileges.
-            if let route = ScopedPluginRoute.recognize(url, base: api.baseURL) {
-                notificationWebPage = route
-            } else {
-                UIApplication.shared.open(url)
-            }
+            notificationWebPage = WorkspaceWebPresentation(url: url, api: api)
         }
     }
 

@@ -19,7 +19,7 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil, inspectKeyboard: Bool = false) throws -> XCUIApplication {
+    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil, inspectKeyboard: Bool = false, proxyKind: String? = nil) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("The HTTPS peer runs on the simulator host.")
         #else
@@ -32,6 +32,13 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         if !login, ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
             app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        }
+        if let proxyKind {
+            guard let proxyPort = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PROXY_PORT"] else {
+                throw XCTSkip("Requires the local, restricted browser proxy fixture.")
+            }
+            app.launchEnvironment["TM_UI_FIXTURE_PROXY_KIND"] = proxyKind
+            app.launchEnvironment["TM_UI_FIXTURE_PROXY_PORT"] = proxyPort
         }
         if attachmentFixture { app.launchEnvironment["TM_UI_ATTACHMENT_FIXTURE"] = "1" }
         if sid == "scroll-stress" { app.launchEnvironment["TM_UI_TRANSCRIPT_EXTENT"] = "1" }
@@ -1535,7 +1542,17 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testNotificationOpenUsesLinkedSessionFromBannerAndHistory() throws {
-        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000116"
+        try verifyNotificationEntityNavigation(suffix: "116")
+    }
+
+    @MainActor
+    func testLoopbackNotificationUsesConfiguredServer() throws {
+        try verifyNotificationEntityNavigation(suffix: "117")
+    }
+
+    @MainActor
+    private func verifyNotificationEntityNavigation(suffix: String) throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000" + suffix
         let app = try openChat(fixture: fixture)
         let open = app.buttons["workspace-notification-open"].firstMatch
         XCTAssertTrue(open.waitForExistence(timeout: 22))
@@ -4642,15 +4659,36 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testFocusedComposerDoesNotSwallowMarkdownLink() throws {
-        let app = try openChat("sample", fixture: "00000000-0000-4000-8000-000000000007")
+        try verifyInAppWebNavigation()
+    }
+
+    @MainActor
+    func testInAppWebBrowserReusesSOCKS5Proxy() throws {
+        try verifyInAppWebNavigation(proxyKind: "socks5")
+    }
+
+    @MainActor
+    func testInAppWebBrowserReusesHTTPProxy() throws {
+        try verifyInAppWebNavigation(proxyKind: "httpProxy")
+    }
+
+    @MainActor
+    private func verifyInAppWebNavigation(proxyKind: String? = nil) throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000007"
+        let app = try openChat("sample", fixture: fixture, proxyKind: proxyKind)
         let editor = app.textViews["chat-composer"]
         editor.tap()
         editor.typeText("keep me")
         let link = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Local fixture'")).firstMatch
         XCTAssertTrue(link.waitForExistence(timeout: 5))
         link.tap()
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8), "The local HTTPS link should open on the first tap.")
-        app.activate()
+        XCTAssertTrue(app.staticTexts["Server route preserved"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["Fragment preserved"].exists)
+        XCTAssertEqual(app.state, .runningForeground, "HTTP(S) links stay inside the app")
+        capture("In-app WebView opens rebased loopback link")
+        let close = app.buttons["workspace-browser-close"].firstMatch
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
         waitForValue("keep me", in: editor)
     }
 

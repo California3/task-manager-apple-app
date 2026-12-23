@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import WebKit
 import UIKit
+import Network
 
 extension TaskManagerAPI {
     func scopedPluginResponse(_ incoming: URLRequest, route: ScopedPluginRoute) async throws -> PlainTextTransport.Response {
@@ -86,7 +87,7 @@ private final class PluginWebBridge: NSObject, WKURLSchemeHandler, WKScriptMessa
             do {
                 let response = try await api.scopedPluginResponse(request, route: route)
                 guard self.tasks.removeValue(forKey: id) != nil, !Task.isCancelled else { return }
-                if local == route.entry && (!(200..<300).contains(response.status) || response.header("content-type")?.lowercased().contains("text/html") != true) {
+                if route.upstream(local, method: method) == route.upstream(route.entry, method: method) && (!(200..<300).contains(response.status) || response.header("content-type")?.lowercased().contains("text/html") != true) {
                     task.didFailWithError(URLError(.badServerResponse)); return
                 }
                 var headers = response.headers.filter { Self.responseHeaders.contains($0.key) }
@@ -190,20 +191,243 @@ private final class PluginWebBridge: NSObject, WKURLSchemeHandler, WKScriptMessa
     """
 }
 
-/// Apply at the workspace root to handle recognized same-server links in
-/// Markdown and other native Link controls using the same standalone page.
+/// One presentation path for native Markdown, notifications, and explicitly
+/// tapped plugin links. Known server plugins retain their scoped native auth.
+/// Ordinary websites use WebKit's real HTTP(S) origins, isolated from that auth.
+struct WorkspaceWebPresentation: Identifiable {
+    let id = UUID()
+    let url: URL
+    let scopedRoute: ScopedPluginRoute?
+
+    init(url: URL, api: TaskManagerAPI) {
+        self.url = url
+        scopedRoute = ScopedPluginRoute.recognize(url, base: api.baseURL)
+    }
+}
+
+struct WorkspaceWebPage: View {
+    let page: WorkspaceWebPresentation
+    let api: TaskManagerAPI
+
+    var body: some View {
+        if let route = page.scopedRoute {
+            PluginWebPage(route: route, api: api)
+        } else {
+            WorkspaceBrowserPage(url: page.url, api: api)
+        }
+    }
+}
+
 struct InternalPluginLinkRouter: ViewModifier {
     let api: TaskManagerAPI
-    @State private var page: ScopedPluginRoute?
+    let openEntity: (WorkspaceNotificationDestination) -> Void
     func body(content: Content) -> some View {
-        content
-            .environment(\.openURL, OpenURLAction { url in
-                if let route = ScopedPluginRoute.recognize(url, base: api.baseURL) {
-                    page = route; return .handled
+        content.environment(\.openURL, OpenURLAction { url in
+            guard let target = WorkspaceServerLink.destination(url.absoluteString, base: api.baseURL) else {
+                // Malformed HTTP(S) and unsafe loopback links do not escape.
+                if ["http", "https"].contains(url.scheme?.lowercased() ?? "") { return .discarded }
+                return .systemAction // non-web actions such as mailto, tel
+            }
+            openEntity(target)
+            return .handled
+        })
+    }
+}
+
+/// Real web pages keep normal WebKit behavior, including navigation, JS and
+/// cookies, but use a page-local, nonpersistent store. No Panel, Admin,
+/// Executor or Bridge credentials are injected. The same opt-in Network
+/// proxy (including the embedded tailnet SOCKS endpoint) handles all WebKit
+/// requests and disallows fallback. Executor Lock isn't a generic web proxy.
+private struct WorkspaceBrowserPage: View {
+    let url: URL
+    let api: TaskManagerAPI
+    @Environment(\.dismiss) private var dismiss
+    @State private var ready = false
+    @State private var loading = true
+    @State private var failure: String?
+    @State private var title: String = ""
+    @State private var canvas = UIColor.systemBackground
+    @State private var reload = UUID()
+    @State private var goBack = UUID()
+    @State private var canGoBack = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if api.executorProxy != nil {
+                    ContentUnavailableView("Web connection unavailable", systemImage: "lock.shield",
+                        description: Text("Executor Lock supports authenticated Task Manager pages, not arbitrary website browsing. No direct connection was attempted."))
+                } else {
+                    BridgeDirectOnlyGate(api: api, ready: $ready) {
+                        ZStack {
+                            WorkspaceBrowserContainer(url: url, base: api.baseURL, proxy: api.scopedProxy,
+                                loading: $loading, failure: $failure, title: $title, canvas: $canvas,
+                                canGoBack: $canGoBack, goBack: goBack).id(reload)
+                            if loading { ProgressView().controlSize(.large) }
+                            if let failure {
+                                ContentUnavailableView {
+                                    Label("Couldn’t open page", systemImage: "network.slash")
+                                } description: { Text(failure) } actions: {
+                                    Button("Retry") { refresh() }.buttonStyle(.borderedProminent)
+                                }
+                                .background(Color(uiColor: .systemBackground))
+                            }
+                        }
+                    }
                 }
-                return .systemAction
-            })
-            .fullScreenCover(item: $page) { route in PluginWebPage(route: route, api: api) }
+            }
+            .modifier(FullPageWebViewport(canvas: canvas, title: title.isEmpty ? (url.host ?? "Web page") : title))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close", systemImage: "xmark") { dismiss() }
+                        .accessibilityIdentifier("workspace-browser-close")
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if canGoBack {
+                        Button("Back", systemImage: "chevron.left") { goBack = UUID() }
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if api.executorProxy == nil && (!api.hasResourceRouter || ready) {
+                        Button("Reload", systemImage: "arrow.clockwise") { refresh() }
+                    }
+                }
+            }
+        }
+        .accessibilityIdentifier("workspace-browser-page")
+    }
+
+    private func refresh() {
+        failure = nil; loading = true; canGoBack = false; reload = UUID()
+    }
+}
+
+private struct WorkspaceBrowserContainer: UIViewRepresentable {
+    @Environment(\.sideRailWebViewport) private var sideRailWebViewport
+    @Environment(\.webNativeTopBoundary) private var webNativeTopBoundary
+    @Environment(\.webTitleVisibility) private var webTitleVisibility
+    let url: URL
+    let base: URL
+    let proxy: ServerProxyTunnel?
+    @Binding var loading: Bool
+    @Binding var failure: String?
+    @Binding var title: String
+    @Binding var canvas: UIColor
+    @Binding var canGoBack: Bool
+    let goBack: UUID
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        let store = WKWebsiteDataStore.nonPersistent()
+        if let proxy { store.proxyConfigurations = [proxy.configuration] }
+        config.websiteDataStore = store
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // Alternate network transports can circumvent WebKit proxy routing.
+        if proxy != nil {
+            config.userContentController.addUserScript(WKUserScript(source: """
+                for (const name of ['RTCPeerConnection','webkitRTCPeerConnection','WebTransport']) {
+                    try { Object.defineProperty(globalThis, name, {value:undefined,writable:false,configurable:false}); } catch (_) {}
+                }
+                """, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
+        let web = FullPageWKWebView(frame: .zero, configuration: config)
+        web.usesSideRail = sideRailWebViewport
+        web.nativeTopBoundary = webNativeTopBoundary
+        web.configureTitleVisibility(webTitleVisibility)
+        web.accessibilityIdentifier = "workspace-browser-webview"
+        web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
+        context.coordinator.canvasObserver.start(web) { [weak coordinator = context.coordinator] color in
+            guard let coordinator, !coordinator.owner.canvas.isEqual(color) else { return }
+            coordinator.owner.canvas = color
+        }
+        web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        return web
+    }
+
+    func updateUIView(_ web: WKWebView, context: Context) {
+        context.coordinator.owner = self
+        if let web = web as? FullPageWKWebView {
+            web.usesSideRail = sideRailWebViewport
+            web.nativeTopBoundary = webNativeTopBoundary
+            web.configureTitleVisibility(webTitleVisibility)
+        }
+        if context.coordinator.backCommand != goBack {
+            context.coordinator.backCommand = goBack
+            if web.canGoBack { web.goBack() }
+        }
+    }
+
+    static func dismantleUIView(_ web: WKWebView, coordinator: Coordinator) {
+        coordinator.canvasObserver.stop()
+        (web as? FullPageWKWebView)?.configureTitleVisibility(nil)
+        web.stopLoading(); web.navigationDelegate = nil; web.uiDelegate = nil
+    }
+
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var owner: WorkspaceBrowserContainer
+        var backCommand: UUID
+        let canvasObserver = FullPageWebCanvasObserver()
+        init(_ owner: WorkspaceBrowserContainer) { self.owner = owner; backCommand = owner.goBack }
+
+        private func isWeb(_ url: URL) -> Bool {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  ["http","https"].contains(parts.scheme?.lowercased() ?? ""), parts.host != nil,
+                  parts.user == nil, parts.password == nil else { return false }
+            return true
+        }
+        func webView(_ web: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            guard let url = action.request.url else { decisionHandler(.cancel); return }
+            // Allow harmless blank/embedded frames; never invoke another app.
+            if action.targetFrame?.isMainFrame == false, ["about","blob","data"].contains(url.scheme ?? "") {
+                decisionHandler(.allow); return
+            }
+            guard isWeb(url) else { decisionHandler(.cancel); return }
+            if WorkspaceServerLink.isLoopbackAlias(url), url != owner.url,
+               WorkspaceServerLink.resolve(url.absoluteString, base: owner.base) != url || !TaskManagerAPI.sameOrigin(url, owner.base) {
+                // Only explicit links on an already connected service page
+                // may translate a service-local alias; never redirects from
+                // unrelated external websites.
+                decisionHandler(.cancel)
+                if action.navigationType == .linkActivated,
+                   action.targetFrame?.isMainFrame != false,
+                   let source = web.url, TaskManagerAPI.sameOrigin(source, owner.base),
+                   let mapped = WorkspaceServerLink.resolve(url.absoluteString, base: owner.base) {
+                    web.load(URLRequest(url: mapped))
+                }
+                return
+            }
+            decisionHandler(.allow)
+        }
+        func webView(_ web: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if action.navigationType == .linkActivated, let url = action.request.url, isWeb(url) {
+                if WorkspaceServerLink.isLoopbackAlias(url) {
+                    if let source = web.url, TaskManagerAPI.sameOrigin(source, owner.base),
+                       let mapped = WorkspaceServerLink.resolve(url.absoluteString, base: owner.base) {
+                        web.load(URLRequest(url: mapped))
+                    }
+                } else { web.load(action.request) }
+            }
+            return nil
+        }
+        func webView(_ web: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            owner.loading = true; owner.failure = nil
+        }
+        func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
+            owner.loading = false; owner.canGoBack = web.canGoBack; owner.title = web.title ?? ""
+        }
+        func webView(_ web: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
+        func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
+        private func failed(_ error: Error) {
+            guard (error as NSError).code != NSURLErrorCancelled else { return }
+            owner.loading = false
+            owner.failure = "Check the website and configured connection. The app did not switch to a different connection."
+        }
     }
 }
 
@@ -484,6 +708,7 @@ struct PluginWebPage: View {
     @State private var loading = true
     @State private var error: String?
     @State private var outside: URL?
+    @State private var linkedPage: WorkspaceWebPresentation?
     @State private var showPluginConfiguration = false
     @State private var showAdminUnlock = false
     @State private var manualAdminKey = ""
@@ -548,10 +773,15 @@ struct PluginWebPage: View {
                     }
                 }
             }
-            .alert("Open external website?", isPresented: Binding(get: { outside != nil }, set: { if !$0 { outside = nil } })) {
-                Button("Open in Browser") { if let url = outside { UIApplication.shared.open(url) }; outside = nil }
-                Button("Cancel", role: .cancel) { outside = nil }
-            } message: { Text(outside?.host ?? "") }
+            .onChange(of: outside) { _, value in
+                guard let value else { return }
+                linkedPage = WorkspaceWebPresentation(url: value, api: api)
+                outside = nil
+            }
+            .fullScreenCover(item: $linkedPage) { page in
+                // Break recursive opaque View types at the navigation boundary.
+                AnyView(WorkspaceWebPage(page: page, api: api))
+            }
         }
     }
     private func refresh() { error = nil; loading = true; reload = UUID() }
@@ -649,14 +879,18 @@ private struct PluginWebContainer: UIViewRepresentable {
             if parent.route.upstream(url, method: action.request.httpMethod ?? "GET") != nil {
                 decisionHandler(.allow)
             } else {
-                if action.navigationType == .linkActivated, parent.route.isExternal(url) { parent.outside = url }
                 decisionHandler(.cancel)
+                if action.navigationType == .linkActivated {
+                    if let local = parent.route.localLoopbackLink(url) { webView.load(URLRequest(url: local)) }
+                    else if let resolved = WorkspaceServerLink.resolve(url.absoluteString, base: parent.api.baseURL) { parent.outside = resolved }
+                }
             }
         }
         func webView(_ webView: WKWebView, createWebViewWith config: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let url = action.request.url, action.navigationType == .linkActivated {
                 if parent.route.upstream(url, method: "GET") != nil { webView.load(action.request) }
-                else if parent.route.isExternal(url) { parent.outside = url }
+                else if let local = parent.route.localLoopbackLink(url) { webView.load(URLRequest(url: local)) }
+                else if let resolved = WorkspaceServerLink.resolve(url.absoluteString, base: parent.api.baseURL) { parent.outside = resolved }
             }; return nil
         }
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { parent.loading = false }

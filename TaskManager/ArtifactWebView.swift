@@ -89,6 +89,7 @@ struct ArtifactWebView: View {
     @State private var attempt = 0
     @State private var canvas = UIColor.systemBackground
     @State private var bridgeWebReady = false
+    @State private var linkedPage: WorkspaceWebPresentation?
 
     var body: some View {
         BridgeDirectOnlyGate(api: api, ready: $bridgeWebReady) {
@@ -96,7 +97,12 @@ struct ArtifactWebView: View {
             if let url = api.artifactViewerURL(session: sessionID, artifact: artifactID) {
                 ArtifactBrowser(url: url, proxy: api.scopedProxy,
                                 executorAPI: api.executorProxy == nil ? nil : api,
-                                loading: $loading, failure: $failure, canvas: $canvas)
+                                loading: $loading, failure: $failure, canvas: $canvas,
+                                openLink: { url in
+                                    if let mapped = WorkspaceServerLink.resolve(url.absoluteString, base: api.baseURL) {
+                                        linkedPage = WorkspaceWebPresentation(url: mapped, api: api)
+                                    }
+                                })
                     .id(attempt)
                     .overlay {
                         if let failure {
@@ -125,6 +131,9 @@ struct ArtifactWebView: View {
         .modifier(FullPageWebViewport(canvas: canvas, title: title))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("artifact-viewer")
+        .fullScreenCover(item: $linkedPage) { page in
+            WorkspaceWebPage(page: page, api: api)
+        }
     }
 }
 
@@ -138,6 +147,7 @@ private struct ArtifactBrowser: UIViewRepresentable {
     @Binding var loading: Bool
     @Binding var failure: String?
     @Binding var canvas: UIColor
+    let openLink: (URL) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -189,6 +199,7 @@ private struct ArtifactBrowser: UIViewRepresentable {
         browser.nativeTopBoundary = webNativeTopBoundary
         browser.configureTitleVisibility(webTitleVisibility)
         browser.navigationDelegate = context.coordinator
+        browser.uiDelegate = context.coordinator
         context.coordinator.observeCanvas(browser)
         browser.isOpaque = false
         browser.backgroundColor = .clear
@@ -237,7 +248,7 @@ private struct ArtifactBrowser: UIViewRepresentable {
         }
     }
 
-    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         var owner: ArtifactBrowser
         let canvasObserver = FullPageWebCanvasObserver()
         func observeCanvas(_ web: WKWebView) {
@@ -274,6 +285,13 @@ private struct ArtifactBrowser: UIViewRepresentable {
                 return
             }
             let allowedPage = allowsPluginPage(url)
+            if !allowedPage, action.navigationType == .linkActivated,
+               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+               url.user == nil, url.password == nil {
+                decisionHandler(.cancel)
+                owner.openLink(url)
+                return
+            }
             #if DEBUG
             if handler != nil {
                 Logger(subsystem: "com.california3.taskmanager.routeui", category: "RouteArtifact").debug("Action: scheme=\(url.scheme ?? "none", privacy: .public), main=\(action.targetFrame?.isMainFrame ?? false, privacy: .public), frame=\(action.targetFrame != nil, privacy: .public), page=\(allowedPage, privacy: .public), sameOrigin=\(TaskManagerAPI.sameOrigin(url, self.expectedURL), privacy: .public)")
@@ -295,6 +313,15 @@ private struct ArtifactBrowser: UIViewRepresentable {
                 let localFrame = ["about", "blob"].contains(url.scheme?.lowercased() ?? "")
                 decisionHandler(localFrame || TaskManagerAPI.sameOrigin(url, expectedURL) ? .allow : .cancel)
             }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith config: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if action.navigationType == .linkActivated, let url = action.request.url,
+               ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.user == nil, url.password == nil {
+                owner.openLink(url)
+            }
+            return nil
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,

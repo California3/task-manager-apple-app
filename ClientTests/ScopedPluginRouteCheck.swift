@@ -21,6 +21,16 @@ import Foundation
         precondition(recognized.upstream(recognized.entry,method:"GET")?.absoluteString == base.absoluteString+"/plugins/notebook/path?a=1")
         precondition(ScopedPluginRoute.recognize(URL(string:"http://example.invalid:7729/plugins/notebook/")!,base:base) == nil)
         precondition(ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/api/settings")!,base:base) == nil)
+        let localURL = URL(string:"http://127.0.0.1:7729/plugins/notebook/path?a=%2B#note")!
+        let loop = ScopedPluginRoute.recognize(localURL, base:base)!
+        precondition(loop.entry.fragment == "note")
+        precondition(loop.upstream(loop.entry,method:"GET")?.absoluteString == base.absoluteString + "/plugins/notebook/path?a=%2B")
+        let scoped = r.localLoopbackLink(localURL)!
+        precondition(scoped.host == r.entry.host && scoped.fragment == "note")
+        precondition(r.upstream(scoped, method:"GET")?.absoluteString == base.absoluteString + "/plugins/notebook/path?a=%2B")
+        precondition(r.localLoopbackLink(URL(string:"http://localhost:7729/plugins/other/")!) == nil)
+        precondition(!r.isExternal(localURL))
+        precondition(ScopedPluginRoute.recognize(URL(string:"http://127.0.0.1:7729/api/settings")!,base:base) == nil)
         let pi = ScopedPluginRoute(base:base,title:"Pi",pluginID:"pi-runner")!
         func piURL(_ path: String) -> URL { URL(string: path, relativeTo: pi.entry)!.absoluteURL }
         precondition(pi.supportsAdminAuthentication && pi.allowsSettingsToken(piURL("api/config"), method: "GET"))

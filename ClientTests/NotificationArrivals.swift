@@ -40,6 +40,26 @@ import Foundation
         precondition(target("https://other.example/#tab=claudes&claude=foreign", event: "webhook") == .web(URL(string: "https://other.example/#tab=claudes&claude=foreign")!))
         precondition(target("#tab=claudes&claude=first&claude=second") == .web(URL(string: "#tab=claudes&claude=first&claude=second", relativeTo: base)!.absoluteURL))
         precondition(target("#tab=claudes&claude=%2F") == .web(URL(string: "#tab=claudes&claude=%2F", relativeTo: base)!.absoluteURL))
+        // Loopback aliases are recognized regardless of event name.
+        precondition(target("http://127.0.0.1:7729/#tab=claudes&claude=paused", event: "webhook") == .session("paused", event: nil))
+        precondition(target("127.0.0.1:7729/#tab=tasks&task=job-1", event: "webhook") == .task("job-1"))
+        precondition(target("http://localhost:7729/#tab=wiki&page=docs") == .wiki("docs"))
+        precondition(target("http://[::1]:7729/#tab=claudes&claude=abc", event: "webhook") == .session("abc", event: nil))
+        let original = "http://127.0.0.1:7729/plugins/notebook/view?ref=a%2Bb#part%201"
+        let mapped = URL(string: base.absoluteString + "plugins/notebook/view?ref=a%2Bb#part%201")!
+        precondition(target(original) == .web(mapped))
+        precondition(WorkspaceServerLink.resolve(original, base: URL(string:"https://saved.example/api/proxy/executor/7729")!) == mapped)
+        precondition(WorkspaceServerLink.resolve(original, base: URL(string:"http://10.0.0.1:7729")!)?.absoluteString == "http://10.0.0.1:7729/plugins/notebook/view?ref=a%2Bb#part%201")
+        let localMount = URL(string:"http://127.0.0.1:7729/nested")!
+        let mappedLocal = WorkspaceServerLink.resolve(original, base: localMount)!
+        precondition(WorkspaceServerLink.resolve(mappedLocal.absoluteString, base: localMount) == mappedLocal)
+        for unchanged in ["http://127.0.0.1:8080/", "http://localhost.example:7729/", "https://example.org:7729/"] {
+            precondition(WorkspaceServerLink.resolve(unchanged, base: base)?.absoluteString == unchanged)
+        }
+        precondition(target("http://127.0.0.1:7729/%2e%2e/admin") == nil)
+        precondition(target("http://127.0.0.1:7729/foo%2fbar") == nil)
+        precondition(target("http://127.0.0.1:7729@host.invalid/") == nil)
+        precondition(target("http://127.0.0.1:7729/%252e%252e") == nil)
         let wire = Data(#"{"id":12,"ts":10000,"event":"claude-awaiting-user","heading":"Waiting","link":"https://old-web-origin.example/#tab=claudes&claude=abc"}"#.utf8)
         let decoded = try! JSONDecoder().decode(WorkspaceNotification.self, from: wire)
         precondition(decoded.destination(base: base) == .session("abc", event: nil))

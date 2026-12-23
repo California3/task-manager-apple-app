@@ -12,6 +12,7 @@ struct ScopedPluginRoute: Identifiable {
     private let host: String
     private var initialPath: String?
     private var initialQuery: String?
+    private var initialFragment: String?
     static let scheme = "tmplugin"
     private static let builtinAPIs: [String: [String]] = [
         "easy-setup": ["/api/easy-setup", "/api/settings"],
@@ -46,12 +47,14 @@ struct ScopedPluginRoute: Identifiable {
         let directory = !builtin || ["/spends", "/reports", "/crontab"].contains(scope)
         c.percentEncodedPath = initialPath ?? (prefix + scope + (directory ? "/" : ""))
         c.percentEncodedQuery = initialQuery
+        c.percentEncodedFragment = initialFragment
         return c.url!
     }
 
     /// Recognize only explicitly configured same-server web links (not arbitrary APIs or hosts).
     static func recognize(_ url: URL, base: URL) -> Self? {
-        guard let u = URLComponents(url: url, resolvingAgainstBaseURL: false),
+        guard let resolved = WorkspaceServerLink.resolve(url.absoluteString, base: base),
+              let u = URLComponents(url: resolved, resolvingAgainstBaseURL: false),
               let b = URLComponents(url: base, resolvingAgainstBaseURL: false),
               u.scheme?.lowercased() == b.scheme?.lowercased(), u.host?.lowercased() == b.host?.lowercased(),
               (u.port ?? (u.scheme == "https" ? 443 : 80)) == (b.port ?? (b.scheme == "https" ? 443 : 80)),
@@ -71,6 +74,7 @@ struct ScopedPluginRoute: Identifiable {
         let path = relative == result.scope && (!result.builtin || ["/spends", "/reports", "/crontab"].contains(result.scope))
             ? u.percentEncodedPath + "/" : u.percentEncodedPath
         result.initialPath = path; result.initialQuery = u.percentEncodedQuery
+        result.initialFragment = u.percentEncodedFragment
         guard result.upstream(result.entry, method: "GET") != nil else { return nil }
         return result
     }
@@ -143,7 +147,20 @@ struct ScopedPluginRoute: Identifiable {
             allowsSettingsToken(local, method: method)
     }
 
+    /// Translate an explicitly tapped absolute service link to this view's
+    /// isolated origin. Reject links outside the already granted plugin scope.
+    func localLoopbackLink(_ url: URL) -> URL? {
+        guard WorkspaceServerLink.isLoopbackAlias(url),
+              let resolved = WorkspaceServerLink.resolve(url.absoluteString, base: base),
+              let target = Self.recognize(resolved, base: base), target.scope == scope,
+              var local = URLComponents(url: target.entry, resolvingAgainstBaseURL: false) else { return nil }
+        local.host = host
+        guard let result = local.url, upstream(result, method: "GET") != nil else { return nil }
+        return result
+    }
+
     func isExternal(_ url: URL) -> Bool {
+        guard !WorkspaceServerLink.isLoopbackAlias(url) else { return false }
         guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false), let b = URLComponents(url: base, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(c.scheme?.lowercased() ?? ""), let host = c.host,
               c.user == nil, c.password == nil else { return false }
