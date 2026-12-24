@@ -1675,6 +1675,7 @@ private struct SessionDetailToolbarCompression: ViewModifier {
 
 private struct TranscriptView: View {
     @Environment(\.workspaceUsesSideTabs) private var workspaceUsesSideTabs
+    @Environment(\.chatContextTabVisible) private var chatTabVisible
     let api: TaskManagerAPI
     let conversation: Conversation
     let duoHingeClosed: Bool?
@@ -1854,6 +1855,14 @@ private struct TranscriptView: View {
     @State private var transcriptReloadRequest: UUID?
     @State private var initialProgressVisible = false
     @State private var initialHistoryError: String?
+    @State private var initialLifecycleSettled = false
+
+    // Only the history and core lifecycle/queue/capability requests compete
+    // for startup capacity. All optional decorations start after the first
+    // canonical page and lifecycle attempt, independently of one another.
+    private var canLoadAuxiliary: Bool {
+        history.loaded && initialLifecycleSettled && scenePhase == .active && chatTabVisible
+    }
 
     private var supportsComposer: Bool {
         ["sdk", "codex"].contains(conversation.runner ?? "") && conversation.locked != true
@@ -2583,7 +2592,7 @@ private struct TranscriptView: View {
                         ChatComposer(api: api, conversation: conversation, draft: $draft, selection: $draftSelection,
                                      attachments: $draftFiles, focused: $composerFocused,
                                      mode: $composerMode, canChooseMode: canChooseMode,
-                                     supportsContextUsage: supportsContextUsage && !showsSessionDetails
+                                     supportsContextUsage: supportsContextUsage && canLoadAuxiliary && !showsSessionDetails
                                          && !showsWorkspaceFiles && detailPage == .chat && panel == nil
                                          && inlineArtifactReference == nil,
                                      showsInlineSessionTools: !usesDuoOuterToolbar, pinCount: pins.ids.count,
@@ -2621,10 +2630,10 @@ private struct TranscriptView: View {
         .onGeometryChange(for: Bool.self) { $0.size.width >= 550 } action: { fits in
             timelinePreviewFits = fits
         }
-        .task(id: allowsTimelinePreview && timelinePreviewFits && !showsSessionDetails
-              && supportsComposer && !paused && scenePhase == .active) {
-            guard allowsTimelinePreview, timelinePreviewFits, !showsSessionDetails,
-                  supportsComposer, !paused, scenePhase == .active else { return }
+        .task(id: canLoadAuxiliary && allowsTimelinePreview && timelinePreviewFits && !showsSessionDetails
+              && supportsComposer && !paused) {
+            guard canLoadAuxiliary, allowsTimelinePreview, timelinePreviewFits, !showsSessionDetails,
+                  supportsComposer, !paused else { return }
             while !Task.isCancelled {
                 if let timeline = try? await api.sessionTimeline(conversation.id), !Task.isCancelled {
                     let newest = SessionTimelineEntry.parse(timeline.markdown).first(where: { $0.clock != nil })
@@ -2850,16 +2859,33 @@ private struct TranscriptView: View {
                 }
             }
         }
-        .task { await pins.reload(api, session: conversation.id) }
+        .task(id: canLoadAuxiliary) {
+            guard canLoadAuxiliary else { return }
+            while !Task.isCancelled {
+                await pins.reload(api, session: conversation.id)
+                if pins.loaded && pins.error == nil { return }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
         .task(id: conversation.runner) {
             canChooseMode = false
             supportsContextUsage = false
-            guard let runner = conversation.runner,
-                  let controls = try? await api.controls(for: runner), !Task.isCancelled else { return }
-            canChooseMode = controls.supports("composer_modes")
-            supportsContextUsage = controls.supports("context_usage")
-            if let fork = controls.features?["fork"] ?? controls.capabilities?["fork"] {
-                messageForkCapability = controls.available != false && fork.supported
+            messageForkCapability = nil
+            guard let runner = conversation.runner else { return }
+            var retry: Double = 15
+            // Mode/capability availability is useful to the composer but may
+            // arrive later than the canonical history. Never fail the chat.
+            while !Task.isCancelled {
+                if let controls = try? await api.controls(for: runner), !Task.isCancelled {
+                    canChooseMode = controls.supports("composer_modes")
+                    supportsContextUsage = controls.supports("context_usage")
+                    if let fork = controls.features?["fork"] ?? controls.capabilities?["fork"] {
+                        messageForkCapability = controls.available != false && fork.supported
+                    }
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(retry)) } catch { return }
+                retry = min(retry * 2, 60)
             }
         }
         .confirmationDialog(forkPoint == nil ? "Fork conversation?" : "Fork through this message?",
@@ -2971,11 +2997,17 @@ private struct TranscriptView: View {
                 if delay >= 600 && !history.hasAcceptedEcho { return }
             }
         }
-        .task(id: streamBusy == true) { await refreshComposerArtifacts() }
-        .task(id: [scenePhase == .active, paused, streamBusy == true,
+        .task(id: [canLoadAuxiliary, streamBusy == true]) {
+            guard canLoadAuxiliary else { return }
+            while !Task.isCancelled {
+                await refreshComposerArtifacts()
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+            }
+        }
+        .task(id: [canLoadAuxiliary, paused, streamBusy == true,
                    conversation.runningTasks != nil, conversation.runningBgTasks != nil,
                    conversation.rosterWatchers != nil]) {
-            guard scenePhase == .active else { return }
+            guard canLoadAuxiliary else { return }
             while !Task.isCancelled {
                 await refreshWorkerAndWatcherCounts()
                 do { try await Task.sleep(for: .seconds(8)) } catch { return }
@@ -3746,7 +3778,11 @@ private struct TranscriptView: View {
                 }
             }
         }
-        guard !Task.isCancelled, conversation.locked != true, let runner = conversation.runner else { return }
+        guard !Task.isCancelled else { return }
+        guard conversation.locked != true, let runner = conversation.runner else {
+            initialLifecycleSettled = true
+            return
+        }
         var attempt = 0
         while !Task.isCancelled {
             let explicit = canStart
@@ -3759,6 +3795,7 @@ private struct TranscriptView: View {
                 let state = try await api.sessionState(conversation.id, runner: runner,
                     bridgePresentationOnly: isBridgePresentation)
                 try Task.checkCancellation()
+                initialLifecycleSettled = true
                 let currentRoute = await api.currentRouteMode()
                 if currentRoute == "bridged" || currentRoute == "cached" {
                     // Poll canonical history instead of opening or faking a
@@ -3919,6 +3956,7 @@ private struct TranscriptView: View {
                 resetRunnerQuestions()
             } catch {
                 if Task.isCancelled { return }
+                initialLifecycleSettled = true
                 liveConfirmed = false
                 bridgeRunningConfirmed = false
                 if explicit && resuming {

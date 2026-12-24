@@ -26,6 +26,7 @@
       "selectedTests": [
         "WorkspaceFlowTests/testPhoneComposerClearsBottomChrome()",
         "WorkspaceFlowTests/testChatStaysOpenWhenContextFailsAndRosterRowDisappears()",
+        "WorkspaceFlowTests/testChatLoadsCoreBeforeAuxiliaryAndRetriesContext404()",
         "WorkspaceFlowTests/testPadComposerHasRestingBottomGutter()",
         "WorkspaceFlowTests/testInspectSessionActivity()"
       ]

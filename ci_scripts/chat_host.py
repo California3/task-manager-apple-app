@@ -656,6 +656,28 @@ document.querySelector('#write').onclick=async()=>{
             self.wfile.write(html)
             return
         chats, path, query, instance = self.route()
+        # A delayed primary transcript and a transient ctx 404. Reject an
+        # implementation that launches decoration requests before core data.
+        if instance.endswith("-000000000220"):
+            priority = chats.get("sample")
+            if priority is not None:
+                if path == ["claudes", "sample", "messages"] and query == {"limit": ["50"]}:
+                    if not getattr(priority, "priority_history", False):
+                        time.sleep(3)
+                        priority.priority_history = True
+                if path == ["claudes", "sample"]:
+                    priority.priority_state = True
+                if path in (["claudes", "sample", "pins"], ["claudes", "sample", "timeline"],
+                            ["claudes", "sample", "subagents"], ["claudes", "sample", "sdk", "context-usage"],
+                            ["claudes", "sample", "sdk", "tasks"], ["plugins", "artifacts"]):
+                    if not (getattr(priority, "priority_history", False) and getattr(priority, "priority_state", False)):
+                        priority.priority_violation = True
+                if path == ["claudes", "sample", "sdk", "context-usage"]:
+                    if getattr(priority, "priority_violation", False):
+                        return self.reply(409, {"detail": "Auxiliary request preceded first history and state"})
+                    if not getattr(priority, "priority_ctx_failed", False):
+                        priority.priority_ctx_failed = True
+                        return self.reply(404, {"detail": "Context not yet available"})
         # The bounce surface is reachable through any typed prefix: the app
         # would build `/work/bounce/api/...` for `http://host:port/work`.
         if instance.rstrip("/").endswith("/bounce"):

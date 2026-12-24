@@ -61,7 +61,6 @@ struct ChatComposer: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.chatContextTabVisible) private var chatTabVisible
     @State private var contextReading: (ContextMeterSource, ComposerContextReading)?
-    @State private var unavailableContextSource: ContextMeterSource?
     @State private var contextBump = 0
 
     private struct ContextMeterSource: Equatable {
@@ -652,28 +651,31 @@ struct ChatComposer: View {
     }
 
     @MainActor private func pollContext(_ source: ContextMeterSource?, debounce: Bool) async {
-        guard let source, source != unavailableContextSource else { return }
+        guard let source else { return }
         do {
             if debounce { try await Task.sleep(for: .milliseconds(1500)) }
+            var retry: Double = 15
             while !Task.isCancelled && source == contextSource {
+                var delay = retry
                 do {
                     let context = try await api.context(source.session)
                     try Task.checkCancellation()
                     guard source == contextSource else { return }
-                    // The server's temporary no-data response is not a new reading.
+                    // A missing, rejected, or malformed reading is not a new
+                    // measurement. Keep the last confirmed value for this
+                    // exact session and retry with bounded backoff.
                     if let context, let reading = ComposerContextReading(context) {
                         contextReading = (source, reading)
+                        retry = 15
+                        delay = 30
+                    } else {
+                        retry = min(retry * 2, 60)
                     }
-                } catch TaskManagerAPI.Failure.http(let code) where code == 404 || code == 409 {
-                    guard !Task.isCancelled, source == contextSource else { return }
-                    unavailableContextSource = source
-                    contextReading = nil
-                    return
                 } catch {
-                    if Task.isCancelled { return }
-                    // transient failure: retain the latest reading for this session
+                    if Task.isCancelled || source != contextSource { return }
+                    retry = min(retry * 2, 60)
                 }
-                try await Task.sleep(for: .seconds(30))
+                try await Task.sleep(for: .seconds(delay))
             }
         } catch { /* View disappeared or polling was superseded. */ }
     }

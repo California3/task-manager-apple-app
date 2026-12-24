@@ -1889,6 +1889,27 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testChatLoadsCoreBeforeAuxiliaryAndRetriesContext404() throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000220"
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad, fixture: fixture)
+        let history = chatRows(app, containing: "Ready for a message").firstMatch
+        let editor = app.textViews["chat-composer"]
+        let mode = app.buttons["composer-mode"].firstMatch
+        XCTAssertTrue(history.waitForExistence(timeout: 8))
+        XCTAssertTrue(editor.isHittable)
+        XCTAssertTrue(mode.waitForExistence(timeout: 8))
+        // The fixture returns 409 permanently if any measured decoration
+        // races the first history/state. Otherwise its first ctx call is 404,
+        // and the next attempt returns 25%. No manual navigation is performed.
+        let recovered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", "25% context used"), object: mode)
+        XCTAssertEqual(XCTWaiter.wait(for: [recovered], timeout: 30), .completed,
+                       "Context should recover automatically after its temporary 404, after core data.")
+        XCTAssertTrue(history.exists)
+        XCTAssertTrue(editor.isHittable)
+        XCTAssertTrue(app.buttons["composer-artifacts"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    @MainActor
     func testNativeComposerCapsulesAndMode() throws {
         let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad)
         let mode = app.buttons["composer-mode"]
