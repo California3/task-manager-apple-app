@@ -28,7 +28,9 @@ class MailHandler(Handler):
         resource = parsed.path.split("/api/mails/", 1)[1]
         if resource == "accounts":
             accounts = [] if self.server.empty_accounts else [self.server.account, self.archive_account]
-            return self.reply(200, {"accounts": accounts + list(self.server.new_accounts.values())})
+            return self.reply(200, {"accounts": [r for r in accounts + list(self.server.new_accounts.values()) if r["id"] not in self.server.removed_accounts]})
+        if resource.startswith("accounts/") and resource.split("/")[1] in self.server.removed_accounts:
+            return self.reply(404, {})
         if resource == "accounts/new-fixture" and "new-fixture" in self.server.new_accounts:
             return self.reply(200, self.server.new_accounts["new-fixture"])
         if resource == "accounts/fixture":
@@ -36,13 +38,20 @@ class MailHandler(Handler):
         if resource == "accounts/archive":
             return self.reply(200, self.archive_account)
         if resource == "webhook-endpoints":
-            return self.reply(200, {"endpoints": [self.server.endpoint] + self.server.new_endpoints})
+            return self.reply(200, {"endpoints": [r for r in [self.server.endpoint] + self.server.new_endpoints if r["id"] not in self.server.removed_endpoints]})
         if resource == "rules/inactive/webhooks":
-            return self.reply(200, {"webhooks": [self.server.binding] + self.server.new_bindings})
-        if resource == "rules":
-            return self.reply(200, {"rules": [{"id": "weekly", "account_id": "fixture", "name": "Weekly Rule",
-                                                "enabled": True, "subject_contains": "weekly"},
-                                               self.server.rule_edits.get("inactive", self.inactive_rule)] + list(self.server.created_rules)})
+            return self.reply(200, {"webhooks": [r for r in [self.server.binding] + self.server.new_bindings if r["id"] not in self.server.removed_bindings]})
+        if resource == "rules" or resource in ("accounts/fixture/rules", "accounts/archive/rules"):
+            rules = [{"id": "weekly", "account_id": "fixture", "name": "Weekly Rule",
+                      "enabled": True, "subject_contains": "weekly"},
+                     dict(self.server.rule_edits.get("inactive", self.inactive_rule))] + list(self.server.created_rules)
+            if self.server.removed_bindings:
+                rules[1]["webhook_count"] = len([r for r in [self.server.binding] + self.server.new_bindings
+                                                 if r["id"] not in self.server.removed_bindings])
+            rows = [r for r in rules if r["id"] not in self.server.removed_rules
+                    and r["account_id"] not in self.server.removed_accounts
+                    and (resource == "rules" or resource.split("/")[1] == r["account_id"])]
+            return self.reply(200, {"rules": rows})
         if resource in ("accounts/fixture/messages", "accounts/archive/messages"):
             query = parse_qs(parsed.query)
             row = self.row if "/fixture/" in resource else self.second_row
@@ -98,8 +107,40 @@ class MailHandler(Handler):
         self.server.rule_edits[row["id"]] = row
         return self.reply(200, {k: v for k, v in row.items() if k != "webhook_count"})
 
+    def do_DELETE(self):
+        resource = urlsplit(self.path).path.split("/api/mails/", 1)[-1]
+        routes = {
+            "accounts/archive": (self.server.removed_accounts, "archive", {"deleted": "archive"}),
+            "rules/inactive": (self.server.removed_rules, "inactive", {"deleted": "inactive"}),
+            "webhook-endpoints/fixture-endpoint": (self.server.removed_endpoints, "fixture-endpoint", {"ok": True}),
+            "rule-webhooks/fixture-binding": (self.server.removed_bindings, "fixture-binding", {"deleted": "fixture-binding"})
+        }
+        if resource not in routes:
+            return self.reply(404, {})
+        if self.headers.get("Authorization") != "Bearer simulator-only":
+            return self.reply(401, {})
+        removed, identity, receipt = routes[resource]
+        if identity in removed:
+            return self.reply(409, {})
+        if self.server.reject_rule_deletion and resource == "rules/inactive":
+            print("Mail fixture refused rule deletion before dispatch", flush=True)
+            return self.reply(409, {})
+        removed.add(identity)
+        print("Mail fixture removed", resource, flush=True)
+        return self.reply(200, receipt)
+
     def do_POST(self):
         resource = urlsplit(self.path).path.split("/api/mails/", 1)[-1]
+        if resource in ("accounts/archive/test", "webhook-endpoints/fixture-endpoint/test", "rule-webhooks/fixture-binding/test"):
+            if self.headers.get("Authorization") != "Bearer simulator-only":
+                return self.reply(401, {})
+            print("Mail fixture synthetic test", resource, flush=True)
+            if resource == "accounts/archive/test":
+                return self.reply(200, {"ok": True, "protocol": "imap", "checked_at": 101, "result": {"ok": True}})
+            if resource == "webhook-endpoints/fixture-endpoint/test":
+                return self.reply(200, {"ok": True, "status": 200, "error": None})
+            self.server.binding = dict(self.server.binding, updated_at=101)
+            return self.reply(200, {"ok": False, "status": 503, "error": "synthetic protected diagnostics", "webhook": self.server.binding})
         if resource in ("webhook-endpoints", "rules/inactive/webhooks"):
             if self.headers.get("Authorization") != "Bearer simulator-only":
                 return self.reply(401, {})
@@ -182,6 +223,11 @@ if __name__ == "__main__":
     server.new_endpoints = []
     server.new_bindings = []
     server.rule_edits = {}
+    server.removed_accounts = set()
+    server.removed_rules = set()
+    server.removed_bindings = set()
+    server.removed_endpoints = set()
+    server.reject_rule_deletion = "--reject-rule-deletion" in sys.argv[1:]
     server.account = dict(MailHandler.fixture_account)
     server.endpoint = dict(MailHandler.fixture_endpoint)
     server.binding = dict(MailHandler.fixture_binding)

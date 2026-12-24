@@ -575,6 +575,9 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": "todo-waiting", "title": "Waiting Todo",
                  "status": "waiting_user", "updated_at": 1797000001},
             ]
+            with self.server.store_lock:
+                removed = getattr(self.server, "removed_work_records", set())
+                rows = [row for row in rows if (instance, "todos", row["id"]) not in removed]
             if len(path) == 3 and path[2] == "questions":
                 with self.server.store_lock:
                     threads = self.server.__dict__.setdefault("todo_questions", {})
@@ -621,6 +624,9 @@ class Handler(BaseHTTPRequestHandler):
             rows = [{"id": "job-" + sid, "type": "bg-runner", "metadata": {"parent_sid": sid},
                      "name": "Index sample notes" if sid == "sample" else "Other work", "status": "running",
                      "updated_at": 100, "progress": 40, "archived": archives[sid]} for sid in ("sample", "working")]
+            with self.server.store_lock:
+                removed = getattr(self.server, "removed_work_records", set())
+                rows = [row for row in rows if (instance, "tasks", row["id"]) not in removed]
             if path == ["tasks"] and query == {"type": ["bg-runner"], "archived": ["hide"], "limit": ["500"]}:
                 return self.reply(200, {"tasks": [row for row in rows if not row["archived"]]})
             if path == ["tasks"] and set(query) <= {"q", "archived"}:
@@ -631,7 +637,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"tasks": [row for row in rows
                     if term in row["name"].casefold() and row["archived"] == (scope == ["only"])]})
             if len(path) == 2:
-                return self.reply(200, next((row for row in rows if row["id"] == path[1]), {}))
+                selected = next((row for row in rows if row["id"] == path[1]), None)
+                return self.reply(200, selected) if selected else self.reply(404, {})
             if path == ["tasks", "job-sample", "logs"] and query == {"tail": ["100"]}:
                 return self.reply(200, {"logs": [{"id": 1, "level": "info", "content": "Indexed two notes", "ts": 101}]})
             if path == ["tasks", "job-working", "logs"] and query == {"tail": ["100"]}:
@@ -972,6 +979,19 @@ class Handler(BaseHTTPRequestHandler):
         )
         if authorization != "Bearer " + token and not optional_profile_message:
             return self.reply(403, {})
+        if self.command == "DELETE" and len(path) == 2 and path[0] in ("tasks", "todos"):
+            kind, record = path
+            query = parse_qs(urlsplit(self.path).query)
+            permitted = {"tasks": {"job-sample", "job-working"}, "todos": {"todo-cancelled", "todo-waiting"}}
+            if record not in permitted[kind] or query != ({"purge": ["0"]} if kind == "todos" else {}):
+                return self.reply(400, {"detail": "Unexpected record or purge mode"})
+            with self.server.store_lock:
+                removed = self.server.__dict__.setdefault("removed_work_records", set())
+                key = (instance, kind, record)
+                if key in removed:
+                    return self.reply(409, {"detail": "Unexpected duplicate deletion"})
+                removed.add(key)
+            return self.reply(200, {"ok": True} if kind == "todos" else {"deleted": record})
         if path[:1] == ["kv"]:
             return self.local_catalog(path, {}, instance)
         if path == ["todos", "settings"] and self.command == "PUT":

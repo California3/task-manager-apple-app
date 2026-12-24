@@ -220,6 +220,54 @@ struct SessionRequests {
         }
         let discussion = try await api.todoQuestions(fixtureTodo)
         try check(discussion.count == 1 && discussion.first?.answer == "Confirmed", "Render only responses for the selected todo")
+        // Deletion must reread the exact record, retain Todo workspace files,
+        // validate the receipt and confirm absence. A stale status sends no mutation.
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET" && req.url?.path == "/work/api/todos/todo-waiting", "Fresh Todo preflight")
+            return (200, Data(#"{"id":"todo-waiting","title":"Revised todo","status":"done","updated_at":1797408000}"#.utf8))
+        }
+        do {
+            try await api.deleteWorkRecord(edited)
+            try check(false, "Stale status should block deletion")
+        } catch TaskManagerAPI.WorkDeletionIssue.changed {}
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET", "Confirm current Todo")
+            return (200, Data(#"{"id":"todo-waiting","title":"Revised todo","status":"waiting_user","updated_at":1797408000}"#.utf8))
+        }
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "DELETE" && req.url?.path == "/work/api/todos/todo-waiting" &&
+                      URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems == [URLQueryItem(name: "purge", value: "0")],
+                      "Todo deletion preserves workspace")
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET", "Verify record absence")
+            return (404, Data())
+        }
+        try await api.deleteWorkRecord(edited)
+        let uncertainJob = WorkItem(id: .init(kind: .tasks, value: "job-unknown"),
+                                    title: "Other job", status: "done",
+                                    updated: Date(timeIntervalSince1970: 1797408000), category: "fixture")
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET", "Task deletion preflight is read-only")
+            return (200, Data(#"{"id":"job-unknown","name":"Other job","type":"fixture","status":"done","updated_at":1797408000}"#.utf8))
+        }
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "DELETE" && req.url?.path == "/work/api/tasks/job-unknown",
+                      "Exact task deletion")
+            return (200, Data(#"{"deleted":"other-id"}"#.utf8))
+        }
+        do {
+            try await api.deleteWorkRecord(uncertainJob)
+            try check(false, "Wrong receipt must not count as success")
+        } catch TaskManagerAPI.WorkDeletionIssue.uncertain {}
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET" && req.url?.path == "/work/api/tasks/job-unknown",
+                      "Uncertain outcome uses a read-only status check")
+            return (404, Data())
+        }
+        let confirmedRemoved = try await api.normalWorkRecord(uncertainJob.id)
+        try check(confirmedRemoved == nil, "Read-only verification of confirmed absence")
         let fixtureJob = WorkItem.ID(kind: .tasks, value: "job-working")
         Interceptor.pending.append { req in
             let body = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: Any]

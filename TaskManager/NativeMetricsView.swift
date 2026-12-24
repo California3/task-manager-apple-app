@@ -1,6 +1,6 @@
 import SwiftUI
 
-private struct MetricSheet: Decodable, Identifiable {
+private struct MetricSheet: Decodable, Identifiable, Equatable {
     struct Column: Codable, Equatable, Identifiable {
         let key: String
         var label: String
@@ -10,8 +10,8 @@ private struct MetricSheet: Decodable, Identifiable {
         var highlight: String?
         var id: String { key }
     }
-    struct ViewOptions: Decodable {
-        struct Sort: Decodable { let key: String?; let dir: String? }
+    struct ViewOptions: Decodable, Equatable {
+        struct Sort: Decodable, Equatable { let key: String?; let dir: String? }
         let splitBy: String?
         let topK: Int?
         let sort: Sort?
@@ -22,18 +22,42 @@ private struct MetricSheet: Decodable, Identifiable {
     let description: String?
     let columns: [Column]
     let rowCount: Int?
+    let createdAt: Double?
+    let updatedAt: Double?
 }
 
-private struct MetricRow: Decodable, Identifiable {
+private struct MetricRow: Decodable, Identifiable, Equatable {
     let id: Int
     let sheetId: String
     let data: [String: ChatToolValue]
     let note: String?
+    let position: Double?
+    let color: String?
+    let cellColors: [String: ChatToolValue]?
+    let createdAt: Double?
+    let updatedAt: Double?
 }
 
-private struct MetricDocument: Decodable {
+private struct MetricDocument: Decodable, Equatable {
     let sheet: MetricSheet
     let rows: [MetricRow]
+
+    var completeForDeletion: Bool {
+        !sheet.id.isEmpty && sheet.rowCount == rows.count
+            && Set(rows.map(\.id)).count == rows.count
+            && rows.allSatisfy { $0.sheetId == sheet.id }
+    }
+}
+
+private enum MetricDeletionIssue: LocalizedError {
+    case normalConnectionRequired, incompleteDocument
+
+    var errorDescription: String? {
+        switch self {
+        case .normalConnectionRequired: "A normal server connection is required to verify and delete a sheet."
+        case .incompleteDocument: "The server could not verify the complete sheet."
+        }
+    }
 }
 
 private struct MetricExtreme: OptionSet {
@@ -254,6 +278,44 @@ private extension TaskManagerAPI {
         return r
     }
 
+    // Resolve the authenticated configured transport once. Deletion and its
+    // preflight must never traverse the cached/presentational Bridge router,
+    // even when another task changes the route mode during a request.
+    func metricDeletionRoute() async throws -> TaskManagerAPI {
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable() else {
+            throw MetricDeletionIssue.normalConnectionRequired
+        }
+        return route
+    }
+
+    private func metricDirectRequest<T: Decodable>(_ path: [String], method: String) async throws -> T {
+        guard !hasDeferredNormalRoute else { throw MetricDeletionIssue.normalConnectionRequired }
+        let result = try await directResourceResponse(.init(segments: path, query: [],
+            method: method, body: nil, contentType: nil, headers: [:],
+            rawText: false, timeout: 15, includeToken: true))
+        guard (200..<300).contains(result.status) else { throw Failure.http(result.status) }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do { return try decoder.decode(T.self, from: result.data) }
+        catch { throw Failure.invalidResponse }
+    }
+
+    func metricDocumentForDeletion(_ id: String) async throws -> MetricDocument {
+        let document: MetricDocument = try await metricDirectRequest(["api", "metrics", "sheets", id], method: "GET")
+        guard document.sheet.id == id else { throw Failure.invalidResponse }
+        guard document.completeForDeletion else { throw MetricDeletionIssue.incompleteDocument }
+        return document
+    }
+
+    func deleteMetricSheet(_ id: String) async throws {
+        guard !id.isEmpty else { throw Failure.invalidResponse }
+        struct Reply: Decodable { let deleted: String }
+        let reply: Reply = try await metricDirectRequest(["api", "metrics", "sheets", id], method: "DELETE")
+        guard reply.deleted == id else { throw Failure.invalidResponse }
+    }
+
     func saveMetricColumns(sheetID: String, columns: [MetricSheet.Column]) async throws -> MetricSheet {
         struct Patch: Encodable { let columns: [MetricSheet.Column] }
         let r: MetricSheet = try await request(
@@ -313,6 +375,7 @@ struct NativeMetricsView: View {
     let api: TaskManagerAPI
     @Environment(\.workspacePanePalette) private var palette
     @State private var sheets: [MetricSheet]?
+    @State private var removedSheetIDs: Set<String> = []
     @State private var query = ""
     @State private var error: String?
     @State private var new = false
@@ -340,7 +403,12 @@ struct NativeMetricsView: View {
                 List {
                     ForEach(shown) { sheet in
                         NavigationLink {
-                            MetricSheetScreen(api: api, sheetID: sheet.id, title: sheet.name) { await load() }
+                            MetricSheetScreen(api: api, sheetID: sheet.id, title: sheet.name,
+                                              changed: { await load() }, removed: { id in
+                                removedSheetIDs.insert(id)
+                                sheets?.removeAll { $0.id == id }
+                                await load()
+                            })
                         } label: {
                             Label {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -397,7 +465,7 @@ struct NativeMetricsView: View {
         do {
             let result = try await api.metricSheets()
             try Task.checkCancellation()
-            sheets = result
+            sheets = result.filter { !removedSheetIDs.contains($0.id) }
             error = nil
         } catch where !Task.isCancelled { self.error = error.localizedDescription }
         catch {}
@@ -546,6 +614,8 @@ private struct MetricSheetScreen: View {
     let sheetID: String
     let title: String
     let changed: () async -> Void
+    let removed: (String) async -> Void
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.workspacePanePalette) private var palette
     @State private var document: MetricDocument?
     @State private var failure: String?
@@ -559,12 +629,19 @@ private struct MetricSheetScreen: View {
     @State private var descending = false
     @State private var export: URL?
     @State private var exporting = false
+    @State private var confirmsDelete = false
+    @State private var deleteSnapshot: MetricDocument?
+    @State private var deleting = false
+    @State private var needsDeleteVerification = false
+    @State private var missingSheet = false
 
-    init(api: TaskManagerAPI, sheetID: String, title: String, changed: @escaping () async -> Void) {
+    init(api: TaskManagerAPI, sheetID: String, title: String, changed: @escaping () async -> Void,
+         removed: @escaping (String) async -> Void) {
         self.api = api
         self.sheetID = sheetID
         self.title = title
         self.changed = changed
+        self.removed = removed
     }
 
     private var columns: [MetricSheet.Column] { document?.sheet.columns.filter { $0.hidden != true } ?? [] }
@@ -580,7 +657,17 @@ private struct MetricSheetScreen: View {
 
     var body: some View {
         Group {
-            if let failure, document == nil {
+            if missingSheet {
+                ContentUnavailableView {
+                    Label("Sheet no longer available", systemImage: "tablecells")
+                } description: {
+                    Text(failure ?? "The server no longer has this sheet.")
+                } actions: {
+                    Button("Back to metrics") { Task { await finishRemoval() } }
+                        .accessibilityIdentifier("metrics-missing-back")
+                        .disabled(deleting)
+                }
+            } else if let failure, document == nil {
                 ContentUnavailableView {
                     Label("Couldn’t open sheet", systemImage: "tablecells")
                 } description: { Text(failure) } actions: { Button("Retry") { Task { await load() } } }
@@ -590,7 +677,19 @@ private struct MetricSheetScreen: View {
                 let visibleCount = groups.reduce(0) { $0 + $1.rows.count }
                 VStack(alignment: .leading, spacing: 0) {
                     sheetContext(document, visibleCount: visibleCount)
-                    if let failure { Text(failure).font(.footnote).foregroundStyle(.red).padding(12) }
+                    if let failure {
+                        Text(failure).font(.footnote).foregroundStyle(.red).padding(12)
+                            .accessibilityIdentifier("metrics-sheet-status")
+                    }
+                    if deleting { ProgressView("Checking sheet…").padding(12) }
+                    if needsDeleteVerification {
+                        Button("Check current status", systemImage: "arrow.clockwise") {
+                            Task { await verifyDeletionStatus() }
+                        }
+                        .accessibilityIdentifier("metrics-check-delete-status")
+                        .disabled(deleting)
+                        .padding(12)
+                    }
                     if let export {
                         ShareLink(item: export) { Label("Share exported TSV", systemImage: "square.and.arrow.up") }.padding(12)
                     }
@@ -607,18 +706,33 @@ private struct MetricSheetScreen: View {
         .workspacePaneCanvas(palette.grouped)
         .navigationTitle(document?.sheet.name ?? title)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(deleting)
         .toolbar {
             if document != nil {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button("Column Settings", systemImage: "slider.horizontal.3") { editColumns = true }
                         .accessibilityIdentifier("metrics-column-settings")
+                        .disabled(deleting || needsDeleteVerification)
                     Button("Add row", systemImage: "plus") { rowRoute = EditRoute(row: nil) }
-                }
-                ToolbarItem(placement: .secondaryAction) {
-                    Button("Edit sheet", systemImage: "pencil") { editSheet = true }
-                    Button("Export TSV", systemImage: "square.and.arrow.up") { Task { await exportTSV() } }
-                        .disabled(exporting)
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await load() } }
+                        .disabled(deleting || needsDeleteVerification)
+                    Menu {
+                        Button("Edit sheet", systemImage: "pencil") { editSheet = true }
+                            .disabled(deleting || needsDeleteVerification)
+                        Button("Export TSV", systemImage: "square.and.arrow.up") { Task { await exportTSV() } }
+                            .disabled(exporting || deleting || needsDeleteVerification)
+                        Button("Refresh", systemImage: "arrow.clockwise") { Task { await load() } }
+                            .disabled(deleting || needsDeleteVerification)
+                        Button("Delete sheet", systemImage: "trash", role: .destructive) {
+                            deleteSnapshot = document
+                            confirmsDelete = true
+                        }
+                        .accessibilityIdentifier("metrics-delete-sheet")
+                        .disabled(deleting || exporting || needsDeleteVerification || document?.completeForDeletion != true)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("Sheet actions")
+                    .accessibilityIdentifier("metrics-sheet-actions")
                 }
             }
         }
@@ -651,10 +765,22 @@ private struct MetricSheetScreen: View {
         .navigationDestination(item: $rowRoute) { route in
             if let document {
                 let existing = document.rows.first { $0.id == route.row }
-                MetricRowEditor(api: api, sheetID: sheetID, columns: columns, initial: existing) {
-                    await refreshChanged()
+                if route.row != nil && existing == nil {
+                    ContentUnavailableView("Row no longer available", systemImage: "tablecells")
+                } else {
+                    MetricRowEditor(api: api, sheetID: sheetID, columns: columns, initial: existing) {
+                        await refreshChanged()
+                    }
                 }
             }
+        }
+        .alert("Delete this sheet?", isPresented: $confirmsDelete, presenting: deleteSnapshot) { snapshot in
+            Button("Cancel", role: .cancel) { deleteSnapshot = nil }
+            Button("Delete", role: .destructive) {
+                Task { await deleteSheet(snapshot) }
+            }
+        } message: { snapshot in
+            Text("Permanently delete \(snapshot.sheet.name) and all \(snapshot.rows.count) rows from the shared server? This cannot be undone.")
         }
         .task { await load() }
         .onDisappear {
@@ -686,6 +812,7 @@ private struct MetricSheetScreen: View {
                 Button("Reorder rows", systemImage: "arrow.up.arrow.down") { reorderRows = true }
                     .font(.subheadline)
                     .accessibilityIdentifier("metrics-reorder")
+                    .disabled(deleting || needsDeleteVerification)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -798,6 +925,7 @@ private struct MetricSheetScreen: View {
         .overlay(alignment: .bottom) { Divider() }
         .accessibilityAddTraits(selectedRowID == row.id ? .isSelected : [])
         .accessibilityIdentifier("metrics-row-\(row.id)")
+        .disabled(deleting || needsDeleteVerification)
     }
 
     private func columnWidth(_ column: MetricSheet.Column) -> CGFloat {
@@ -805,9 +933,11 @@ private struct MetricSheetScreen: View {
     }
 
     @MainActor private func load() async {
+        guard !deleting, !needsDeleteVerification, !missingSheet else { return }
         do {
             let result = try await api.metricDocument(sheetID)
             try Task.checkCancellation()
+            guard !deleting, !needsDeleteVerification, !missingSheet else { return }
             document = result
             if let selectedRowID, !result.rows.contains(where: { $0.id == selectedRowID }) { self.selectedRowID = nil }
             failure = nil
@@ -818,6 +948,81 @@ private struct MetricSheetScreen: View {
     @MainActor private func refreshChanged() async {
         await load()
         await changed()
+    }
+
+    @MainActor private func deleteSheet(_ snapshot: MetricDocument) async {
+        guard !deleting, !exporting, !needsDeleteVerification, !missingSheet,
+              snapshot.sheet.id == sheetID, snapshot.completeForDeletion,
+              document == snapshot else {
+            failure = "The sheet changed. Review it before trying again. Nothing was sent."
+            return
+        }
+        deleteSnapshot = nil
+        deleting = true
+        failure = nil
+        defer { deleting = false }
+        let route: TaskManagerAPI
+        do {
+            route = try await api.metricDeletionRoute()
+            let latest = try await route.metricDocumentForDeletion(sheetID)
+            guard latest == snapshot else {
+                applyDeleteRead(latest)
+                failure = "The sheet changed on the server. Review it before trying again. Nothing was deleted."
+                return
+            }
+        } catch TaskManagerAPI.Failure.http(404) {
+            missingSheet = true
+            document = nil
+            failure = "The sheet no longer exists on the server. No deletion request was sent."
+            return
+        } catch {
+            failure = "Couldn’t verify the sheet. Nothing was sent. \(error.localizedDescription)"
+            return
+        }
+        do {
+            try Task.checkCancellation()
+            try await route.deleteMetricSheet(sheetID)
+            await finishRemoval()
+        } catch TaskManagerAPI.Failure.http(405), TaskManagerAPI.Failure.http(501) {
+            failure = "This server doesn’t support deleting metric sheets."
+        } catch {
+            // A request can commit before losing its response. Keep the page
+            // readable, but don't allow a second write before a fresh check.
+            needsDeleteVerification = true
+            failure = "Couldn’t verify the deletion. Check the current status before taking another action."
+        }
+    }
+
+    @MainActor private func verifyDeletionStatus() async {
+        guard needsDeleteVerification, !deleting else { return }
+        deleting = true
+        defer { deleting = false }
+        do {
+            let route = try await api.metricDeletionRoute()
+            let latest = try await route.metricDocumentForDeletion(sheetID)
+            applyDeleteRead(latest)
+            needsDeleteVerification = false
+            failure = "The sheet still exists. Review the current contents before trying again."
+        } catch TaskManagerAPI.Failure.http(404) {
+            missingSheet = true
+            document = nil
+            needsDeleteVerification = false
+            failure = "The sheet is no longer on the server. No repeat deletion request was sent."
+        } catch {
+            failure = "Couldn’t verify the current status. No repeat deletion request was sent. \(error.localizedDescription)"
+        }
+    }
+
+    @MainActor private func applyDeleteRead(_ latest: MetricDocument) {
+        document = latest
+        if let selectedRowID, !latest.rows.contains(where: { $0.id == selectedRowID }) { self.selectedRowID = nil }
+    }
+
+    @MainActor private func finishRemoval() async {
+        deleting = true
+        defer { deleting = false }
+        dismiss()
+        await removed(sheetID)
     }
 
     @MainActor private func exportTSV() async {

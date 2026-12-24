@@ -25,6 +25,7 @@ struct WikiWorkspaceView: View {
     @State private var presentsSearch = false
     @State private var showsAsk = false
     @State private var showsInputs = false
+    @State private var showsDeletedPages = false
     @State private var inputUsesGroupedSurface = false
     @State private var pageEditing = false
     @State private var ask = WikiAskState()
@@ -73,11 +74,14 @@ struct WikiWorkspaceView: View {
                     }
                 }
             }
+            .navigationDestination(isPresented: $showsDeletedPages) {
+                if let api { WikiDeletedPagesScreen(api: api) { await load() } }
+            }
             .navigationDestination(isPresented: $configuration) {
                 if let api { WikiSettingsScreen(api: api) }
             }
         }
-        .onChange(of: configuration || (showsInputs ? inputUsesGroupedSurface : pageEditing), initial: true) { _, grouped in
+        .onChange(of: configuration || showsDeletedPages || (showsInputs ? inputUsesGroupedSurface : pageEditing), initial: true) { _, grouped in
             usesGroupedSurface = grouped
         }
         .onChange(of: requestedEntity?.id, initial: true) { _, _ in
@@ -85,6 +89,7 @@ struct WikiWorkspaceView: View {
                   case .wiki(let id) = request.destination else { return }
             showsAsk = false
             showsInputs = false
+            showsDeletedPages = false
             configuration = false
             selectedPage = .init(id: id)
             requestedEntity = nil
@@ -148,6 +153,16 @@ struct WikiWorkspaceView: View {
                     .buttonStyle(.plain)
                     .workspaceSplitDirectoryRow()
                     .accessibilityIdentifier("wiki-inputs-entry")
+                    Button {
+                        presentsSearch = false
+                        showsDeletedPages = true
+                    } label: {
+                        WikiActionTile("Deleted pages", subtitle: "Recover earlier versions", icon: "trash",
+                                       chevron: !isSplit)
+                    }
+                    .buttonStyle(.plain)
+                    .workspaceSplitDirectoryRow()
+                    .accessibilityIdentifier("wiki-deleted-pages-entry")
                 } header: {
                     Text("Tools").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                         .textCase(nil).padding(.horizontal, 2)
@@ -1427,23 +1442,457 @@ private struct WikiAskScreen: View {
     }
 }
 
+// Management routes are deliberately scoped to actual Wiki pages, never the
+// read-only pseudo-pages that expose Notebook or Artifact content.
+private struct WikiManagedPage: Decodable, Equatable, Identifiable {
+    let page: WikiPage
+    let deleted: Bool?
+    var id: String { page.id }
+
+    private enum CodingKeys: String, CodingKey { case deleted }
+    init(page: WikiPage, deleted: Bool?) { self.page = page; self.deleted = deleted }
+    init(from decoder: Decoder) throws {
+        page = try WikiPage(from: decoder)
+        deleted = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(Bool.self, forKey: .deleted)
+    }
+
+    static func permitsID(_ id: String) -> Bool {
+        !id.isEmpty && id != "." && id != ".." && id.utf8.count <= 256 &&
+        !id.contains(where: { $0.isWhitespace || $0.isNewline || ":/\\%?#".contains($0) })
+    }
+    var manageable: Bool { Self.permitsID(id) && deleted != nil && page.content != nil }
+}
+
+private struct WikiRevision: Decodable, Equatable, Identifiable {
+    let id: String
+    let pageId: String
+    let operation: String
+    let prevContent: String?
+    let newContent: String?
+    let prevTags: [String]?
+    let newTags: [String]?
+    let createdAt: Date
+
+    // The backend stores the new version in the snapshot. DELETE snapshots
+    // deliberately have an empty body; choose an earlier revision instead.
+    var canRestore: Bool { operation.uppercased() != "DELETE" && newContent != nil }
+}
+
+private enum WikiManagementIssue: LocalizedError {
+    case directRequired, changed, missingState
+    var errorDescription: String? {
+        switch self {
+        case .directRequired: "Connect to the server normally to manage Wiki history. iCloud Bridge does not support these actions."
+        case .changed: "The page or revision changed on the server. Review the latest content before trying again."
+        case .missingState: "The server did not provide the page state needed for this action."
+        }
+    }
+}
+
+private extension TaskManagerAPI {
+    func wikiManagedPage(_ id: String, presentation: Bool = false) async throws -> WikiManagedPage {
+        struct Response: Decodable { let page: WikiManagedPage }
+        let response: Response = try await request(["api", "wiki", "pages", id], bridgePresentationOnly: presentation)
+        guard response.page.id == id else { throw Failure.invalidResponse }
+        return response.page
+    }
+
+    // Use the authorized configured transport directly for management
+    // preflights. A concurrent recovery probe must never turn a stale
+    // Bridge presentation snapshot into a valid write precondition.
+    private func wikiManagementRoute() async throws -> TaskManagerAPI {
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable() else {
+            throw WikiManagementIssue.directRequired
+        }
+        return route
+    }
+
+    private func wikiDirectRequest<T: Decodable>(_ path: [String], query: [URLQueryItem] = [],
+        method: String = "GET", body: Data? = nil) async throws -> T {
+        let result = try await directResourceResponse(.init(segments: path, query: query,
+            method: method, body: body, contentType: body == nil ? nil : "application/json",
+            headers: [:], rawText: false, timeout: 15, includeToken: true))
+        guard (200..<300).contains(result.status) else { throw Failure.http(result.status) }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do { return try decoder.decode(T.self, from: result.data) }
+        catch { throw Failure.invalidResponse }
+    }
+
+    func wikiLiveRead<T: Decodable>(_ path: [String], query: [URLQueryItem] = []) async throws -> T {
+        try await wikiManagementRoute().wikiDirectRequest(path, query: query)
+    }
+
+    private func wikiDirectPage(_ id: String) async throws -> WikiManagedPage {
+        struct Response: Decodable { let page: WikiManagedPage }
+        guard WikiManagedPage.permitsID(id) else { throw Failure.invalidResponse }
+        let value: Response = try await wikiDirectRequest(["api", "wiki", "pages", id])
+        guard value.page.id == id, value.page.manageable else { throw WikiManagementIssue.missingState }
+        return value.page
+    }
+
+    func wikiLivePage(_ id: String) async throws -> WikiManagedPage {
+        try await wikiManagementRoute().wikiDirectPage(id)
+    }
+
+    func wikiDeletedPages() async throws -> (pages: [WikiManagedPage], limited: Bool) {
+        struct Response: Decodable { let rows: [WikiManagedPage] }
+        let result: Response = try await wikiLiveRead(["api", "wiki", "pages"], query: [
+            .init(name: "fields", value: "meta"), .init(name: "include_deleted", value: "true"),
+            .init(name: "limit", value: "2000")])
+        guard result.rows.count <= 2000, result.rows.allSatisfy({ $0.deleted != nil }) else {
+            throw WikiManagementIssue.missingState
+        }
+        var seen: Set<String> = []
+        let filtered = result.rows.filter { $0.deleted == true && WikiManagedPage.permitsID($0.id) && seen.insert($0.id).inserted }
+        return (filtered, result.rows.count == 2000)
+    }
+
+    func wikiRevisionIndex(page id: String, limit: Int) async throws -> [WikiRevision] {
+        struct Response: Decodable { let rows: [WikiRevision] }
+        guard WikiManagedPage.permitsID(id), (1...100).contains(limit) else { throw Failure.invalidResponse }
+        let response: Response = try await wikiLiveRead(["api", "wiki", "pages", id, "revisions"],
+            query: [.init(name: "limit", value: String(limit))])
+        var seen: Set<String> = []
+        guard response.rows.count <= limit, response.rows.allSatisfy({
+            $0.pageId == id && WikiManagedPage.permitsID($0.id) && seen.insert($0.id).inserted
+        }) else { throw Failure.invalidResponse }
+        return response.rows
+    }
+
+    private func wikiDirectRevision(page id: String, revision rid: String) async throws -> WikiRevision {
+        guard WikiManagedPage.permitsID(id), WikiManagedPage.permitsID(rid) else { throw Failure.invalidResponse }
+        let result: WikiRevision = try await wikiDirectRequest(["api", "wiki", "pages", id, "revisions", rid])
+        guard result.id == rid, result.pageId == id else { throw Failure.invalidResponse }
+        return result
+    }
+
+    func wikiRevision(page id: String, revision rid: String) async throws -> WikiRevision {
+        try await wikiManagementRoute().wikiDirectRevision(page: id, revision: rid)
+    }
+
+    func deleteWikiManagedPage(_ initial: WikiManagedPage) async throws -> WikiManagedPage {
+        struct Receipt: Decodable { let deleted: String }
+        guard initial.manageable, initial.deleted == false else { throw WikiManagementIssue.missingState }
+        let route = try await wikiManagementRoute()
+        guard try await route.wikiDirectPage(initial.id) == initial else { throw WikiManagementIssue.changed }
+        try Task.checkCancellation()
+        do {
+            let receipt: Receipt = try await route.wikiDirectRequest(["api", "wiki", "pages", initial.id], method: "DELETE")
+            guard receipt.deleted == initial.id else { throw Failure.invalidResponse }
+            let current = try await route.wikiDirectPage(initial.id)
+            guard current.deleted == true else { throw Failure.invalidResponse }
+            await clearLocalBridgeCache()
+            return current
+        } catch {
+            await clearLocalBridgeCache()
+            throw error
+        }
+    }
+
+    func restoreWikiRevision(_ revision: WikiRevision, to initial: WikiManagedPage) async throws -> WikiManagedPage {
+        guard initial.manageable, revision.pageId == initial.id, revision.canRestore else { throw WikiManagementIssue.missingState }
+        let route = try await wikiManagementRoute()
+        guard try await route.wikiDirectRevision(page: initial.id, revision: revision.id) == revision,
+              try await route.wikiDirectPage(initial.id) == initial else { throw WikiManagementIssue.changed }
+        try Task.checkCancellation()
+        do {
+            let body = try JSONEncoder().encode(["revision_id": revision.id])
+            let saved: WikiManagedPage = try await route.wikiDirectRequest(["api", "wiki", "pages", initial.id, "restore"], method: "POST", body: body)
+            guard saved.id == initial.id, saved.deleted == false,
+                  saved.page.content == revision.newContent, (saved.page.tags ?? []) == (revision.newTags ?? []) else {
+                throw Failure.invalidResponse
+            }
+            await clearLocalBridgeCache()
+            return saved
+        } catch {
+            await clearLocalBridgeCache()
+            throw error
+        }
+    }
+
+}
+
+private struct WikiDeletedPagesScreen: View {
+    let api: TaskManagerAPI
+    let onChange: () async -> Void
+    @Environment(\.workspacePanePalette) private var palette
+    @State private var pages: [WikiManagedPage]?
+    @State private var failure: String?
+    @State private var limited = false
+    @State private var loading = false
+
+    var body: some View {
+        List {
+            if let failure {
+                Section {
+                    Text(failure).foregroundStyle(.secondary)
+                    Button("Retry") { Task { await load() } }
+                }
+            }
+            if let pages {
+                if pages.isEmpty && failure == nil {
+                    ContentUnavailableView("No deleted pages", systemImage: "trash")
+                        .listRowBackground(Color.clear)
+                }
+                if limited {
+                    Text("Showing deleted pages among the server’s latest 2,000 pages.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(pages) { record in
+                    NavigationLink {
+                        WikiPageScreen(api: api, id: record.id, onSave: {
+                            await load()
+                            await onChange()
+                        })
+                    } label: {
+                        WikiDirectoryRow(page: record.page, active: false, compact: false)
+                    }
+                    .accessibilityIdentifier("wiki-deleted-page-" + record.id)
+                    .listRowBackground(Color.clear)
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .workspacePaneCanvas(palette.grouped)
+        .overlay { if loading && pages == nil { WikiCenteredLoading("Loading deleted pages…", id: "wiki-deleted-loading") } }
+        .navigationTitle("Deleted pages")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    @MainActor private func load() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let result = try await api.wikiDeletedPages()
+            guard !Task.isCancelled else { return }
+            pages = result.pages
+            limited = result.limited
+            failure = nil
+        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
+}
+
+private struct WikiHistoryScreen: View {
+    let api: TaskManagerAPI
+    let initial: WikiManagedPage
+    let onRestore: (WikiManagedPage) async -> Void
+    @Environment(\.workspacePanePalette) private var palette
+    @State private var current: WikiManagedPage?
+    @State private var entries: [WikiRevision]?
+    @State private var failure: String?
+    @State private var loading = false
+    @State private var limit = 30
+
+    var body: some View {
+        List {
+            if let failure {
+                Section {
+                    Text(failure).foregroundStyle(.secondary)
+                    Button("Retry") { Task { await load() } }
+                }
+            }
+            if let entries {
+                if entries.isEmpty && failure == nil {
+                    ContentUnavailableView("No page history", systemImage: "clock.arrow.circlepath")
+                        .listRowBackground(Color.clear)
+                }
+                ForEach(entries) { entry in
+                    NavigationLink {
+                        if let current {
+                            WikiRevisionScreen(api: api, current: current, revisionID: entry.id) { restored in
+                                await onRestore(restored)
+                                await load()
+                            }
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: 12) {
+                            WikiTileIcon(symbol: entry.operation.uppercased() == "DELETE" ? "trash" : "clock.arrow.circlepath")
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: entry.operation.capitalized).font(.subheadline.weight(.semibold))
+                                Text(entry.createdAt, format: .dateTime.month().day().hour().minute())
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(current == nil || failure != nil || loading)
+                    .accessibilityIdentifier("wiki-revision-" + entry.id)
+                }
+                if entries.count == limit {
+                    if limit < 100 {
+                        Button("Load more revisions") { limit = 100; Task { await load() } }
+                    } else {
+                        Text("Showing the latest 100 revisions.").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Page history")
+        .navigationBarTitleDisplayMode(.inline)
+        .scrollContentBackground(.hidden)
+        .workspacePaneCanvas(palette.grouped)
+        .overlay { if loading && entries == nil { WikiCenteredLoading("Loading history…", id: "wiki-history-loading") } }
+        .task { await load() }
+        .refreshable { await load() }
+    }
+
+    @MainActor private func load() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let page = try await api.wikiLivePage(initial.id)
+            let revisions = try await api.wikiRevisionIndex(page: initial.id, limit: limit)
+            guard !Task.isCancelled else { return }
+            current = page
+            entries = revisions
+            failure = nil
+        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
+}
+
+private struct WikiRevisionScreen: View {
+    let api: TaskManagerAPI
+    let current: WikiManagedPage
+    let revisionID: String
+    let onRestore: (WikiManagedPage) async -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.workspacePanePalette) private var palette
+    @State private var revision: WikiRevision?
+    @State private var loading = false
+    @State private var confirmRestore = false
+    @State private var restoring = false
+    @State private var blocked = false
+    @State private var failure: String?
+    @State private var previous = false
+
+    var body: some View {
+        Group {
+            if let revision {
+                VStack(spacing: 12) {
+                    if let failure {
+                        WorkspaceStatusNotice(failure, icon: "exclamationmark.circle", identifier: "wiki-restore-notice")
+                            .padding(.horizontal)
+                    }
+                    HStack {
+                        Text(revision.operation.capitalized).font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text(revision.createdAt, format: .dateTime.month().day().hour().minute())
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.padding(.horizontal)
+                    Picker("Revision snapshot", selection: $previous) {
+                        Text("After").tag(false)
+                        Text("Before").tag(true)
+                    }.pickerStyle(.segmented).padding(.horizontal)
+                    if let tags = previous ? revision.prevTags : revision.newTags, !tags.isEmpty {
+                        Text(tags.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal)
+                    }
+                    WikiDocumentReader(summary: nil,
+                        document: (previous ? revision.prevContent : revision.newContent) ?? "",
+                        emptyMessage: "This snapshot is empty.")
+                        .id(previous)
+                }
+            } else if let failure {
+                ContentUnavailableView {
+                    Label("Couldn’t load revision", systemImage: "clock.arrow.circlepath")
+                } description: { Text(failure) } actions: {
+                    Button("Retry") { Task { await load() } }
+                }
+            } else {
+                WikiCenteredLoading("Loading revision…", id: "wiki-revision-loading")
+            }
+        }
+        .navigationTitle("Revision")
+        .navigationBarTitleDisplayMode(.inline)
+        .workspacePaneCanvas(palette.detail)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                if revision?.canRestore == true {
+                    Button("Restore version", systemImage: "arrow.uturn.backward") { confirmRestore = true }
+                        .accessibilityIdentifier("wiki-restore-version")
+                        .disabled(restoring || blocked || previous || loading)
+                }
+            }
+        }
+        .alert("Restore this version?", isPresented: $confirmRestore) {
+            Button("Cancel", role: .cancel) {}
+            Button("Restore", role: .destructive) { Task { await restore() } }
+        } message: {
+            Text("This replaces the current page content and tags with the displayed version, makes the page visible if deleted, and records a new revision.")
+        }
+        .task { await load() }
+    }
+
+    @MainActor private func load() async {
+        guard !loading, !restoring else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            let result = try await api.wikiRevision(page: current.id, revision: revisionID)
+            guard !Task.isCancelled else { return }
+            revision = result
+            failure = nil
+        } catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
+
+    @MainActor private func restore() async {
+        guard !restoring, !blocked, !previous, let revision, revision.canRestore else { return }
+        restoring = true
+        defer { restoring = false }
+        do {
+            let result = try await api.restoreWikiRevision(revision, to: current)
+            await onRestore(result)
+            dismiss()
+        } catch {
+            blocked = true
+            failure = "Restore not confirmed. Return to page history and refresh before trying again. " + error.localizedDescription
+        }
+    }
+}
+
 private struct WikiPageScreen: View {
     let api: TaskManagerAPI
     let id: String
     var onEditingChange: (Bool) -> Void = { _ in }
     let onSave: () async -> Void
-    @State private var page: WikiPage?
+    @State private var record: WikiManagedPage?
     @State private var documentVersion = UUID()
     @State private var failure: String?
     @State private var editing = false
+    @State private var showsHistory = false
+    @State private var confirmDelete = false
+    @State private var deleting = false
+    @State private var awaitingRecheck = false
+    @State private var loadGeneration = UUID()
+    private var page: WikiPage? { record?.page }
 
     var body: some View {
         Group {
             if let page {
-                WikiDocumentReader(summary: page.summary, document: page.content ?? "", article: page)
-                    .id(documentVersion)
-                    .accessibilityIdentifier("wiki-page-content")
-                .refreshable { await load() }
+                VStack(spacing: 8) {
+                    if record?.deleted == true {
+                        WorkspaceStatusNotice("This page is deleted. Restore an earlier version in Page history.", icon: "trash",
+                                              identifier: "wiki-page-deleted-notice")
+                            .padding(.horizontal)
+                    }
+                    if let failure {
+                        WorkspaceStatusNotice(failure, icon: "exclamationmark.circle")
+                            .padding(.horizontal)
+                        Button("Check page status") { Task { await load(requireLive: awaitingRecheck) } }
+                            .disabled(deleting)
+                            .accessibilityIdentifier("wiki-page-check-status")
+                    }
+                    WikiDocumentReader(summary: page.summary, document: page.content ?? "", article: page)
+                        .id(documentVersion)
+                        .accessibilityIdentifier("wiki-page-content")
+                        .refreshable { await load(requireLive: awaitingRecheck) }
+                }
             } else if let failure {
                 ContentUnavailableView {
                     Label("Couldn’t open page", systemImage: "doc")
@@ -1463,35 +1912,92 @@ private struct WikiPageScreen: View {
                         UIPasteboard.general.string = content
                     }
                 }
-                if page?.editable == true {
+                if page?.editable == true && record?.deleted != true {
                     Button("Edit page", systemImage: "pencil") { editing = true }
+                        .disabled(deleting || awaitingRecheck)
+                }
+                if record?.manageable == true {
+                    Menu {
+                        Button("Page history", systemImage: "clock.arrow.circlepath") { showsHistory = true }
+                            .accessibilityIdentifier("wiki-page-history")
+                        if record?.deleted == false {
+                            Button("Delete page", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                                .accessibilityIdentifier("wiki-delete-page")
+                                .disabled(awaitingRecheck || failure != nil)
+                        }
+                    } label: {
+                        Label("Page actions", systemImage: "ellipsis.circle")
+                    }
+                    .accessibilityIdentifier("wiki-page-actions")
+                    .disabled(deleting)
                 }
             }
         }
-        .onChange(of: editing, initial: true) { _, editing in onEditingChange(editing) }
+        .alert("Delete this Wiki page?", isPresented: $confirmDelete) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) { Task { await deletePage() } }
+        } message: { Text("The page will be hidden from the shared index. Its history is retained so you can restore an earlier version.") }
+        .onChange(of: editing || showsHistory, initial: true) { _, active in onEditingChange(active) }
         .navigationDestination(isPresented: $editing) {
             if let page {
                 WikiEditor(api: api, initial: page) { saved in
-                    self.page = saved
-                    documentVersion = UUID()
+                    loadGeneration = UUID()
+                    apply(WikiManagedPage(page: saved, deleted: record?.deleted))
+                    failure = nil
+                    await onSave()
+                }
+            }
+        }
+        .navigationDestination(isPresented: $showsHistory) {
+            if let record {
+                WikiHistoryScreen(api: api, initial: record) { restored in
+                    apply(restored)
+                    failure = nil
+                    awaitingRecheck = false
                     await onSave()
                 }
             }
         }
         .task { await load() }
         .modifier(BridgeVisibleRefresh(api: api, interval: 180, resources: ["wikiPage"]) {
-            if !editing { await load() }
+            if !editing && !showsHistory && !deleting && !awaitingRecheck { await load() }
         })
     }
 
-    @MainActor private func load() async {
+    @MainActor private func apply(_ fresh: WikiManagedPage) {
+        if record != fresh { documentVersion = UUID() }
+        record = fresh
+    }
+
+    @MainActor private func load(requireLive: Bool = false) async {
+        guard !deleting else { return }
+        let generation = UUID()
+        loadGeneration = generation
         do {
-            let fresh = try await api.wikiPage(id, bridgePresentationOnly: true)
-            guard !Task.isCancelled else { return }
-            if page != fresh { documentVersion = UUID() }
-            page = fresh
+            let fresh = try await (requireLive ? api.wikiLivePage(id) : api.wikiManagedPage(id, presentation: true))
+            guard !Task.isCancelled, generation == loadGeneration else { return }
+            apply(fresh)
             failure = nil
-        } catch { if !Task.isCancelled { self.failure = error.localizedDescription } }
+            if requireLive { awaitingRecheck = false; await onSave() }
+        } catch {
+            if !Task.isCancelled && generation == loadGeneration { self.failure = error.localizedDescription }
+        }
+    }
+
+    @MainActor private func deletePage() async {
+        guard !deleting, !awaitingRecheck, let record, record.deleted == false else { return }
+        deleting = true
+        loadGeneration = UUID()
+        defer { deleting = false }
+        do {
+            let deleted = try await api.deleteWikiManagedPage(record)
+            apply(deleted)
+            failure = nil
+            await onSave()
+        } catch {
+            awaitingRecheck = true
+            failure = "Deletion not confirmed. Check the latest page status before trying again. " + error.localizedDescription
+        }
     }
 }
 

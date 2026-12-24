@@ -165,6 +165,7 @@ struct MailAccountEditor: View {
     let api: TaskManagerAPI
     var accountID: String? = nil
     let onSaved: () async -> Void
+    var onDeleted: ((String) -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workspacePanePalette) private var palette
@@ -174,15 +175,20 @@ struct MailAccountEditor: View {
     @State private var loading = true
     @State private var saving = false
     @State private var confirmSave = false
+    @State private var confirmAccountTest = false
+    @State private var confirmDeleteAccount = false
+    @State private var testResult: String?
     @State private var issue: Issue?
 
     private enum Issue: Equatable {
-        case load, conflict, unverified
+        case load, conflict, unverified, unverifiedDelete, unverifiedTest
         var message: String {
             switch self {
             case .load: "Couldn’t load this mail account."
             case .conflict: "This account changed on the server. Reload to review the latest settings before editing."
             case .unverified: "Couldn’t verify the save. Reload and review the server settings before trying again."
+            case .unverifiedDelete: "Couldn’t verify account removal. Reload to review the server before taking another action."
+            case .unverifiedTest: "Couldn’t verify the connection test. Reload before trying again."
             }
         }
     }
@@ -243,6 +249,7 @@ struct MailAccountEditor: View {
                                     Text("Check the email address, server address, and port, then try again.")
                                 }
                             }
+                            accountActions
                         }
                     }
                 }
@@ -283,6 +290,114 @@ struct MailAccountEditor: View {
                 Text("Task Manager may use the saved credentials with the new mail connection. Check the server address before saving. No test message will be sent.")
             } else {
                 Text("Saving does not send a test message.")
+            }
+        }
+    }
+
+    private var mayActOnSavedAccount: Bool {
+        original != nil && issue == nil && !saving && patch?.isEmpty == true
+    }
+
+    private var accountActions: some View {
+        Group {
+            Section("Connection test") {
+                Button("Test saved connection", systemImage: "network") { confirmAccountTest = true }
+                    .disabled(!mayActOnSavedAccount)
+                    .accessibilityIdentifier("mail-account-test")
+                    .alert("Test saved connection?", isPresented: $confirmAccountTest) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Test connection", action: testAccount)
+                    } message: {
+                        Text("Task Manager will sign in to this mail server using the saved account credentials. No email will be sent.")
+                    }
+                if let testResult {
+                    Text(testResult).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("mail-account-test-result")
+                }
+            }
+            if onDeleted != nil {
+                Section {
+                    Button("Remove account", systemImage: "trash", role: .destructive) { confirmDeleteAccount = true }
+                        .disabled(!mayActOnSavedAccount)
+                        .accessibilityIdentifier("mail-account-remove")
+                        .alert("Remove mail account?", isPresented: $confirmDeleteAccount) {
+                            Button("Cancel", role: .cancel) {}
+                            Button("Remove account", role: .destructive, action: deleteAccount)
+                        } message: {
+                            Text("Remove \(original?.email ?? "this account") from Task Manager? Its saved credentials, rules and linked webhook deliveries will be removed. Messages at your mail provider are not deleted.")
+                        }
+                }
+            }
+        }
+    }
+
+    private func testAccount() {
+        guard mayActOnSavedAccount, let accountID, let original else { return }
+        saving = true
+        testResult = nil
+        Task {
+            defer { saving = false }
+            let endpoint = accountsPath + [accountID]
+            do {
+                let latest: MailAccountSettings = try await api.request(endpoint)
+                guard latest.id == accountID, latest == original else {
+                    issue = .conflict
+                    return
+                }
+                struct Receipt: Decodable {
+                    let ok: Bool
+                    let protocolName: String
+                    let checkedAt: Double
+                    enum CodingKeys: String, CodingKey {
+                        case ok, checkedAt
+                        case protocolName = "protocol"
+                    }
+                }
+                let receipt: Receipt = try await api.request(endpoint + ["test"], method: "POST", timeout: 45)
+                guard receipt.protocolName == (original.protocolName ?? "imap"), receipt.checkedAt.isFinite,
+                      receipt.checkedAt > 0 else { throw TaskManagerAPI.Failure.invalidResponse }
+                let confirmed: MailAccountSettings = try await api.request(endpoint)
+                guard confirmed.id == accountID, MailAccountDraft(confirmed).patch(from: MailAccountDraft(original))?.isEmpty == true,
+                      confirmed.hasPassword == original.hasPassword else {
+                    issue = .conflict
+                    return
+                }
+                self.original = confirmed
+                testResult = receipt.ok ? "Connection succeeded." : "Connection failed. Check the saved account settings."
+            } catch {
+                issue = .unverifiedTest
+            }
+        }
+    }
+
+    private func deleteAccount() {
+        guard mayActOnSavedAccount, let accountID, let original, let onDeleted else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            let endpoint = accountsPath + [accountID]
+            do {
+                let latest: MailAccountSettings = try await api.request(endpoint)
+                guard latest.id == accountID, latest == original else {
+                    issue = .conflict
+                    return
+                }
+                struct Receipt: Decodable { let deleted: String }
+                let reply: Receipt = try await api.request(endpoint, method: "DELETE")
+                guard reply.deleted == accountID else { throw TaskManagerAPI.Failure.invalidResponse }
+                // The account-specific endpoint must authoritatively report 404,
+                // not merely be absent from a potentially cached account index.
+                do {
+                    let _: MailAccountSettings = try await api.request(endpoint)
+                    throw TaskManagerAPI.Failure.invalidResponse
+                } catch TaskManagerAPI.Failure.http(404) {
+                    onDeleted(accountID)
+                    dismiss()
+                }
+            } catch {
+                // Never repeat DELETE automatically after an uncertain response.
+                issue = .unverifiedDelete
+                await onSaved()
             }
         }
     }

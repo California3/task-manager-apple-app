@@ -26,6 +26,11 @@ private struct MailRule: Decodable, Identifiable, Equatable {
         case accountID = "accountId", sender = "fromAddr", subject = "subjectContains", body = "bodyContains"
     }
     var title: String { name.isEmpty ? "Unnamed rule" : name }
+    func withWebhookCount(_ count: Int) -> Self {
+        .init(id: id, accountID: accountID, name: name, enabled: enabled, sender: sender,
+              subject: subject, body: body, timeRange: timeRange, webhookCount: count, updatedAt: updatedAt)
+    }
+
     var summary: String {
         ([sender, subject, body].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " · ")
     }
@@ -228,6 +233,21 @@ private extension TaskManagerAPI {
         return updated
     }
 
+    func deleteMailRule(_ original: MailRule, account: MailAccount) async throws -> [MailRule] {
+        guard original.accountID == account.id else { throw Failure.invalidResponse }
+        let path = ["api", "mails", "accounts", account.id, "rules"]
+        let current: MailRules = try await request(path)
+        guard current.rules.first(where: { $0.id == original.id && $0.accountID == account.id }) == original
+        else { throw MailRuleEditConflict(rules: current.rules) }
+        struct Receipt: Decodable { let deleted: String }
+        let receipt: Receipt = try await request(["api", "mails", "rules", original.id], method: "DELETE")
+        guard receipt.deleted == original.id else { throw Failure.invalidResponse }
+        let refreshed: MailRules = try await request(path)
+        guard refreshed.rules.allSatisfy({ $0.accountID == account.id && $0.id != original.id })
+        else { throw Failure.invalidResponse }
+        return refreshed.rules
+    }
+
     func mailMessages(account: String, rule: String?, field: MailSearchField, text: String, force: Bool) async throws -> [MailItem] {
         var query = [URLQueryItem(name: "limit", value: "100")]
         if let rule { query.append(URLQueryItem(name: "rule_id", value: rule)) }
@@ -379,7 +399,7 @@ struct NativeMailView: View {
             if opensNewAccountFromEmpty {
                 MailAccountEditor(api: api, onSaved: refreshAccounts)
             } else {
-                MailSettingsOverview(api: api, accounts: accounts, rules: $rules, reloadAccounts: refreshAccounts)
+                MailSettingsOverview(api: api, accounts: accounts, rules: $rules, reloadAccounts: refreshAccounts, removeAccount: removeAccount)
             }
         }
         .onChange(of: showsMailSettings) { _, shown in
@@ -548,10 +568,26 @@ struct NativeMailView: View {
         .contentShape(Rectangle())
     }
 
+    private func removeAccount(_ id: String) {
+        accounts.removeAll { $0.id == id }
+        rules.removeAll { $0.accountID == id }
+        if selected?.account.id == id { selected = nil }
+        if mailbox?.accounts.contains(where: { $0.id == id }) == true {
+            mailbox = accounts.count > 1 ? MailMailbox(all: accounts) : accounts.first.map { MailMailbox(account: $0) }
+            selected = nil
+        }
+    }
+
     private func refreshAccounts() async {
         guard let latest = try? await api.mailAccounts(), !Task.isCancelled else { return }
         accounts = latest
-        if mailbox == nil {
+        let active = Set(latest.map(\.id))
+        rules.removeAll { !active.contains($0.accountID) }
+        if let selected, !active.contains(selected.account.id) { self.selected = nil }
+        if latest.isEmpty {
+            mailbox = nil
+            selected = nil
+        } else if mailbox == nil {
             mailbox = latest.count > 1 ? MailMailbox(all: latest) : latest.first.map { MailMailbox(account: $0) }
         } else if let current = mailbox, !current.allInboxes,
            let account = latest.first(where: { $0.id == current.accounts.first?.id }) {
@@ -559,8 +595,8 @@ struct NativeMailView: View {
                 selected = nil
             }
             mailbox = MailMailbox(account: account, rule: current.rule)
-        } else if mailbox?.allInboxes == true {
-            mailbox = MailMailbox(all: latest)
+        } else {
+            mailbox = latest.count > 1 ? MailMailbox(all: latest) : latest.first.map { MailMailbox(account: $0) }
             selected = nil
         }
     }
@@ -615,6 +651,7 @@ private struct MailSettingsOverview: View {
     let accounts: [MailAccount]
     @Binding var rules: [MailRule]
     let reloadAccounts: () async -> Void
+    let removeAccount: (String) -> Void
     @Environment(\.workspacePanePalette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var accountID: String?
@@ -812,7 +849,11 @@ private struct MailSettingsOverview: View {
 
     private func editAccount(_ account: MailAccount) -> some View {
         NavigationLink {
-            MailAccountEditor(api: api, accountID: account.id, onSaved: reloadAccounts)
+            MailAccountEditor(api: api, accountID: account.id, onSaved: reloadAccounts, onDeleted: { id in
+                if accountID == id { accountID = nil }
+                selectedRuleID = nil
+                removeAccount(id)
+            })
         } label: {
             Label("Edit account", systemImage: "pencil")
         }
@@ -878,6 +919,11 @@ private struct MailRuleSettingsDetail: View {
     @Binding var rules: [MailRule]
     let embedded: Bool
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmingDelete = false
+    @State private var deleteOriginal: MailRule?
+    @State private var deleting = false
+    @State private var deleteIssue: String?
 
     private var currentRule: MailRule? {
         rules.first { $0.id == initialRule.id && $0.accountID == account.id }
@@ -933,7 +979,11 @@ private struct MailRuleSettingsDetail: View {
             if currentRule != nil {
                 Section("Delivery") {
                     NavigationLink {
-                        MailRuleWebhooksView(api: api, ruleID: rule.id)
+                        MailRuleWebhooksView(api: api, ruleID: rule.id, onCountChanged: { count in
+                            if let index = rules.firstIndex(where: { $0.id == rule.id && $0.accountID == account.id }) {
+                                rules[index] = rules[index].withWebhookCount(count)
+                            }
+                        })
                     } label: {
                         if let count = rule.webhookCount {
                             LabeledContent("Linked webhooks", value: String(count))
@@ -943,11 +993,48 @@ private struct MailRuleSettingsDetail: View {
                     }
                     .accessibilityIdentifier("mail-settings-rule-webhooks")
                 }
+                Section {
+                    Button("Remove rule", systemImage: "trash", role: .destructive) {
+                        deleteOriginal = currentRule
+                        confirmingDelete = true
+                    }
+                        .disabled(deleting || deleteIssue != nil)
+                        .accessibilityIdentifier("mail-rule-remove")
+                        .alert("Remove mail rule?", isPresented: $confirmingDelete) {
+                            Button("Cancel", role: .cancel) {}
+                            Button("Remove rule", role: .destructive, action: deleteRule)
+                        } message: {
+                            Text("Remove \(deleteOriginal?.title ?? rule.title) and its linked webhook deliveries for \(account.email)? This does not delete your email messages.")
+                        }
+                    if deleting { ProgressView("Removing rule…") }
+                    if let deleteIssue { Text(deleteIssue).foregroundStyle(.secondary) }
+                }
             }
         }
+        .disabled(deleting)
         .listStyle(.insetGrouped)
         .widePageRail(.settings, paneOwnsBackground: true)
         .accessibilityIdentifier("mail-settings-rule-detail")
+    }
+
+    private func deleteRule() {
+        guard !deleting, deleteIssue == nil, let deleteOriginal,
+              currentRule == deleteOriginal else { return }
+        deleting = true
+        Task {
+            defer { deleting = false }
+            do {
+                let refreshed = try await api.deleteMailRule(deleteOriginal, account: account)
+                rules = rules.filter { $0.accountID != account.id } + refreshed
+                if !embedded { dismiss() }
+            } catch let conflict as MailRuleEditConflict {
+                let scoped = conflict.rules.filter { $0.accountID == account.id }
+                rules = rules.filter { $0.accountID != account.id } + scoped
+                deleteIssue = "The rule changed on the server. Go back and open it again before removing it."
+            } catch {
+                deleteIssue = "Couldn’t verify rule removal. Go back and reload Mail before trying again."
+            }
+        }
     }
 
     @ViewBuilder private func condition(_ title: LocalizedStringKey, value: String?) -> some View {

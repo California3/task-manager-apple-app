@@ -679,6 +679,84 @@ struct TaskManagerAPI {
         }
     }
 
+    // Destructive work-record mutations require the authenticated configured
+    // route. Do not enqueue through Bridge or trust a cached read as proof.
+    enum WorkDeletionIssue: LocalizedError {
+        case routeRequired, changed, uncertain
+        var errorDescription: String? {
+            switch self {
+            case .routeRequired: "A normal server connection is required. No deletion was sent."
+            case .changed: "The record changed on the server. Review its current details before deleting."
+            case .uncertain: "Deletion could not be confirmed. Check current status before trying again."
+            }
+        }
+    }
+
+    func normalWorkRecord(_ id: WorkItem.ID) async throws -> WorkItem? {
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable() else {
+            throw WorkDeletionIssue.routeRequired
+        }
+        return try await route.readDirectWorkRecord(id)
+    }
+
+    private func readDirectWorkRecord(_ id: WorkItem.ID) async throws -> WorkItem? {
+        let response = try await directResourceResponse(.init(
+            segments: ["api", id.kind.rawValue, id.value], query: [],
+            method: "GET", body: nil, contentType: nil, headers: [:],
+            rawText: false, timeout: 15, includeToken: true))
+        if response.status == 404 { return nil }
+        let result: WorkItem
+        switch id.kind {
+        case .tasks: result = try decode(ServerTask.self, from: response.data, status: response.status).item
+        case .todos: result = try decode(ServerTodo.self, from: response.data, status: response.status).item
+        }
+        guard result.id == id else { throw Failure.invalidResponse }
+        return result
+    }
+
+    func deleteWorkRecord(_ expected: WorkItem) async throws {
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable() else {
+            throw WorkDeletionIssue.routeRequired
+        }
+        let id = expected.id
+        guard let current = try await route.readDirectWorkRecord(id) else {
+            await clearLocalBridgeCache()
+            return
+        }
+        guard current.title == expected.title, current.status == expected.status,
+              current.category == expected.category, current.archived == expected.archived else {
+            throw WorkDeletionIssue.changed
+        }
+        try Task.checkCancellation()
+        do {
+            // Explicit purge=0 retains Todo workspace files; never send purge=1.
+            let query = id.kind == .todos ? [URLQueryItem(name: "purge", value: "0")] : []
+            let response = try await route.directResourceResponse(.init(
+                segments: ["api", id.kind.rawValue, id.value], query: query,
+                method: "DELETE", body: nil, contentType: nil, headers: [:],
+                rawText: false, timeout: 15, includeToken: true))
+            switch id.kind {
+            case .tasks:
+                struct Receipt: Decodable { let deleted: String }
+                let receipt = try decode(Receipt.self, from: response.data, status: response.status)
+                guard receipt.deleted == id.value else { throw Failure.invalidResponse }
+            case .todos:
+                struct Receipt: Decodable { let ok: Bool }
+                let receipt = try decode(Receipt.self, from: response.data, status: response.status)
+                guard receipt.ok else { throw Failure.invalidResponse }
+            }
+            guard try await route.readDirectWorkRecord(id) == nil else { throw Failure.invalidResponse }
+            await clearLocalBridgeCache()
+        } catch {
+            // Never replay a request that might have succeeded, and never
+            // continue presenting a stale local deletion target as current.
+            await clearLocalBridgeCache()
+            throw WorkDeletionIssue.uncertain
+        }
+    }
+
     func setTaskArchived(_ id: WorkItem.ID, archived: Bool) async throws {
         guard id.kind == .tasks else { throw Failure.invalidResponse }
         let task: ServerTask = try await request(["api", "tasks", id.value, "archive"],

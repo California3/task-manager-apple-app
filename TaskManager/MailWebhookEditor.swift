@@ -137,6 +137,41 @@ private extension TaskManagerAPI {
         return refreshed
     }
 
+    func deleteMailWebhook(_ original: MailWebhookRecord, scope: MailWebhookScope) async throws -> [MailWebhookRecord] {
+        let current = try await configuredMailWebhooks(scope)
+        guard current.first(where: { $0.id == original.id }) == original else { throw MailWebhookSaveError.stale }
+        struct Reply: Decodable { let deleted: String?; let ok: Bool? }
+        let reply: Reply = try await request(scope.editPath(original.id), method: "DELETE")
+        if scope.isRule {
+            guard reply.deleted == original.id else { throw Failure.invalidResponse }
+        } else {
+            guard reply.ok == true else { throw Failure.invalidResponse }
+        }
+        let refreshed = try await configuredMailWebhooks(scope)
+        guard !refreshed.contains(where: { $0.id == original.id }) else { throw Failure.invalidResponse }
+        return refreshed
+    }
+
+    func testMailWebhook(_ original: MailWebhookRecord, scope: MailWebhookScope) async throws -> (Bool, Int?, [MailWebhookRecord], MailWebhookRecord) {
+        let current = try await configuredMailWebhooks(scope)
+        guard current.first(where: { $0.id == original.id }) == original else { throw MailWebhookSaveError.stale }
+        struct Reply: Decodable {
+            let ok: Bool
+            let status: Int?
+            let webhook: MailWebhookRecord?
+        }
+        let reply: Reply = try await request(scope.editPath(original.id) + ["test"], method: "POST", timeout: 45)
+        if scope.isRule {
+            guard let updated = reply.webhook, MailWebhookPatch().matches(updated, original: original)
+            else { throw Failure.invalidResponse }
+        }
+        let refreshed = try await configuredMailWebhooks(scope)
+        guard let updated = refreshed.first(where: { $0.id == original.id }),
+              MailWebhookPatch().matches(updated, original: original)
+        else { throw Failure.invalidResponse }
+        return (reply.ok, reply.status, refreshed, updated)
+    }
+
     func saveMailWebhook(_ original: MailWebhookRecord, patch: MailWebhookPatch,
                          scope: MailWebhookScope) async throws -> [MailWebhookRecord] {
         guard !patch.isEmpty else { throw Failure.invalidResponse }
@@ -154,9 +189,10 @@ private extension TaskManagerAPI {
 struct MailRuleWebhooksView: View {
     let api: TaskManagerAPI
     let ruleID: String
+    var onCountChanged: ((Int) -> Void)? = nil
 
     var body: some View {
-        MailWebhookList(api: api, scope: .rule(ruleID))
+        MailWebhookList(api: api, scope: .rule(ruleID), onCountChanged: onCountChanged)
     }
 }
 
@@ -179,6 +215,7 @@ struct MailWebhookEndpointsView: View {
 private struct MailWebhookList: View {
     let api: TaskManagerAPI
     let scope: MailWebhookScope
+    var onCountChanged: ((Int) -> Void)? = nil
     @Environment(\.workspacePanePalette) private var palette
     @State private var rows: [MailWebhookRecord]?
     @State private var failed = false
@@ -191,7 +228,7 @@ private struct MailWebhookList: View {
                     Section {
                         ForEach(rows) { row in
                             NavigationLink {
-                                MailWebhookForm(api: api, scope: scope, original: row) { self.rows = $0 }
+                                MailWebhookForm(api: api, scope: scope, original: row) { setRows($0) }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Label(row.title, systemImage: "point.3.connected.trianglepath.dotted")
@@ -240,16 +277,21 @@ private struct MailWebhookList: View {
             }
         }
         .navigationDestination(isPresented: $adding) {
-            MailWebhookForm(api: api, scope: scope, original: nil) { rows = $0 }
+            MailWebhookForm(api: api, scope: scope, original: nil) { setRows($0) }
         }
         .task { await load() }
+    }
+
+    private func setRows(_ updated: [MailWebhookRecord]) {
+        rows = updated
+        onCountChanged?(updated.count)
     }
 
     private func load() async {
         do {
             let fetched = try await api.configuredMailWebhooks(scope)
             guard !Task.isCancelled else { return }
-            rows = fetched
+            setRows(fetched)
             failed = false
         } catch {
             if !Task.isCancelled { failed = true }
@@ -260,7 +302,7 @@ private struct MailWebhookList: View {
 private struct MailWebhookForm: View {
     let api: TaskManagerAPI
     let scope: MailWebhookScope
-    let original: MailWebhookRecord?
+    @State private var original: MailWebhookRecord?
     let onSave: ([MailWebhookRecord]) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workspacePanePalette) private var palette
@@ -271,6 +313,9 @@ private struct MailWebhookForm: View {
     @State private var clearMarkdown: Bool
     @State private var renderMarkdown: Bool
     @State private var confirmation = false
+    @State private var confirmTest = false
+    @State private var confirmDelete = false
+    @State private var testResult: String?
     @State private var saving = false
     @State private var failure: String?
 
@@ -278,7 +323,7 @@ private struct MailWebhookForm: View {
          onSave: @escaping ([MailWebhookRecord]) -> Void) {
         self.api = api
         self.scope = scope
-        self.original = original
+        _original = State(initialValue: original)
         self.onSave = onSave
         _alias = State(initialValue: original?.alias ?? "")
         _enabled = State(initialValue: original?.enabled ?? false)
@@ -376,6 +421,9 @@ private struct MailWebhookForm: View {
             } footer: {
                 if !validDestination { Text("Enter a complete HTTP or HTTPS URL without a username or password.") }
             }
+            if original != nil {
+                savedActions
+            }
         }
         .widePageRail(.settings, paneOwnsBackground: true)
         .workspacePaneCanvas(palette.grouped)
@@ -405,6 +453,83 @@ private struct MailWebhookForm: View {
                 Text("This changes future deliveries for the selected rule. No test request will be sent.")
             } else {
                 Text("This updates the saved destination. It does not change existing rule bindings or send a test request.")
+            }
+        }
+    }
+
+    private var mayActOnSavedWebhook: Bool {
+        original != nil && patch.isEmpty && failure == nil && !saving && validDestination
+    }
+
+    private var savedActions: some View {
+        Group {
+            Section("Test delivery") {
+                Button("Send test payload", systemImage: "paperplane") { confirmTest = true }
+                    .disabled(!mayActOnSavedWebhook)
+                    .accessibilityIdentifier("mail-webhook-test")
+                    .alert("Send webhook test?", isPresented: $confirmTest) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Send test", action: sendTest)
+                    } message: {
+                        Text(scope.isRule
+                             ? "Task Manager will POST a synthetic mail.test event, including the linked account’s address, to the saved destination. No real message is sent."
+                             : "Task Manager will POST a synthetic mail.test event to the saved destination. No real message is sent.")
+                    }
+                if let testResult {
+                    Text(testResult).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("mail-webhook-test-result")
+                }
+            }
+            Section {
+                Button("Remove webhook", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                    .disabled(!mayActOnSavedWebhook)
+                    .accessibilityIdentifier("mail-webhook-remove")
+                    .alert("Remove webhook?", isPresented: $confirmDelete) {
+                        Button("Cancel", role: .cancel) {}
+                        Button("Remove webhook", role: .destructive, action: removeWebhook)
+                    } message: {
+                        Text(scope.isRule
+                             ? "Remove \(original?.title ?? "this webhook") from this rule? Its queued deliveries will be removed."
+                             : "Remove \(original?.title ?? "this destination") from the address book? Existing rule bindings are not removed.")
+                    }
+            }
+        }
+    }
+
+    private func sendTest() {
+        guard mayActOnSavedWebhook, let original else { return }
+        saving = true
+        testResult = nil
+        Task {
+            defer { saving = false }
+            do {
+                let (ok, status, refreshed, latest) = try await api.testMailWebhook(original, scope: scope)
+                self.original = latest
+                onSave(refreshed)
+                let code = status.flatMap { (100...599).contains($0) ? " (HTTP \($0))" : nil } ?? ""
+                testResult = (ok ? "Test delivered" : "Test failed") + code + "."
+            } catch is MailWebhookSaveError {
+                failure = "This webhook changed on the server. Go back and reopen it to review the current settings."
+            } catch {
+                failure = "Couldn’t verify the test. Go back and review the current webhook before trying again."
+            }
+        }
+    }
+
+    private func removeWebhook() {
+        guard mayActOnSavedWebhook, let original else { return }
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                onSave(try await api.deleteMailWebhook(original, scope: scope))
+                dismiss()
+            } catch is MailWebhookSaveError {
+                if let refreshed = try? await api.configuredMailWebhooks(scope) { onSave(refreshed) }
+                failure = "This webhook changed on the server. Go back and reopen it to review the current settings."
+            } catch {
+                if let refreshed = try? await api.configuredMailWebhooks(scope) { onSave(refreshed) }
+                failure = "Couldn’t verify removal. Go back and check the list before trying again."
             }
         }
     }

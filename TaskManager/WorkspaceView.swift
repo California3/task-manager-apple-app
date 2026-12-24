@@ -22,6 +22,7 @@ struct WorkspaceView: View {
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
     @State private var cache: [WorkItem.ID: WorkItem] = [:]
     @State private var rows: [WorkItem] = []
+    @State private var locallyDeleted: [WorkItem.ID: Date] = [:]
     @State private var loading = false
     @State private var lastLoad = UUID()
     @State private var listError: String?
@@ -277,6 +278,15 @@ struct WorkspaceView: View {
                         else { rows.remove(at: index) }
                     }
                     await reload(listRequest)
+                },
+                onDeleted: {
+                    locallyDeleted[id] = item.updated
+                    lastLoad = UUID()
+                    cache[id] = nil
+                    rows.removeAll { $0.id == id }
+                    if selection == id { selection = nil; preferredColumn = .sidebar }
+                    if embeddedDetail == id { embeddedDetail = nil }
+                    await reload(listRequest)
                 }
             )
             .id(id)
@@ -487,8 +497,12 @@ struct WorkspaceView: View {
                 results = demo.items(request.kind, search: request.query)
             }
             guard !Task.isCancelled, lastLoad == loadID, request == listRequest else { return }
-            rows = results
-            for item in results {
+            for result in results {
+                if let previous = locallyDeleted[result.id], result.updated > previous,
+                   !bridgeCached { locallyDeleted[result.id] = nil }
+            }
+            rows = results.filter { locallyDeleted[$0.id] == nil }
+            for item in rows {
                 // Don't let a simultaneous summary-only list response replace
                 // the exact linked Todo detail just fetched above.
                 if item.id != homeTodoLoadedID || loadedHomeAtStart == homeTodoLoadedID {
@@ -874,6 +888,7 @@ struct WorkDetail: View {
     var markDone: (@MainActor () async throws -> WorkItem)? = nil
     var onTodoChanged: (@MainActor (WorkItem) async -> Void)? = nil
     var onTaskArchiveChanged: (@MainActor (WorkItem) async -> Void)? = nil
+    var onDeleted: (@MainActor () async -> Void)? = nil
 
     @Environment(\.isWideWorkspace) private var wideWorkspace
     private var ownsInspectorPalette: Bool {
@@ -896,6 +911,13 @@ struct WorkDetail: View {
     @State private var archiveTarget = false
     @State private var archiveNotice: String?
     @State private var archiveNeedsRefresh = false
+    @State private var deletionCandidate: WorkItem?
+    @State private var deletionNotice: String?
+    @State private var deletionNeedsCheck = false
+    private var deletionPresented: Binding<Bool> {
+        Binding(get: { deletionCandidate != nil }, set: { if !$0 { deletionCandidate = nil } })
+    }
+    private var recordNoun: String { item.id.kind == .tasks ? "task" : "todo" }
 
     private var lifecycleAction: TaskManagerAPI.TodoLifecycleAction? {
         [TaskManagerAPI.TodoLifecycleAction.cancel, .resume].first { $0.permits(item.status) }
@@ -1059,6 +1081,27 @@ struct WorkDetail: View {
                 }
                 .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
             }
+            if api != nil, onDeleted != nil, parentSession == nil {
+                Section {
+                    Button(role: .destructive) { deletionCandidate = detail } label: {
+                        Label("Delete " + recordNoun, systemImage: "trash")
+                    }
+                    .disabled(saving || detail == nil || deletionNeedsCheck)
+                    .accessibilityIdentifier("work-delete-record")
+                    if let deletionNotice {
+                        Text(deletionNotice).font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("work-delete-notice")
+                    }
+                    if deletionNeedsCheck {
+                        Button("Check current status", systemImage: "arrow.clockwise") {
+                            Task { await checkDeletionStatus() }
+                        }
+                        .disabled(saving)
+                        .accessibilityIdentifier("work-delete-check")
+                    }
+                }
+                .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
+            }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
         .modifier(TaskDetailSplitInset(enabled: embeddedInWidePane && item.id.kind == .tasks))
@@ -1116,6 +1159,16 @@ struct WorkDetail: View {
             Text(archiveTarget
                  ? "The task will move to Archived tasks. Its status and logs are not changed."
                  : "The task will return to the main list. Its status and logs are not changed.")
+        }
+        .alert("Delete this " + recordNoun + "?", isPresented: deletionPresented, presenting: deletionCandidate) { candidate in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) { Task { await deleteRecord(candidate) } }
+        } message: { candidate in
+            if candidate.id.kind == .tasks {
+                Text("Permanently delete “" + candidate.title + "” and its task records? Deleting does not stop a running worker.")
+            } else {
+                Text("Permanently delete “" + candidate.title + "” and its Todo history? Workspace files will be kept. This does not stop a running worker.")
+            }
         }
         .confirmationDialog("Mark this todo done?", isPresented: $confirmDone, titleVisibility: .visible) {
             Button("Mark Done") { Task { await complete() } }
@@ -1196,6 +1249,44 @@ struct WorkDetail: View {
             guard !Task.isCancelled, lastLoad == loadID else { return }
             if parentSession != nil { detail = nil; logs = nil }
             self.error = error.localizedDescription
+        }
+    }
+
+    @MainActor private func deleteRecord(_ expected: WorkItem) async {
+        guard let api, onDeleted != nil, !saving, !deletionNeedsCheck,
+              expected.id == summary.id else { return }
+        saving = true
+        deletionNotice = nil
+        defer { saving = false }
+        do {
+            try await api.deleteWorkRecord(expected)
+            lastLoad = UUID()
+            await onDeleted?()
+        } catch let issue as TaskManagerAPI.WorkDeletionIssue {
+            deletionNotice = issue.localizedDescription
+            if case .uncertain = issue { deletionNeedsCheck = true }
+            if case .changed = issue { await load() }
+        } catch {
+            deletionNotice = "Couldn’t verify the current record. No deletion was sent."
+        }
+    }
+
+    @MainActor private func checkDeletionStatus() async {
+        guard let api, !saving else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            if let current = try await api.normalWorkRecord(summary.id) {
+                detail = current
+                deletionNeedsCheck = false
+                deletionNotice = "The record still exists. Review it before trying again."
+            } else {
+                lastLoad = UUID()
+                await api.clearLocalBridgeCache()
+                await onDeleted?()
+            }
+        } catch {
+            deletionNotice = "Couldn’t verify deletion. No further action was sent."
         }
     }
 

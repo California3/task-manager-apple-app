@@ -203,3 +203,16 @@ Diagnostics category. No diagnostic log is uploaded by the Bridge.
   let it expire. The existing authenticated read is polled every five
   seconds on a direct route (Bridge reads less frequently). No OS push
   permission is requested.
+
+### Native record management (Build 131)
+
+Task and Todo detail pages support explicit single-record deletion. Task deletion
+does not stop the worker; Todo deletion retains workspace files (no purge).
+Wiki supports browsing revisions, soft-deleting real Wiki pages, opening deleted
+pages and restoring selected historical versions. Metrics sheets can be deleted
+after confirming their fresh full contents. Mail settings supports confirmed
+saved account/endpoint and rule webhook tests, and deletion of accounts, rules
+and webhook bindings or destinations. These management operations use the
+configured normal connection; destructive operations are not queued through
+iCloud Bridge. Existing record-reading, creation and editing routes are unchanged.
+The Web service remains the reference at version 6.6.2 and is not modified.

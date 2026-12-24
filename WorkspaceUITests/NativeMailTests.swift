@@ -441,8 +441,121 @@ final class NativeMailTests: XCTestCase {
         checkMailSettingsElement(app, "mail-webhook-row-" + id, contains: title)
     }
 
+    @MainActor private func openSavedMailActionsSettings() throws -> XCUIApplication {
+        let app = try openMail(orientation: .landscapeLeft, loopbackHTTP: true)
+        let drawer = app.buttons["mail-show-mailboxes"].firstMatch
+        XCTAssertTrue(drawer.waitForExistence(timeout: 8))
+        drawer.tap()
+        let entry = app.buttons["mail-settings-entry"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 8))
+        entry.tap()
+        XCTAssertTrue(app.navigationBars["Mail Settings"].firstMatch.waitForExistence(timeout: 8))
+        return app
+    }
+
+    // Run against a fresh mail_host.py --http instance. All test/delete
+    // endpoints are loopback fixtures, not real mail servers or webhook destinations.
+    @MainActor func testMailSavedTestsAndScopedRemovals() throws {
+        let app = try openSavedMailActionsSettings()
+        let picker = app.descendants(matching: .any)["mail-settings-account-picker"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        picker.tap()
+        app.buttons["Archive Account"].firstMatch.tap()
+        app.buttons["mail-settings-edit-account-archive"].firstMatch.tap()
+        XCTAssertTrue(app.textFields["mail-account-email"].firstMatch.waitForExistence(timeout: 8))
+        confirmMailAction(app, id: "mail-account-test", title: "Test saved connection?", action: "Test connection")
+        XCTAssertTrue(app.staticTexts["mail-account-test-result"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["mail-account-test-result"].firstMatch.label, "Connection succeeded.")
+        confirmMailAction(app, id: "mail-account-remove", title: "Remove mail account?", action: "Remove account")
+        XCTAssertTrue(app.navigationBars["Mail Settings"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["mail-settings-edit-account-fixture"].firstMatch.waitForExistence(timeout: 8),
+                      "Removing the archive account must leave the other account selected.")
+        XCTAssertFalse(picker.exists)
+
+        app.buttons["mail-settings-webhook-endpoints"].firstMatch.tap()
+        let saved = app.buttons["mail-webhook-row-fixture-endpoint"].firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 8))
+        saved.tap()
+        confirmMailAction(app, id: "mail-webhook-test", title: "Send webhook test?", action: "Send test")
+        XCTAssertTrue(app.staticTexts["mail-webhook-test-result"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["mail-webhook-test-result"].firstMatch.label, "Test delivered (HTTP 200).")
+        confirmMailAction(app, id: "mail-webhook-remove", title: "Remove webhook?", action: "Remove webhook")
+        XCTAssertTrue(app.navigationBars["Webhook Destinations"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(saved.exists)
+        app.navigationBars["Webhook Destinations"].firstMatch.buttons.firstMatch.tap()
+
+        let inactive = app.buttons["mail-settings-rule-inactive"].firstMatch
+        XCTAssertTrue(inactive.waitForExistence(timeout: 8))
+        inactive.tap()
+        let linked = app.buttons["mail-settings-rule-webhooks"].firstMatch
+        if !linked.isHittable { app.collectionViews["mail-settings-rule-detail"].firstMatch.swipeUp() }
+        linked.tap()
+        let binding = app.buttons["mail-webhook-row-fixture-binding"].firstMatch
+        XCTAssertTrue(binding.waitForExistence(timeout: 8))
+        binding.tap()
+        confirmMailAction(app, id: "mail-webhook-test", title: "Send webhook test?", action: "Send test")
+        XCTAssertTrue(app.staticTexts["mail-webhook-test-result"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["mail-webhook-test-result"].firstMatch.label, "Test failed (HTTP 503).")
+        XCTAssertFalse(app.staticTexts["synthetic protected diagnostics"].exists)
+        confirmMailAction(app, id: "mail-webhook-remove", title: "Remove webhook?", action: "Remove webhook")
+        XCTAssertTrue(app.navigationBars["Rule Webhooks"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(binding.exists)
+        app.navigationBars["Rule Webhooks"].firstMatch.buttons.firstMatch.tap()
+
+        confirmMailAction(app, id: "mail-rule-remove", title: "Remove mail rule?", action: "Remove rule")
+        let absent = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: inactive)
+        XCTAssertEqual(XCTWaiter.wait(for: [absent], timeout: 8), .completed)
+        XCTAssertTrue(app.buttons["mail-settings-rule-weekly"].firstMatch.exists,
+                      "Deleting one rule must not remove its sibling.")
+    }
+
+    // Cancel then explicitly confirm each action. Each fixture rejects
+    // duplicate destructive calls, so success checks also cover no auto-retry.
+    @MainActor private func confirmMailAction(_ app: XCUIApplication, id: String, title: String, action: String) {
+        let button = app.buttons[id].firstMatch
+        for _ in 0..<4 where !button.isHittable {
+            if app.collectionViews["mail-settings-rule-detail"].firstMatch.exists {
+                app.collectionViews["mail-settings-rule-detail"].firstMatch.swipeUp()
+            } else {
+                app.collectionViews.firstMatch.swipeUp()
+            }
+        }
+        XCTAssertTrue(button.isHittable && button.isEnabled, app.debugDescription)
+        button.tap()
+        let dialog = app.alerts[title].firstMatch
+        XCTAssertTrue(dialog.waitForExistence(timeout: 5), app.debugDescription)
+        dialog.buttons["Cancel"].tap()
+        XCTAssertTrue(button.exists && button.isEnabled)
+        button.tap()
+        XCTAssertTrue(dialog.waitForExistence(timeout: 5))
+        dialog.buttons[action].tap()
+    }
+
+    @MainActor func testMailRejectedRemovalIsNotRepeated() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["TEST_RUNNER_TM_REJECT_MAIL_DELETION"] == "1"
+                          || ProcessInfo.processInfo.environment["TM_REJECT_MAIL_DELETION"] == "1")
+        let app = try openSavedMailActionsSettings()
+        let inactive = app.buttons["mail-settings-rule-inactive"].firstMatch
+        XCTAssertTrue(inactive.waitForExistence(timeout: 8))
+        inactive.tap()
+        confirmMailAction(app, id: "mail-rule-remove", title: "Remove mail rule?", action: "Remove rule")
+        XCTAssertTrue(app.staticTexts["Couldn’t verify rule removal. Go back and reload Mail before trying again."]
+            .firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["mail-rule-remove"].firstMatch.isEnabled)
+        XCTAssertTrue(inactive.exists)
+        XCTAssertTrue(app.buttons["mail-settings-rule-weekly"].firstMatch.exists)
+    }
+
     @MainActor func testPortraitOpensNativeRuleAndMessage() throws {
-        let app = try openMail(orientation: .portrait)
+        try assertPortraitOpensNativeRuleAndMessage(loopbackHTTP: false)
+    }
+
+    @MainActor func testPortraitOpensNativeRuleAndMessageOverHTTP() throws {
+        try assertPortraitOpensNativeRuleAndMessage(loopbackHTTP: true)
+    }
+
+    @MainActor private func assertPortraitOpensNativeRuleAndMessage(loopbackHTTP: Bool) throws {
+        let app = try openMail(orientation: .portrait, loopbackHTTP: loopbackHTTP)
         let rule = app.buttons["mail-mailbox-fixture:weekly"].firstMatch
         XCTAssertTrue(rule.waitForExistence(timeout: 8))
         rule.tap()
