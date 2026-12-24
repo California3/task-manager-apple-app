@@ -353,7 +353,7 @@ final class WikiWorkspaceTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
         app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18446"
         app.launch()
-        XCTAssertTrue(app.navigationBars["Groups"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.scrollViews["home-dashboard"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["Wiki"].firstMatch.tap()
         let row = app.buttons["wiki-page-fixture-wiki"].firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 8))

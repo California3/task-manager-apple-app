@@ -31,6 +31,13 @@ struct NotebookWorkspace: View {
     private enum FolderScope: Hashable {
         case all, unfiled, named(String)
         var folderID: String? { if case .named(let id) = self { id } else { nil } }
+        var accessibilityID: String {
+            switch self {
+            case .all: "notebook-scope-all"
+            case .unfiled: "notebook-scope-unfiled"
+            case .named(let id): "notebook-folder-" + id
+            }
+        }
     }
 
     private struct FolderEdit {
@@ -69,9 +76,14 @@ struct NotebookWorkspace: View {
         }
     }
 
+    // Both directory levels share one browsing surface in a split.
+    // The outer screen retains the native sidebar/list surface roles.
+    private var regularBrowsing: Bool { horizontalSizeClass != .compact }
+    private var libraryCanvas: Color { regularBrowsing ? palette.directory : palette.grouped }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $compactColumn) {
-            List(selection: $folder) {
+            List {
                 Section("Library") {
                     scopeRow(.all, title: "All Notes", icon: "note.text", count: entries.count)
                     scopeRow(.unfiled, title: "Unfiled", icon: "tray", count: entries.filter { entry in
@@ -87,19 +99,29 @@ struct NotebookWorkspace: View {
                             Button("Delete folder", systemImage: "trash", role: .destructive) { folderToDelete = item }
                         }
                     }
-                    Button("New Folder", systemImage: "folder.badge.plus") {
+                    Button {
                         folderName = ""; folderEdit = FolderEdit(id: nil)
+                    } label: {
+                        Label("New Folder", systemImage: "folder.badge.plus")
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, regularBrowsing ? 9 : 0)
+                            .padding(.vertical, regularBrowsing ? 9 : 0)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .workspaceSplitDirectoryRow(regularBrowsing)
                     .accessibilityIdentifier("notebook-new-folder")
                 }
             }
             .listStyle(.sidebar)
+            .scrollContentBackground(regularBrowsing ? .hidden : .automatic)
             .navigationTitle("Notebook")
             .navigationSplitViewColumnWidth(min: 170, ideal: 220, max: 270)
             .toolbar { ToolbarItem(placement: .cancellationAction) { closeButton } }
-            .workspacePaneCanvas(palette.grouped)
+            .workspacePaneCanvas(libraryCanvas)
         } content: {
-            List(selection: $selected) {
+            List {
                 if let error, hasLoadedIndex {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -121,7 +143,10 @@ struct NotebookWorkspace: View {
                         .workspaceSplitDirectoryRow()
                 } else {
                     ForEach(filtered) { entry in
-                        NavigationLink(value: entry.id) {
+                        Button {
+                            selected = entry.id
+                            compactColumn = .detail
+                        } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(entry.title?.isEmpty == false ? entry.title! : "Untitled")
                                     .font(.subheadline.weight(.semibold)).lineLimit(2)
@@ -133,10 +158,13 @@ struct NotebookWorkspace: View {
                                     Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                 }
                             }
+                            .foregroundStyle(.primary)
                             .padding(.vertical, 7)
                             .padding(.horizontal, 9)
                             .workspaceDirectorySelection(selected == entry.id)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected == entry.id ? .isSelected : [])
                         .workspaceSplitDirectoryRow()
                         .accessibilityIdentifier("notebook-note-" + entry.id)
                     }
@@ -148,7 +176,8 @@ struct NotebookWorkspace: View {
                     NotebookLoadingSkeleton(kind: .directory)
                 }
             }
-            .workspaceBottomSearch(query: $query, prompt: "Search Notes", id: "notebook-search")
+            .workspaceBottomSearch(query: $query, prompt: "Search Notes", id: "notebook-search",
+                                   dockEnabled: horizontalSizeClass != .compact && !ProcessInfo.processInfo.isiOSAppOnMac)
             .refreshable { await load() }
             .navigationTitle(folderTitle)
             .navigationBarTitleDisplayMode(.inline)
@@ -183,6 +212,14 @@ struct NotebookWorkspace: View {
             .workspacePaneCanvas(palette.detail)
         }
         .navigationSplitViewStyle(.balanced)
+        // Only the paint extends behind the native split-view host; each
+        // column retains its own canvas, native controls and safe areas.
+        .background {
+            if regularBrowsing { palette.detail.ignoresSafeArea(.container) }
+        }
+        // Own the keyboard overlay in this presented page. It follows the
+        // mobile keyboard’s safe area; Mac uses a native inline search field.
+        .modifier(WorkspaceSearchHost())
         .modifier(IndependentWorkspaceLinkRouter(api: api, close: close))
         .task(id: Query(text: query, revision: listRevision)) {
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(280)) }
@@ -237,10 +274,23 @@ struct NotebookWorkspace: View {
     }
 
     private func scopeRow(_ scope: FolderScope, title: String, icon: String, count: Int) -> some View {
-        NavigationLink(value: scope) {
-            HStack {
-                Label(title, systemImage: icon)
-                Spacer()
+        let active = (folder ?? .all) == scope
+        return Button {
+            folder = scope
+            // All Notes is already selected at launch. Selecting it again
+            // still advances into the compact directory.
+            compactColumn = .content
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: regularBrowsing ? 20 : nil)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(regularBrowsing ? .subheadline : .body)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                Spacer(minLength: 3)
                 if hasLoadedIndex {
                     Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 } else if loading {
@@ -248,8 +298,21 @@ struct NotebookWorkspace: View {
                         .frame(width: 14, height: 7)
                         .accessibilityHidden(true)
                 }
+                if horizontalSizeClass == .compact {
+                    Image(systemName: "chevron.forward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
             }
+            .padding(.horizontal, regularBrowsing ? 9 : 0)
+            .padding(.vertical, regularBrowsing ? 9 : 0)
+            .workspaceDirectorySelection(regularBrowsing && active)
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityIdentifier(scope.accessibilityID)
+        .workspaceSplitDirectoryRow(regularBrowsing)
     }
 
     @MainActor private func load() async {

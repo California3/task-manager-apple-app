@@ -30,10 +30,25 @@ final class GalleryCaptureTests: XCTestCase {
         }
         XCUIDevice.shared.orientation = ["portrait", "duo-outer"].contains(mode) ? .portrait : .landscapeLeft
         app.launch()
-        if tab != "Chats" {
-            let button = app.buttons.matching(NSPredicate(format: "label == %@", tab)).firstMatch
+        if tab == "Chats" {
+            selectChatsTab(in: app)
+        } else if tab != "Home" {
+            let side = app.buttons["workspace-side-tab-" + tab.lowercased()].firstMatch
+            let symbols = ["Wiki": "book", "Tasks": "checklist", "More": "circle.grid.2x2"]
+            let native = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier == %@", tab, symbols[tab] ?? "")).firstMatch
+            let tabBar = app.tabBars.buttons[tab].firstMatch
+            // Home cards can share a tab label; always use the actual rail.
+            let button: XCUIElement
+            if side.waitForExistence(timeout: UIDevice.current.userInterfaceIdiom == .pad ? 8 : 1) { button = side }
+            else if native.exists { button = native }
+            else { button = tabBar }
             try reveal(button, in: app, scroll: false)
             button.tap()
+            if tab == "More" {
+                XCTAssertTrue(app.scrollViews["more-modules-grid"].firstMatch.waitForExistence(timeout: 10))
+            } else {
+                XCTAssertTrue(app.navigationBars[tab].firstMatch.waitForExistence(timeout: 10))
+            }
         }
         if explicitDisplay && tab == "More" {
             let grid = app.scrollViews["more-modules-grid"].firstMatch
@@ -152,7 +167,7 @@ final class GalleryCaptureTests: XCTestCase {
 
     @MainActor func testTasks() throws {
         let app = try launch("Tasks")
-        let row = app.staticTexts["Other work"].firstMatch
+        let row = app.buttons["workspace-item-job-working"].firstMatch
         try reveal(row, in: app)
         row.tap()
         capture("Tasks", confirming: app.staticTexts["Fixture newest log"].firstMatch)
@@ -175,11 +190,12 @@ final class GalleryCaptureTests: XCTestCase {
                           "The real simulated hinge should activate the Todos book layout.")
         }
         capture("Todos", confirming: app.staticTexts["Waiting Todo detail fetched"].firstMatch)
+        try assertRightRailMatchesCanvas(app, "Todos detail")
     }
 
     @MainActor func testFiles() throws {
         let app = try launch(module: "files")
-        let row = app.staticTexts["Metrics.csv"].firstMatch
+        let row = app.descendants(matching: .any)["global-file-table-fixture"].firstMatch
         try reveal(row, in: app)
         if app.windows.firstMatch.frame.width > 900 {
             let heading = app.descendants(matching: .any)["global-files-directory-heading"].firstMatch
@@ -188,6 +204,7 @@ final class GalleryCaptureTests: XCTestCase {
         }
         row.tap()
         capture("Files", confirming: app.staticTexts["Beijing, CN"].firstMatch)
+        try assertRightRailMatchesCanvas(app, "Files detail")
     }
 
     @MainActor func testSkills() throws {
@@ -264,6 +281,7 @@ final class GalleryCaptureTests: XCTestCase {
         try reveal(executor, in: app)
         executor.tap()
         capture("Executors", confirming: app.staticTexts["Run history"].firstMatch)
+        try assertRightRailMatchesCanvas(app, "Executors detail")
     }
 
     @MainActor func testKeyValue() throws {
@@ -276,6 +294,18 @@ final class GalleryCaptureTests: XCTestCase {
             XCTAssertTrue(heading.exists)
             XCTAssertLessThan(heading.frame.maxY, row.frame.minY)
         }
+        row.tap()
+        capture("Key-Value detail", confirming: app.descendants(matching: .any)["kv-value-hidden"].firstMatch)
+        try assertRightRailMatchesCanvas(app, "Key-Value detail")
+    }
+
+    @MainActor func testNotifications() throws {
+        let app = try launch(module: "notifications")
+        let row = app.buttons["notification-442"].firstMatch
+        try reveal(row, in: app)
+        row.tap()
+        capture("Notifications", confirming: app.staticTexts["notification-detail-body"].firstMatch)
+        try assertRightRailMatchesCanvas(app, "Notifications reading canvas")
     }
 
     @MainActor func testPlugins() throws {
@@ -299,6 +329,8 @@ final class GalleryCaptureTests: XCTestCase {
         capture("Workspace-Settings", confirming: wiki)
         wiki.tap()
         XCTAssertTrue(app.secureTextFields["Server admin key"].firstMatch.waitForExistence(timeout: 8))
+        capture("Workspace-Settings detail", confirming: app.secureTextFields["Server admin key"].firstMatch)
+        try assertRightRailMatchesCanvas(app, "Workspace Settings detail")
         let mode = ProcessInfo.processInfo.environment["TM_GALLERY_MODE"] ?? "portrait"
         if mode == "portrait" || mode == "duo-outer" {
             XCTAssertTrue(app.navigationBars["Wiki"].exists)

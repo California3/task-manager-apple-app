@@ -85,7 +85,7 @@ private struct AppWindow: View {
     @State private var workspaceID = UUID()
 
     @State private var viewportSize: CGSize = .zero
-    @State private var selectedTab: WorkspaceTab = .chats
+    @State private var selectedTab: WorkspaceTab = .home
     @State private var homeUsesReadingSurface = false
     @State private var chatsUsesGroupedSurface = false
     @State private var wikiUsesGroupedSurface = false
@@ -94,7 +94,6 @@ private struct AppWindow: View {
     @State private var requestedHomeModule: HomeModuleShortcut?
     @State private var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationWebPage: WorkspaceWebPresentation?
-    @Environment(\.colorScheme) private var colorScheme
 
     private var wideViewport: Bool {
         viewportSize.width >= 590 && viewportSize.width > viewportSize.height
@@ -105,7 +104,7 @@ private struct AppWindow: View {
             (UIDevice.current.userInterfaceIdiom == .pad && viewportSize.width >= 850)
     }
 
-    private var panePalette: WorkspacePanePalette { usesSideTabs ? .duo(colorScheme) : .native }
+    private let panePalette = WorkspacePanePalette.native
 
     var body: some View {
         Group {
@@ -114,9 +113,6 @@ private struct AppWindow: View {
                     if let api {
                         HStack(spacing: 0) {
                             workspaceTabs(api)
-                                .environment(\.isWideWorkspace, wideViewport)
-                                .environment(\.workspaceUsesSideTabs, usesSideTabs)
-                                .environment(\.workspacePanePalette, panePalette)
                             if usesSideTabs {
                                 WorkspaceSideTabRail(selection: $selectedTab)
                             }
@@ -168,6 +164,11 @@ private struct AppWindow: View {
                     .modifier(WorkspaceSearchHost())
             }
         }
+        // One adaptive palette for every entry point, including independent
+        // notification/plugin pages and connection settings sheets.
+        .environment(\.isWideWorkspace, wideViewport)
+        .environment(\.workspaceUsesSideTabs, usesSideTabs)
+        .environment(\.workspacePanePalette, panePalette)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) {
             profileSync.observed($0)
@@ -469,6 +470,7 @@ private struct AppWindow: View {
             savedServer = client.baseURL.absoluteString
             savedDemo = false
             showingDemo = false
+            selectedTab = .home
             api = client
             requestedNotification = nil
             requestedHomeModule = nil

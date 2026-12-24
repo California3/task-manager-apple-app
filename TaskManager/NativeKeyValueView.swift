@@ -33,6 +33,7 @@ private func kvSymbol(_ type: String, isProtected: Bool) -> String {
 
 struct NativeKeyValueView: View {
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
     let api: TaskManagerAPI
     @State private var query = ""
     @State private var kind = ""
@@ -102,6 +103,7 @@ struct NativeKeyValueView: View {
             }
             entryList(split: split)
         }
+        .adminPaneCanvas(palette.grouped, enabled: !split && isWideWorkspace)
     }
 
     private func entryCount(_ list: NativeKVList) -> Text {
@@ -111,7 +113,7 @@ struct NativeKeyValueView: View {
     private func entryList(split: Bool) -> some View {
         List {
             if let error {
-                Section { Text(verbatim: error).foregroundStyle(.secondary); Button("Retry") { Task { await load() } } }
+                Section { Text(verbatim: error).foregroundStyle(.secondary); Button("Retry") { Task { await load() } } }.adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace)
             } else if let result {
                 if result.entries.isEmpty {
                     ContentUnavailableView {
@@ -126,6 +128,7 @@ struct NativeKeyValueView: View {
                             Button("Clear filters") { query = ""; kind = "" }
                         }
                     }
+                    .adminPaletteRow(Color.clear, enabled: split || isWideWorkspace)
                 } else {
                     Section {
                         ForEach(result.entries) { entry in
@@ -142,6 +145,7 @@ struct NativeKeyValueView: View {
                             .buttonStyle(.plain)
                             .accessibilityAddTraits(active ? .isSelected : [])
                             .workspaceSplitDirectoryRow(split)
+                            .adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace)
                         }
                     } header: {
                         if !split { entryCount(result) }
@@ -150,8 +154,8 @@ struct NativeKeyValueView: View {
             }
         }
         .workspaceSplitDirectoryStyle(split, groupedInCompact: false)
-        .scrollContentBackground(split ? .hidden : .automatic)
-        .widePageRail(.directory)
+        .scrollContentBackground(split || isWideWorkspace ? .hidden : .automatic)
+        .widePageRail(.directory, paneOwnsBackground: split || isWideWorkspace)
         .workspacePaneLoading(result == nil && error == nil, "Loading entries…", id: "keyvalue-initial-loading")
         .refreshable { await load() }
         .accessibilityIdentifier("keyvalue-directory")
@@ -207,6 +211,7 @@ private struct NativeKVDetail: View {
     let onChange: @MainActor (String?) async -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
     @State private var entry: NativeKVEntry?
     @State private var editing = false
     @State private var key = ""
@@ -257,6 +262,7 @@ private struct NativeKVDetail: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
                     if showsEditor {
                         editingFields
                     } else if let entry {
@@ -271,13 +277,15 @@ private struct NativeKVDetail: View {
                             }
                             if let copiedContext { Text(copiedContext).font(.footnote).foregroundStyle(.secondary) }
                         }
+                        .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
                         Section("Manage entry") {
                             Button("Delete entry", systemImage: "trash", role: .destructive) { confirming = .delete }
                         }
+                        .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
                     }
-                    if let error { Section { Text(verbatim: error).foregroundStyle(.red) } }
+                    if let error { Section { Text(verbatim: error).foregroundStyle(.red) }.adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace) }
                 }
-                .scrollContentBackground(embedded ? .hidden : .automatic)
+                .scrollContentBackground(embedded || isWideWorkspace ? .hidden : .automatic)
                 .disabled(mutating || needsRefresh)
             } else if let error {
                 ContentUnavailableView {
@@ -304,7 +312,8 @@ private struct NativeKVDetail: View {
                 .background(palette.grouped)
             }
         }
-        .widePageRail(.settings, paneOwnsBackground: embedded)
+        .widePageRail(.settings, paneOwnsBackground: embedded || isWideWorkspace)
+        .adminPaneCanvas(palette.grouped, enabled: !embedded && isWideWorkspace)
         .modifier(KeyValueDetailNavigationTitle(title: entry?.key ?? entryKey ?? "New entry",
                                                embedded: embedded))
         .toolbar {
@@ -357,6 +366,7 @@ private struct NativeKVDetail: View {
             }
             TextField("Description", text: $description, axis: .vertical).lineLimit(2...4)
         }
+        .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
         Section(editingSecret ? "Replacement value" : "Value") {
             if editingSecret {
                 SecureField(entry?.protected == true ? "Leave blank to keep current secret" : "Secret value", text: $value)
@@ -367,9 +377,11 @@ private struct NativeKVDetail: View {
                 }
             } else {
                 TextEditor(text: $value).font(.system(.body, design: .monospaced))
+                    .scrollContentBackground(embedded || isWideWorkspace ? .hidden : .automatic)
                     .frame(minHeight: 120).autocorrectionDisabled().textInputAutocapitalization(.never)
             }
         }
+        .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
     }
 
     @ViewBuilder private func readOnlyFields(_ entry: NativeKVEntry) -> some View {
@@ -379,6 +391,7 @@ private struct NativeKVDetail: View {
                 Text(verbatim: description).foregroundStyle(.secondary)
             }
         }
+        .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
         Section("Value") {
             if entry.protected {
                 Label("Stored value stays hidden", systemImage: "lock").foregroundStyle(.secondary)
@@ -395,6 +408,7 @@ private struct NativeKVDetail: View {
                 Text("Empty").foregroundStyle(.secondary)
             }
         }
+        .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
     }
 
     private func apply(_ entry: NativeKVEntry) {

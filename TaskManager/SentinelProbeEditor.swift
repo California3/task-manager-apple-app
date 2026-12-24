@@ -130,6 +130,7 @@ struct SentinelProbeEditor: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
             .disabled(busy)
             .navigationTitle(existing == nil ? "New Probe" : "Edit Probe")
             .navigationBarTitleDisplayMode(.inline)

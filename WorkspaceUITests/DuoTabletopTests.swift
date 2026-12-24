@@ -17,6 +17,7 @@ final class DuoTabletopTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         app.launchEnvironment["TM_UI_DUO_TABLETOP"] = "1"
         app.launch()
+        selectChatsTab(in: app)
 
         let row = app.buttons["chat-session-sample"]
         let all = app.buttons["chat-scope-all"]

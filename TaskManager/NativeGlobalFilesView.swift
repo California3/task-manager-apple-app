@@ -31,7 +31,7 @@ struct NativeGlobalFilesView: View {
                 layout.columns {
                     fileList(split: true)
                         .workspaceBottomSearch(query: $query.text, prompt: "Search files", id: "global-files-bottom-search")
-                        .background(palette.directory)
+                        .workspacePaneCanvas(palette.directory)
                 } detail: {
                     if let selected {
                         GlobalFileDetail(api: api, initial: selected, embedded: true) { removed(selected) }
@@ -111,7 +111,7 @@ struct NativeGlobalFilesView: View {
                 .frame(maxWidth: 240)
         }
         .padding(28)
-        .background(.background, in: RoundedRectangle(cornerRadius: 22))
+        .background(palette.card, in: RoundedRectangle(cornerRadius: 22))
         .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.06)) }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.grouped)
@@ -299,6 +299,24 @@ private extension GlobalFile {
     }
 }
 
+private struct GlobalFileInspectorCanvas: ViewModifier {
+    @Environment(\.workspacePanePalette) private var palette
+    let embedded: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if embedded { content.workspacePaneCanvas(palette.grouped) }
+        else { content.background(palette.grouped) }
+    }
+}
+
+private struct GlobalFileInspectorCard: ViewModifier {
+    @Environment(\.workspacePanePalette) private var palette
+    let embedded: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if embedded { content.background(palette.card, in: RoundedRectangle(cornerRadius: 16)) }
+        else { content.background(.background, in: RoundedRectangle(cornerRadius: 16)) }
+    }
+}
+
 private struct GlobalFileDetail: View {
     @Environment(\.workspacePanePalette) private var palette
     let api: TaskManagerAPI
@@ -359,7 +377,7 @@ private struct GlobalFileDetail: View {
                     .accessibilityIdentifier(linkCopied ? "global-file-link-receipt" : "global-file-save-receipt")
             }
         }
-        .background(palette.grouped)
+        .modifier(GlobalFileInspectorCanvas(embedded: embedded))
         .modifier(GlobalFileDetailToolbar(embedded: embedded, saving: saving,
                                           canSave: !saving && !deleting,
                                           save: save, actions: AnyView(actionsMenu)))
@@ -443,7 +461,7 @@ private struct GlobalFileDetail: View {
             preview
         }
         .padding().frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 16))
+        .modifier(GlobalFileInspectorCard(embedded: embedded))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.06)).allowsHitTesting(false) }
     }
 
@@ -466,7 +484,7 @@ private struct GlobalFileDetail: View {
             }.font(.subheadline)
         }
         .padding().frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background, in: RoundedRectangle(cornerRadius: 16))
+        .modifier(GlobalFileInspectorCard(embedded: embedded))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.06)).allowsHitTesting(false) }
     }
 

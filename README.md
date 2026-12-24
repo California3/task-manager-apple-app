@@ -1,8 +1,19 @@
 # Task Manager Apple App
 
-A native SwiftUI client for talking to agents on a Task Manager server. On iPhone, open **Chats** to choose a conversation, read earlier turns, send a message or create an SDK conversation. Long-press a session to rename or star it. The list menu filters starred sessions and switches servers. **Tasks** shows progress, recent logs and todos.
+A native SwiftUI client for talking to agents on a Task Manager server. A new workspace opens **Home**; switching back from the background preserves the active tab. On iPhone, open **Chats** to choose a conversation, read earlier turns, send a message or create an SDK conversation. Long-press a session to rename or star it. The list menu filters starred sessions and switches servers. **Tasks** shows progress, recent logs and todos.
 
 In a chat, open **Conversation actions → Session information** to choose a model, select a supported 1M context window, inspect token and cost breakdowns, or request compact. Controls follow the selected runner’s advertised capabilities.
+
+### Adaptive native surfaces
+
+All screen layouts use the same system semantic palette
+(`WorkspacePanePalette.native`): secondary system background for directories,
+system background for reading surfaces, system grouped background for panels,
+and secondary system grouped background for cards. Width and fold posture
+change the geometry, not the palette. Independent plugin pages and settings
+inherit the same environment. Split directories use a neutral canvas and a
+readable accent-tinted selection; never rely on white selected text against a
+translucent highlight. Keep the material toolbar and keyboard's safe areas intact.
 
 ### Native-first plugin navigation
 

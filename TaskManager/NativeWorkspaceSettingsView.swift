@@ -145,6 +145,8 @@ extension TaskManagerAPI {
 import SwiftUI
 
 struct NativeWorkspaceSettingsView: View {
+    @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
     let api: TaskManagerAPI
     @State private var adminKey = ""
     @State private var attemptedAutomaticUnlock = false
@@ -299,6 +301,7 @@ struct NativeWorkspaceSettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("workspace-settings-page-" + page.id)
+                        .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
                     }
                     }
                 }
@@ -306,6 +309,8 @@ struct NativeWorkspaceSettingsView: View {
             }
         }
         .workspaceSplitDirectoryStyle(split)
+        .scrollContentBackground(split || isWideWorkspace ? .hidden : .automatic)
+        .adminPaneCanvas(palette.grouped, enabled: !split && isWideWorkspace)
         .accessibilityIdentifier("server-settings-categories")
     }
 
@@ -344,8 +349,9 @@ struct NativeWorkspaceSettingsView: View {
                         }
                     }
                 }
+                .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
             }
-            if api.baseURL.scheme == "http" { Section { plaintextWarning } }
+            if api.baseURL.scheme == "http" { Section { plaintextWarning }.adminPaletteRow(palette.card, enabled: split || isWideWorkspace) }
             if page == .server {
                 Section("Connection and process status") {
                     LabeledContent("Transport", value: api.baseURL.scheme?.uppercased() ?? "—")
@@ -364,9 +370,10 @@ struct NativeWorkspaceSettingsView: View {
                         ProgressView("Loading server status…")
                     }
                 }
+                .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
             }
             if token == nil && busy {
-                Section { ProgressView("Unlocking server settings…").accessibilityIdentifier("server-admin-unlocking") }
+                Section { ProgressView("Unlocking server settings…").accessibilityIdentifier("server-admin-unlocking") }.adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
             } else if token == nil {
                 Section {
                     SecureField("Server admin key", text: $adminKey)
@@ -381,9 +388,10 @@ struct NativeWorkspaceSettingsView: View {
                 } footer: {
                     Text("This unlocks the Task Manager server only. It does not change this device’s accounts or Codex subscription.")
                 }
+                .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
             } else {
                 if loadingConfiguration {
-                    Section { ProgressView("Reading server configuration…") }
+                    Section { ProgressView("Reading server configuration…") }.adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
                 } else if let configurationNotice {
                     Section {
                         Label(configurationNotice, systemImage: "info.circle")
@@ -392,11 +400,13 @@ struct NativeWorkspaceSettingsView: View {
                             if let token { Task { await loadConfiguration(token, operation: operation) } }
                         }
                     }
+                    .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
                 }
                 if !pageItems.isEmpty {
                     Section("Configuration") {
                         ForEach(pageItems) { item in settingRow(item) }
                     }
+                    .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
                 }
                 if !pageEdits.isEmpty {
                     Section {
@@ -411,12 +421,14 @@ struct NativeWorkspaceSettingsView: View {
                     } footer: {
                         Text("Some server changes take effect only after a restart. The app won’t restart the server.")
                     }
+                    .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
                 }
                 Button("Lock settings", systemImage: "lock") { clearSession() }
+                    .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
             }
-            if busy { ProgressView() }
-            if let error { Text(error).font(.footnote).foregroundStyle(.red) }
-            if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary) }
+            if busy { ProgressView().adminPaletteRow(palette.card, enabled: split || isWideWorkspace) }
+            if let error { Text(error).font(.footnote).foregroundStyle(.red).adminPaletteRow(palette.card, enabled: split || isWideWorkspace) }
+            if let notice { Text(notice).font(.footnote).foregroundStyle(.secondary).adminPaletteRow(palette.card, enabled: split || isWideWorkspace) }
         }
         .disabled(busy)
         .alert("Save server configuration?", isPresented: $confirmingSave) {
@@ -432,7 +444,8 @@ struct NativeWorkspaceSettingsView: View {
         // The split pane paints one grouped surface through its safe-area edges.
         // Margins belong to the scroll content so the cards never touch those edges.
         .modifier(ServerSettingsFormMargins(split: split))
-        .widePageRail(.settings, paneOwnsBackground: split)
+        .widePageRail(.settings, paneOwnsBackground: split || isWideWorkspace)
+        .adminPaneCanvas(palette.grouped, enabled: !split && isWideWorkspace)
         .accessibilityIdentifier("workspace-settings-detail-" + page.id)
     }
 

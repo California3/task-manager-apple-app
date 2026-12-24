@@ -34,8 +34,7 @@ final class NativeAdminFlowTests: XCTestCase {
     @MainActor private func checkNotificationHistoryFilters(landscape: Bool) throws {
         let app = try openMore("notifications", landscape: landscape, plaintext: true)
         if landscape && UIDevice.current.userInterfaceIdiom == .pad {
-            let bar = app.navigationBars["Notifications"].firstMatch
-            let period = bar.descendants(matching: .any)["notifications-history-period"].firstMatch
+            let period = app.staticTexts["notifications-history-period"].firstMatch
             XCTAssertTrue(period.waitForExistence(timeout: 8))
             XCTAssertEqual(period.label, "Last 12 hours")
             XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "Last 12 hours")).count, 1)
@@ -76,6 +75,7 @@ final class NativeAdminFlowTests: XCTestCase {
                                      "Long messages should have a bounded reading column.")
             let eventLabel = reader.staticTexts["Event"].firstMatch
             XCTAssertTrue(eventLabel.exists, reader.debugDescription)
+            try assertRightRailMatchesCanvas(app, "Notifications reader")
             let screenshot = XCTAttachment(screenshot: app.screenshot())
             screenshot.name = "Notifications – wide detail with gutters"
             screenshot.lifetime = .keepAlways

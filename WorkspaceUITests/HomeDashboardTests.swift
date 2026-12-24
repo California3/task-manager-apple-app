@@ -34,7 +34,7 @@ final class HomeDashboardTests: XCTestCase {
         let horizontal = abs(chats.frame.midX - home.frame.midX) > abs(chats.frame.midY - home.frame.midY)
         XCTAssertLessThan(horizontal ? home.frame.midX : home.frame.midY,
                           horizontal ? chats.frame.midX : chats.frame.midY)
-        home.tap()
+        // No tab tap: the initial workspace must open directly on Home.
         XCTAssertTrue(app.navigationBars["Home"].waitForExistence(timeout: 10))
         let scroll = app.scrollViews["home-dashboard"].firstMatch
         XCTAssertTrue(scroll.waitForExistence(timeout: 10))
@@ -70,6 +70,38 @@ final class HomeDashboardTests: XCTestCase {
         add(screenshot)
         task.tap()
         XCTAssertTrue(app.staticTexts["Indexed two notes"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        #endif
+    }
+
+    @MainActor
+    func testHomeIsDefaultAndForegroundPreservesChats() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the isolated loopback fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        if let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] {
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port
+        }
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        }
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let home = app.scrollViews["home-dashboard"].firstMatch
+        XCTAssertTrue(home.waitForExistence(timeout: 15), "Cold launch must open Home without a tap.")
+        selectChatsTab(in: app)
+        let groups = app.buttons["chat-scope-all"].firstMatch
+        XCTAssertTrue(groups.waitForExistence(timeout: 15))
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(groups.waitForExistence(timeout: 12), "Foreground recovery must preserve Chats.")
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(home.waitForExistence(timeout: 15), "Relaunch must restore the default Home tab.")
         #endif
     }
 

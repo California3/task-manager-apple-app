@@ -73,8 +73,19 @@ private extension TaskManagerAPI {
     }
 }
 
+extension View {
+    @ViewBuilder func adminPaletteRow(_ color: Color, enabled: Bool) -> some View {
+        if enabled { listRowBackground(color) } else { self }
+    }
+
+    @ViewBuilder func adminPaneCanvas(_ color: Color, enabled: Bool) -> some View {
+        if enabled { workspacePaneCanvas(color) } else { self }
+    }
+}
+
 struct NativeExecutorsView: View {
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
     let api: TaskManagerAPI
     @State private var executors: [NativeExecutor] = []
     @State private var password = ""
@@ -143,10 +154,11 @@ struct NativeExecutorsView: View {
                 }
                 directoryList(split: true)
             }
-            .widePageRail(.directory)
+            .widePageRail(.directory, paneOwnsBackground: true)
         } else {
             directoryList(split: false)
-                .widePageRail(.directory)
+                .widePageRail(.directory, paneOwnsBackground: isWideWorkspace)
+                .adminPaneCanvas(palette.grouped, enabled: isWideWorkspace)
         }
     }
 
@@ -167,17 +179,19 @@ struct NativeExecutorsView: View {
                     Button("Unlock", systemImage: "lock.open") { Task { await unlock() } }
                         .disabled(password.isEmpty || unlocking)
                 }
+                .adminPaletteRow(palette.card, enabled: isWideWorkspace)
             } else if showsExecutorInventory {
                 if !split {
                     Toggle("Online only", isOn: $onlineOnly)
                         .workspaceSplitDirectoryRow(split)
+                        .adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace)
                 }
                 Section {
                     let visible = executors.filter {
                         (!onlineOnly || $0.online == true || $0.isLocal) &&
                         (search.isEmpty || [$0.title, $0.hostname ?? "", $0.id].contains { $0.localizedCaseInsensitiveContains(search) })
                     }
-                    if visible.isEmpty { Text("No matching executors").foregroundStyle(.secondary) }
+                    if visible.isEmpty { Text("No matching executors").foregroundStyle(.secondary).adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace) }
                     ForEach(visible) { executor in
                         Button { selection = executor.id } label: {
                             HStack {
@@ -199,15 +213,17 @@ struct NativeExecutorsView: View {
                         }
                         .buttonStyle(.plain)
                         .workspaceSplitDirectoryRow(split)
+                        .adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace)
                         .accessibilityAddTraits(split && selection == executor.id ? .isSelected : [])
                     }
                 } header: {
                     if !split { Text("Executors") }
                 }
             }
-            if let error { Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) } }
+            if let error { Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary) }.adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace) }
         }
         .workspaceSplitDirectoryStyle(split, groupedInCompact: false)
+        .scrollContentBackground(split || isWideWorkspace ? .hidden : .automatic)
         .workspacePaneLoading(!locked && loading && executors.isEmpty && error == nil,
                               "Loading executors…", id: "executors-initial-loading")
         .refreshable { await load() }
@@ -275,6 +291,8 @@ struct NativeExecutorsView: View {
 }
 
 private struct NativeExecutorDetail: View {
+    @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
     let api: TaskManagerAPI
     let token: String
     let embedded: Bool
@@ -300,6 +318,7 @@ private struct NativeExecutorDetail: View {
             if embedded {
                 Text(executor.title).font(.largeTitle.bold())
                     .accessibilityAddTraits(.isHeader)
+                    .listRowBackground(Color.clear)
             }
             Section("Executor") {
                 LabeledContent("Status", value: executor.status)
@@ -312,6 +331,7 @@ private struct NativeExecutorDetail: View {
                     Button("Rename", systemImage: "pencil") { proposedName = executor.title; renaming = true }
                 }
             }
+            .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
             Section("Run history") {
                 if loading && records.isEmpty { ProgressView() }
                 else if records.isEmpty { Text("No recorded runs").foregroundStyle(.secondary) }
@@ -324,10 +344,12 @@ private struct NativeExecutorDetail: View {
                     }
                 }
             }
-            if let error { Section { Text(error).foregroundStyle(.secondary) } }
+            .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
+            if let error { Section { Text(error).foregroundStyle(.secondary) }.adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace) }
         }
-        .widePageRail(.settings, paneOwnsBackground: embedded)
-        .navigationTitle(embedded ? "" : executor.title)
+        .widePageRail(.settings, paneOwnsBackground: embedded || isWideWorkspace)
+        .adminPaneCanvas(palette.grouped, enabled: !embedded && isWideWorkspace)
+        .navigationTitle(embedded ? "Executors" : executor.title)
         .sheet(item: $showRun) { record in
             NavigationStack {
                 NativeExecutorRunDetail(api: api, record: record, token: token, onUnauthorized: {
@@ -383,6 +405,8 @@ private struct NativeExecutorDetail: View {
 }
 
 private struct NativeExecutorRunDetail: View {
+    @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.isWideWorkspace) private var isWideWorkspace
     let api: TaskManagerAPI
     let record: ExecutorRecord
     let token: String
@@ -413,6 +437,7 @@ private struct NativeExecutorRunDetail: View {
                         .disabled(stopping)
                 }
             }
+            .adminPaletteRow(palette.card, enabled: isWideWorkspace)
             if live || canFollow {
                 Section {
                     Button(live ? "Stop live log" : "Follow live log", systemImage: live ? "stop.circle" : "play.circle") {
@@ -424,6 +449,7 @@ private struct NativeExecutorRunDetail: View {
                 } footer: {
                     Text("Only new output is fetched. It stops when the run finishes and all output is read, or when you leave.")
                 }
+                .adminPaletteRow(palette.card, enabled: isWideWorkspace)
             }
             Section(record.managed ? "Recent log" : "Recorded output") {
                 if let content {
@@ -433,8 +459,10 @@ private struct NativeExecutorRunDetail: View {
                 } else if error == nil { ProgressView() }
                 if let error { Text(error).foregroundStyle(.secondary) }
             }
+            .adminPaletteRow(palette.card, enabled: isWideWorkspace)
         }
-        .widePageRail(.reading)
+        .widePageRail(.reading, paneOwnsBackground: isWideWorkspace)
+        .adminPaneCanvas(palette.grouped, enabled: isWideWorkspace)
         .navigationTitle("Run details")
         .refreshable { if !live { await load() } }
         .task { await load() }

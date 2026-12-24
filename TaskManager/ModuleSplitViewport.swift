@@ -1,8 +1,8 @@
 import SwiftUI
 import UIKit
 
-// Keep the wide workspace surfaces consistent across the iPad compatibility
-// runtime and iPadOS without recoloring the native iPhone / Duo chrome.
+// One Apple semantic surface palette for every screen and presentation.
+// Layout size changes geometry, never the color scheme.
 struct WorkspacePanePalette: Equatable {
     let directory: Color
     let grouped: Color
@@ -16,13 +16,7 @@ struct WorkspacePanePalette: Equatable {
               card: Color(uiColor: .secondarySystemGroupedBackground))
     }
 
-    static func duo(_ scheme: ColorScheme) -> WorkspacePanePalette {
-        let dark = scheme == .dark
-        let grouped: Color = dark ? .black : Color(red: 242.0 / 255, green: 242.0 / 255, blue: 247.0 / 255)
-        let card: Color = dark ? Color(white: 28.0 / 255) : .white
-        return .init(directory: dark ? card : grouped, grouped: grouped,
-                     detail: dark ? .black : .white, card: card)
-    }
+
 }
 
 private struct WorkspacePanePaletteKey: EnvironmentKey {
@@ -80,10 +74,10 @@ extension View {
     /// The same native search input and floating placement as Mail. Attach
     /// it to the directory, not the outer split shell or the detail pane.
     func workspaceBottomSearch(query: Binding<String>, prompt: String, id: String,
-                               enabled: Bool = true, onSubmit: (() -> Void)? = nil) -> some View {
+                               enabled: Bool = true, dockEnabled: Bool = true, onSubmit: (() -> Void)? = nil) -> some View {
         safeAreaInset(edge: .bottom, spacing: 0) {
             if enabled {
-                WorkspaceDockableSearch(text: query, prompt: prompt, identifier: id, onSubmit: onSubmit)
+                WorkspaceDockableSearch(text: query, prompt: prompt, identifier: id, onSubmit: onSubmit, dockEnabled: dockEnabled)
                     .frame(height: 46)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)

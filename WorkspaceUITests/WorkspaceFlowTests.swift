@@ -2,6 +2,22 @@ import XCTest
 import UIKit
 import ImageIO
 
+@MainActor
+func selectChatsTab(in app: XCUIApplication) {
+    let side = app.buttons["workspace-side-tab-chats"].firstMatch
+    let native = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier == %@", "Chats", "bubble.left.and.bubble.right")).firstMatch
+    let tabBar = app.tabBars.buttons["Chats"].firstMatch
+    let deadline = Date.now.addingTimeInterval(15)
+    repeat {
+        let decline = app.sheets["Save Password?"].buttons["Not Now"]
+        if decline.exists && decline.isHittable { decline.tap(); continue }
+        if side.exists && side.isHittable { if !side.isSelected { side.tap() }; return }
+        if native.exists && native.isHittable { if !native.isSelected { native.tap() }; return }
+        if tabBar.exists && tabBar.isHittable { if !tabBar.isSelected { tabBar.tap() }; return }
+    } while Date.now < deadline
+    XCTFail("Chats tab is unavailable.")
+}
+
 final class WorkspaceFlowTests: XCTestCase {
     @MainActor
     private func openDemo() -> XCUIApplication {
@@ -108,6 +124,7 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     private func enterChat(_ sid: String, in app: XCUIApplication, needsLive: Bool = true) {
+        selectChatsTab(in: app)
         let row = app.buttons["chat-session-" + sid]
         let all = app.buttons["chat-scope-all"]
         let declineSave = app.sheets["Save Password?"].buttons["Not Now"]
@@ -1095,10 +1112,78 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    private func openPluginTestWorkspace(fixture: String = UUID().uuidString) throws -> XCUIApplication {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires an isolated synthetic server.")
+        #else
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = fixture
+        if let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] {
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port
+        }
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        }
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        addTeardownBlock { @MainActor in
+            if (self.testRun?.failureCount ?? 0) > 0 {
+                let tree = XCTAttachment(string: app.debugDescription)
+                tree.lifetime = .keepAlways
+                self.add(tree)
+                self.capture("Native plugin failure")
+            }
+            app.terminate()
+        }
+        XCTAssertTrue(app.scrollViews["home-dashboard"].firstMatch.waitForExistence(timeout: 15))
+        return app
+        #endif
+    }
+
+    @MainActor
+    private func checkPluginSearch(_ id: String, matching text: String, in app: XCUIApplication) {
+        let launcher = app.buttons[id].firstMatch
+        let editor = app.searchFields[id].firstMatch
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            // Compact uses the native inline search field. No separate
+            // overlay should replace it as the keyboard becomes visible.
+            XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+            editor.tap()
+            editor.typeText(text)
+            XCTAssertEqual(editor.value as? String, text)
+            capture("Native plugin search focused")
+            editor.typeText("\n")
+            XCTAssertEqual(editor.value as? String, text)
+            return
+        }
+        XCTAssertTrue(launcher.waitForExistence(timeout: 8), app.debugDescription)
+        let dock = launcher.frame
+        launcher.tap()
+        let close = app.buttons["workspace-close-search"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8), "Search must appear inside the presented native page.")
+        XCTAssertTrue(close.waitForExistence(timeout: 8), app.debugDescription)
+        editor.typeText(text)
+        XCTAssertEqual(editor.value as? String, text)
+        let keyboard = app.keyboards.firstMatch
+        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            close.isHittable && (!keyboard.exists || close.frame.maxY <= keyboard.frame.minY + 2)
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 10), .completed,
+                       "The active search and dismiss control must be reachable above the keyboard.")
+        capture("Native plugin search focused")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(launcher.waitForExistence(timeout: 8))
+        XCTAssertEqual(launcher.value as? String, text, "Closing search retains the filter.")
+        XCTAssertEqual(launcher.frame.midX, dock.midX, accuracy: 12, "The control returns to its own directory.")
+    }
+
+    @MainActor
     func testSentinelProbeLaunchAndNativeHistory() throws {
         let wide = UIDevice.current.userInterfaceIdiom == .pad
         let fixture = String(UUID().uuidString.dropLast(12)) + "000000000263"
-        let app = try openChat(landscape: wide, fixture: fixture)
+        let app = try openPluginTestWorkspace(fixture: fixture)
         let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
         more.tap()
         let plugins = app.buttons["more-module-plugins"]
@@ -1110,8 +1195,13 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(probe.waitForExistence(timeout: 12))
         XCTAssertFalse(app.webViews["plugin-web-view"].exists)
         capture("Sentinel Probe native directory")
+        checkPluginSearch("sentinel-search", matching: "Fixture", in: app)
+        XCTAssertTrue(probe.waitForExistence(timeout: 8))
         probe.tap()
         XCTAssertTrue(app.staticTexts["Synthetic probe passed"].waitForExistence(timeout: 10))
+        if wide && probe.isHittable {
+            XCTAssertTrue(probe.isSelected, "The selected row keeps its accessibility selection trait.")
+        }
         capture("Sentinel Probe native overview")
         let range = app.segmentedControls["sentinel-history-range"].firstMatch
         if !range.isHittable { app.swipeUp() }
@@ -1158,7 +1248,7 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testNotebookGlobalLibraryShowsFolderAndEntry() throws {
-        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let app = try openPluginTestWorkspace()
         let moreSide = app.buttons["workspace-side-tab-more"]
         let moreNative = app.tabBars.buttons["More"]
         let more = moreSide.exists ? moreSide : moreNative
@@ -1168,13 +1258,18 @@ final class WorkspaceFlowTests: XCTestCase {
         if !notebook.isHittable { app.swipeUp() }
         XCTAssertTrue(notebook.waitForExistence(timeout: 8))
         notebook.tap()
-        let folder = app.staticTexts["Work notes"].firstMatch
-        XCTAssertTrue(folder.waitForExistence(timeout: 12))
+        let folder = app.buttons["notebook-folder-work"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 12), app.debugDescription)
         folder.tap()
         let entry = app.descendants(matching: .any)["notebook-note-sample"].firstMatch
         XCTAssertTrue(entry.waitForExistence(timeout: 10))
+        checkPluginSearch("notebook-search", matching: "Fixture", in: app)
+        XCTAssertTrue(entry.waitForExistence(timeout: 10))
         entry.tap()
         XCTAssertTrue(app.staticTexts["Fixture Session Note"].waitForExistence(timeout: 12))
+        if UIDevice.current.userInterfaceIdiom == .pad && entry.isHittable {
+            XCTAssertTrue(entry.isSelected, "The active note remains selected in the directory.")
+        }
         capture("Notebook — folders, notes, and detail")
     }
 
@@ -2127,6 +2222,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000003"
         XCUIDevice.shared.orientation = .portrait
         app.launch()
+        selectChatsTab(in: app)
         let all = app.buttons["chat-scope-all"]
         XCTAssertTrue(all.waitForExistence(timeout: 20))
         all.tap()
@@ -3865,6 +3961,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
         app.launch()
+        selectChatsTab(in: app)
         addTeardownBlock { @MainActor in
             if (self.testRun?.failureCount ?? 0) > 0 {
                 let tree = XCTAttachment(string: app.debugDescription)
@@ -3967,6 +4064,7 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCUIDevice.shared.orientation = .portrait
         app.launch()
+        selectChatsTab(in: app)
         let design = app.buttons["chat-group-alpha"]
         let sample = app.buttons["chat-session-sample"]
         let composer = app.textViews["chat-composer"]
@@ -4009,6 +4107,7 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCUIDevice.shared.orientation = tablet ? .landscapeLeft : .portrait
         app.launch()
+        selectChatsTab(in: app)
         let design = app.buttons["chat-group-alpha"]
         let sample = app.buttons["chat-session-sample"]
         let composer = app.textViews["chat-composer"]
@@ -4050,6 +4149,7 @@ final class WorkspaceFlowTests: XCTestCase {
         let tablet = UIDevice.current.userInterfaceIdiom == .pad
         XCUIDevice.shared.orientation = tablet ? .landscapeLeft : .portrait
         app.launch()
+        selectChatsTab(in: app)
 
         let group = app.buttons["chat-group-alpha"].firstMatch
         XCTAssertTrue(group.waitForExistence(timeout: 12))
@@ -4099,6 +4199,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18540"
         app.launch()
+        selectChatsTab(in: app)
         let design = app.buttons["chat-group-alpha"]
         XCTAssertTrue(design.waitForExistence(timeout: 12), app.debugDescription)
         XCTAssertTrue(app.navigationBars["Groups"].exists)
@@ -4187,6 +4288,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE_PORT"] = String(port)
         XCUIDevice.shared.orientation = .portrait
         app.launch()
+        selectChatsTab(in: app)
 
         let all = app.buttons["chat-scope-all"]
         XCTAssertTrue(all.waitForExistence(timeout: 12))
@@ -4214,6 +4316,7 @@ final class WorkspaceFlowTests: XCTestCase {
         if UIDevice.current.userInterfaceIdiom == .phone {
             app.terminate()
             app.launch()
+            selectChatsTab(in: app)
             XCTAssertTrue(all.waitForExistence(timeout: 10))
             all.tap()
             XCTAssertTrue(finished.waitForExistence(timeout: 12), "Unread completion survives app relaunch.")
@@ -4230,6 +4333,7 @@ final class WorkspaceFlowTests: XCTestCase {
         if UIDevice.current.userInterfaceIdiom == .phone {
             app.terminate()
             app.launch()
+            selectChatsTab(in: app)
             XCTAssertTrue(all.waitForExistence(timeout: 10))
             all.tap()
             XCTAssertTrue(row.waitForExistence(timeout: 10))
@@ -4339,6 +4443,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000004"
         XCUIDevice.shared.orientation = .portrait
         app.launch()
+        selectChatsTab(in: app)
         let all = app.buttons["chat-scope-all"]
         XCTAssertTrue(all.waitForExistence(timeout: 20))
         all.tap()
@@ -4487,6 +4592,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000008"
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
         app.launch()
+        selectChatsTab(in: app)
         let group = app.buttons["chat-group-alpha"]
         XCTAssertTrue(group.waitForExistence(timeout: 20))
         group.tap()
@@ -4553,6 +4659,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000001"
         XCUIDevice.shared.orientation = .portrait
         app.launch()
+        selectChatsTab(in: app)
         let all = app.buttons["chat-scope-all"]
         XCTAssertTrue(all.waitForExistence(timeout: 20))
         all.tap()

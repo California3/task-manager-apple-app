@@ -28,14 +28,27 @@ private enum SentinelHealth: String, CaseIterable {
         case .pending: .secondary
         }
     }
+
+    // Semantic colors that remain legible on a light selected-row tint.
+    func labelColor(in scheme: ColorScheme) -> Color {
+        if scheme == .dark { return color }
+        switch self {
+        case .normal: return Color(red: 0.04, green: 0.38, blue: 0.16)
+        case .warning: return Color(red: 0.55, green: 0.28, blue: 0.02)
+        case .abnormal: return Color(red: 0.64, green: 0.09, blue: 0.12)
+        case .pending: return .secondary
+        }
+    }
 }
 
 private struct SentinelHealthLabel: View {
     let status: SentinelHealth
+    @Environment(\.colorScheme) private var scheme
+
     var body: some View {
         Label(status.title, systemImage: status.icon)
             .font(.caption.weight(.medium))
-            .foregroundStyle(status.color)
+            .foregroundStyle(status.labelColor(in: scheme))
     }
 }
 
@@ -60,6 +73,7 @@ struct SentinelProbeWorkspace: View {
     let close: () -> Void
     @Environment(\.workspacePanePalette) private var palette
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var list: SentinelProbeList?
     @State private var selectedID: String?
@@ -131,7 +145,7 @@ struct SentinelProbeWorkspace: View {
                             .disabled(list == nil || mutationInFlight)
                     }
                 }
-                .workspacePaneCanvas(palette.directory)
+                .workspacePaneCanvas(horizontalSizeClass == .compact ? palette.grouped : palette.directory)
         } detail: {
             NavigationStack {
                 if let selectedID {
@@ -157,9 +171,12 @@ struct SentinelProbeWorkspace: View {
                     ToolbarItem(placement: .cancellationAction) { closeButton }
                 }
             }
-            .workspacePaneCanvas(palette.detail)
+            .workspacePaneCanvas(palette.grouped)
         }
         .navigationSplitViewStyle(.balanced)
+        // Own the keyboard overlay in this presented page. It follows the
+        // mobile keyboard’s safe area; Mac uses a native inline search field.
+        .modifier(WorkspaceSearchHost())
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
@@ -213,7 +230,7 @@ struct SentinelProbeWorkspace: View {
     }
 
     private var directory: some View {
-        List(selection: $selectedID) {
+        List {
             if let list {
                 Section {
                     VStack(alignment: .leading, spacing: 13) {
@@ -250,11 +267,21 @@ struct SentinelProbeWorkspace: View {
                             .listRowBackground(Color.clear)
                     }
                     ForEach(visibleProbes) { probe in
-                        NavigationLink(value: probe.id) {
+                        // A native selectable List can apply white foreground
+                        // styles even though our custom highlight is only a
+                        // translucent accent tint. Own the selection with a
+                        // plain row button, as other workspace directories do.
+                        Button {
+                            selectedID = probe.id
+                            column = .detail
+                        } label: {
                             SentinelProbeRow(probe: probe)
+                                .foregroundStyle(.primary)
                                 .padding(.vertical, 9).padding(.horizontal, 10)
                                 .workspaceDirectorySelection(selectedID == probe.id)
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selectedID == probe.id ? .isSelected : [])
                         .workspaceSplitDirectoryRow()
                         .accessibilityIdentifier("sentinel-probe-" + probe.id)
                         .contextMenu { actionButtons(probe) }
@@ -293,7 +320,8 @@ struct SentinelProbeWorkspace: View {
             }
         }
         .workspaceSplitDirectoryStyle(true)
-        .workspaceBottomSearch(query: $query, prompt: "Search Probes", id: "sentinel-search")
+        .workspaceBottomSearch(query: $query, prompt: "Search Probes", id: "sentinel-search",
+                               dockEnabled: horizontalSizeClass != .compact && !ProcessInfo.processInfo.isiOSAppOnMac)
         .refreshable { await load(); revision = UUID() }
     }
 
@@ -303,7 +331,7 @@ struct SentinelProbeWorkspace: View {
             VStack(alignment: .leading, spacing: 3) {
                 Label(count.formatted(), systemImage: health.icon)
                     .font(.subheadline.weight(.semibold)).monospacedDigit()
-                    .foregroundStyle(health.color)
+                    .foregroundStyle(health.labelColor(in: scheme))
                 Text(health.title).font(.caption2).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -401,7 +429,7 @@ private struct SentinelProbeRow: View {
                 } else if let summary = run.summary, !summary.isEmpty {
                     Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
-                Text(run.start, style: .relative).font(.caption2).foregroundStyle(.tertiary)
+                Text(run.start, style: .relative).font(.caption2).foregroundStyle(.secondary)
             }
         }
         .accessibilityElement(children: .combine)
@@ -558,6 +586,7 @@ private struct SentinelProbeDetail: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
         .navigationTitle(probe.name)
         .navigationBarTitleDisplayMode(.inline)
         .workspacePaneCanvas(palette.grouped)
@@ -640,6 +669,7 @@ private struct SentinelRunDetail: View {
             output(run.stderrTruncated == true ? "Standard Error (Truncated)" : "Standard Error", run.stderr ?? "")
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
         .navigationTitle("Run Details")
         .navigationBarTitleDisplayMode(.inline)
         .workspacePaneCanvas(palette.grouped)

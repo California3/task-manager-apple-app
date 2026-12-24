@@ -202,6 +202,7 @@ struct WorkspaceView: View {
                                    description: Text(kind == .tasks
                                         ? "Progress, updates, and recent logs appear here."
                                         : "The brief, plan, and completion action appear here."))
+                .modifier(WorkInspectorCanvas(enabled: embeddedInWidePane || isWideWorkspace, isList: false))
         }
     }
 
@@ -233,17 +234,19 @@ struct WorkspaceView: View {
             }
 
             List(selection: embedded || splitTasks ? nil : $selection) {
-                if bridgeCached { BridgeCachedListNotice() }
+                if bridgeCached { BridgeCachedListNotice().modifier(WorkDirectoryRowSurface(enabled: usesBottomSearch)) }
                 if listRequest.archivedOnly {
                     Label("Archived tasks", systemImage: "archivebox.fill")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("tasks-archive-scope")
+                        .modifier(WorkDirectoryRowSurface(enabled: usesBottomSearch))
                 }
                 if api == nil {
                     Label("Demo workspace", systemImage: "sparkles")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .modifier(WorkDirectoryRowSurface(enabled: usesBottomSearch))
                 }
                 if let listError {
                     Section {
@@ -251,6 +254,7 @@ struct WorkspaceView: View {
                             .foregroundStyle(.red)
                         Button("Try Again") { Task { await reload(listRequest) } }
                     }
+                    .modifier(WorkDirectoryRowSurface(enabled: usesBottomSearch))
                 }
                 ForEach(RowGroup.allCases.indices, id: \.self) { index in
                     let group = RowGroup.allCases[index]
@@ -271,6 +275,7 @@ struct WorkspaceView: View {
                             }
                             .accessibilityAddTraits(.isHeader)
                         }
+                        .modifier(WorkDirectoryRowSurface(enabled: usesBottomSearch))
                     }
                 }
             }
@@ -484,6 +489,14 @@ struct BridgeVisibleRefresh: ViewModifier {
             guard phase == .active, api?.matchesBridgeCacheUpdate(event, resources: resources) == true else { return }
             Task { await refresh() }
         }
+    }
+}
+
+private struct WorkDirectoryRowSurface: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled { content.listRowBackground(Color.clear) }
+        else { content }
     }
 }
 
@@ -729,6 +742,38 @@ private struct TaskDetailSplitInset: ViewModifier {
     }
 }
 
+private struct WorkInspectorSectionSurface: ViewModifier {
+    @Environment(\.workspacePanePalette) private var palette
+    let enabled: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled { content.listRowBackground(palette.card) }
+        else { content }
+    }
+}
+
+private struct WorkInspectorCanvas: ViewModifier {
+    @Environment(\.workspacePanePalette) private var palette
+    let enabled: Bool
+    var isList = true
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled && isList {
+            content
+                .listStyle(.insetGrouped)
+                .widePageRail(.reading, paneOwnsBackground: true)
+                .workspacePaneCanvas(palette.grouped)
+        } else if enabled {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .workspacePaneCanvas(palette.grouped)
+        } else if isList {
+            content.widePageRail(.reading)
+        } else {
+            content
+        }
+    }
+}
+
 struct WorkDetail: View {
     let summary: WorkItem
     let api: TaskManagerAPI?
@@ -740,6 +785,9 @@ struct WorkDetail: View {
     var onTaskArchiveChanged: (@MainActor (WorkItem) async -> Void)? = nil
 
     @Environment(\.isWideWorkspace) private var wideWorkspace
+    private var ownsInspectorPalette: Bool {
+        parentSession == nil && (embeddedInWidePane || wideWorkspace)
+    }
     @Environment(\.dynamicTypeSize) private var dynamicType
     @State private var detailWidth: CGFloat = 0
     @State private var detail: WorkItem?
@@ -813,11 +861,13 @@ struct WorkDetail: View {
                     .padding(.vertical, 9)
                 }
             }
+            .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
             if let error {
                 Section {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red)
                     Button("Try Again") { Task { await load() } }
                 }
+                .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
             }
             detailSection("Brief", icon: "text.alignleft", content: item.brief)
             detailSection("Latest update", icon: "sparkle", content: item.message)
@@ -844,7 +894,8 @@ struct WorkDetail: View {
                         .modifier(WorkspaceSearchHost())
                     }
                 }
-                TodoDiscussionSection(api: api, id: item.id, summary: $discussionSummary)
+                .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
+                TodoDiscussionSection(api: api, id: item.id, usesInspectorPalette: ownsInspectorPalette, summary: $discussionSummary)
                 if lifecycleAction != nil || todoActionNotice != nil {
                     Section("Todo actions") {
                         if let action = lifecycleAction {
@@ -863,6 +914,7 @@ struct WorkDetail: View {
                             .disabled(saving)
                         }
                     }
+                    .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
                 }
             }
             if item.id.kind == .tasks, let api, parentSession == nil {
@@ -883,8 +935,9 @@ struct WorkDetail: View {
                             .disabled(saving)
                         }
                     }
+                    .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
                 }
-                TaskFeedbackSection(api: api, item: item) { await load() }
+                TaskFeedbackSection(api: api, item: item, usesInspectorPalette: ownsInspectorPalette) { await load() }
             }
             if item.id.kind == .tasks {
                 Section {
@@ -913,11 +966,12 @@ struct WorkDetail: View {
                 } header: {
                     Label("Recent logs", systemImage: "terminal")
                 }
+                .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
             }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
         .modifier(TaskDetailSplitInset(enabled: embeddedInWidePane && item.id.kind == .tasks))
-        .widePageRail(.reading)
+        .modifier(WorkInspectorCanvas(enabled: ownsInspectorPalette))
         .modifier(WorkDetailNavigationTitle(item: item, hidden: embeddedInWidePane))
         .navigationBarTitleDisplayMode(.inline)
         .pagePrimaryAction("Mark Done", enabled: !saving && !todoActionNeedsRefresh,
@@ -1021,6 +1075,7 @@ struct WorkDetail: View {
                 ChatMarkdown(source: content).equatable()
                     .padding(.vertical, 3)
             } header: { Label(title, systemImage: icon) }
+            .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
         }
     }
 
@@ -1184,6 +1239,7 @@ struct WorkDetail: View {
 private struct TaskFeedbackSection: View {
     let api: TaskManagerAPI
     let item: WorkItem
+    let usesInspectorPalette: Bool
     let onAcknowledgment: @MainActor () async -> Void
     @Environment(\.scenePhase) private var scenePhase
     @State private var records: [TaskFeedbackRecord] = []
@@ -1294,6 +1350,7 @@ private struct TaskFeedbackSection: View {
         } footer: {
             Text("Actions are requests to the task’s worker. Acknowledgment does not guarantee completion.")
         }
+        .modifier(WorkInspectorSectionSurface(enabled: usesInspectorPalette))
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             _ = await refresh()
@@ -1379,6 +1436,7 @@ private struct WorkDetailNavigationTitle: ViewModifier {
 private struct TodoDiscussionSection: View {
     let api: TaskManagerAPI
     let id: WorkItem.ID
+    let usesInspectorPalette: Bool
     @Environment(\.scenePhase) private var scenePhase
     @State private var questions: [TodoQuestion]?
     @State private var showingQuestionForm = false
@@ -1440,6 +1498,7 @@ private struct TodoDiscussionSection: View {
         } header: {
             Label("Discussion", systemImage: "bubble.left.and.bubble.right")
         }
+        .modifier(WorkInspectorSectionSurface(enabled: usesInspectorPalette))
         .confirmationDialog("Tidy answered questions?", isPresented: $confirmsTidy, titleVisibility: .visible) {
             Button("Generate summary") { Task { await tidyDiscussion() } }
         } message: {

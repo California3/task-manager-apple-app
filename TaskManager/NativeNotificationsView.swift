@@ -75,15 +75,7 @@ struct NativeNotificationsView: View {
                     }
                 }
                 .accessibilityIdentifier("notifications-split")
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Text("Last 12 hours")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .accessibilityIdentifier("notifications-history-period")
-                    }
-                }
+
             } else {
                 history(split: false)
                     .navigationDestination(item: $compactDetail) { item in
@@ -186,7 +178,8 @@ struct NativeNotificationsView: View {
                             }
                         }
                     } header: {
-                        if !split { Text("Last 12 hours") }
+                        Text("Last 12 hours")
+                            .accessibilityIdentifier("notifications-history-period")
                     }
                 }
             }
@@ -207,7 +200,7 @@ struct NativeNotificationsView: View {
 
     private func notificationRow(_ item: WorkspaceNotification) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(verbatim: item.title).font(.headline)
+            Text(verbatim: item.title).font(.headline).foregroundStyle(.primary)
             if let body = item.body, !body.isEmpty {
                 Text(verbatim: body).lineLimit(2).foregroundStyle(.secondary)
             }
@@ -268,6 +261,7 @@ struct NativeNotificationsView: View {
                         .accessibilityIdentifier("notification-detail-body")
                 }
             }
+            .listRowBackground(embedded ? palette.card : nil)
             if let destination = notification.destination(base: api.baseURL) {
                 Section {
                     Button { openEntity(destination) } label: {
@@ -276,6 +270,7 @@ struct NativeNotificationsView: View {
                     }
                     .accessibilityIdentifier("notification-open-entity")
                 }
+                .listRowBackground(embedded ? palette.card : nil)
             }
             Section("Details") {
                 if !notification.kind.isEmpty { LabeledContent("Event", value: notification.kind) }
@@ -287,6 +282,7 @@ struct NativeNotificationsView: View {
                     LabeledContent("Webhook sends", value: String(webhook))
                 }
             }
+            .listRowBackground(embedded ? palette.card : nil)
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
