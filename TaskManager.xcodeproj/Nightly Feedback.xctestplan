@@ -27,6 +27,9 @@
         "WorkspaceFlowTests/testPhoneComposerClearsBottomChrome()",
         "WorkspaceFlowTests/testChatStaysOpenWhenContextFailsAndRosterRowDisappears()",
         "WorkspaceFlowTests/testChatLoadsCoreBeforeAuxiliaryAndRetriesContext404()",
+        "WorkspaceFlowTests/testNotebookPluginLaunchShowsNativeLoadingSkeleton()",
+        "WorkspaceFlowTests/testNotificationPluginLinkOpensExactNativeNotebook()",
+        "WorkspaceFlowTests/testSentinelNotificationOpensNativePlugin()",
         "WorkspaceFlowTests/testPadComposerHasRestingBottomGutter()",
         "WorkspaceFlowTests/testInspectSessionActivity()"
       ]

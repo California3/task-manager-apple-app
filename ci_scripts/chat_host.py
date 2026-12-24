@@ -309,6 +309,9 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
+                if instance.endswith("-000000000264"):
+                    chat = self.server.instances[instance]["sample"]
+                    chat.turns.append(chat.turn("assistant", "[Open synthetic notebook](http://127.0.0.1:7729/plugins/notebook/#note=sample)"))
                 if instance.endswith("-000000000114"):
                     card = self.server.instances[instance]["sample"]
                     card.turns = [card.turn("assistant", '<workflow id="fixture"><phase><result>Nested ready</result></phase><status>Done</status></workflow>\nTrailing prose')]
@@ -511,6 +514,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Authorization") != "Bearer simulator-only":
             self.reply(403, {})
             return True
+        if instance.endswith("-000000000261") and self.command == "GET" and suffix in ("folders", "notes", "notes/sample"):
+            time.sleep(5)
         with self.server.store_lock:
             if not hasattr(self.server, "notebook_fixtures"):
                 self.server.notebook_fixtures = {}
@@ -545,7 +550,86 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(404,{})
         return True
 
+    def sentinel_fixture(self):
+        request = urlsplit(self.path)
+        instance, separator, suffix = request.path.partition("/plugins/sentinel-probe/api/probes")
+        if not separator or not instance.startswith("/test-") or not instance.endswith(("-000000000260", "-000000000262", "-000000000263")):
+            return False
+        if self.headers.get("Authorization") != "Bearer simulator-only":
+            self.reply(403, {})
+            return True
+        with self.server.store_lock:
+            if not hasattr(self.server, "sentinel_fixtures"):
+                self.server.sentinel_fixtures = {}
+            now = time.time()
+            probe_id = "fixture-probe"
+            run = {"id": "fixture-run", "probe_id": probe_id, "started_at": now - 30,
+                "duration_ms": 27.5, "exit_code": 0, "timed_out": False, "run_state": "completed",
+                "status": "normal", "trend": "normal", "matched_condition": "Healthy",
+                "metrics": {"latency_ms": 27.5, "reachable": True},
+                "summary": "Synthetic probe passed", "stdout": "Synthetic fixture output",
+                "stderr": "", "stdout_truncated": False, "stderr_truncated": False, "manual": False}
+            store = self.server.sentinel_fixtures.setdefault(instance, {"probes": {
+                probe_id: {"id": probe_id, "name": "Fixture health probe", "description": "Synthetic service health check",
+                    "script": {"type": "shell", "content": "echo fixture"},
+                    "interval_seconds": 60, "timeout_seconds": 15,
+                    "conditions": [{"name": "Healthy", "expression": "exit_code == 0", "status": "normal"}],
+                    "metrics": [{"key":"latency_ms", "label":"Latency", "unit":"ms", "display":"chart",
+                                 "lower_is_better":True, "precision":1}],
+                    "enabled": True, "next_run_at": now + 60, "updated_at": now - 100,
+                     "running": False, "latest_run": run}}, "runs": {probe_id: [run] + [
+                    dict(run, id="fixture-run-" + str(i), started_at=now-30-i*60,
+                        duration_ms=value, metrics={"latency_ms":value, "reachable":True})
+                    for i,value in enumerate([34.1, 23.6, 25.0, 37.0, 31.4, 22.3], 1)]}})
+            probes, runs = store["probes"], store["runs"]
+            path = suffix.strip("/").split("/") if suffix.strip("/") else []
+            method = self.command
+            body = {}
+            if method in ("POST", "PUT"):
+                size = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(size)) if size else {}
+            if method == "GET" and not path:
+                self.reply(200, {"items":list(probes.values()), "version":"0.3.15", "max_concurrent":3})
+            elif method == "POST" and not path:
+                if not body.get("name") or not body.get("script"):
+                    self.reply(400, {"detail":"Invalid fixture draft"})
+                else:
+                    new_id = "fixture-created"
+                    saved = dict(body, id=new_id, next_run_at=None, updated_at=now, running=False, latest_run=None)
+                    probes[new_id] = saved; runs[new_id] = []
+                    self.reply(200, saved)
+            elif not path or path[0] not in probes:
+                self.reply(404, {})
+            else:
+                pid = path[0]
+                probe = probes[pid]
+                if method == "GET" and path[1:] == ["runs"]:
+                    self.reply(200, {"items": runs.get(pid, []), "probe": probe})
+                elif method == "GET" and len(path) == 3 and path[1] == "runs":
+                    match = next((item for item in runs.get(pid, []) if item["id"] == path[2]), None)
+                    self.reply(200, match) if match else self.reply(404, {})
+                elif method == "PUT" and len(path) == 1:
+                    probe.update(body, updated_at=now)
+                    self.reply(200, probe)
+                elif method == "POST" and path[1:] == ["toggle"]:
+                    probe.update(enabled=not probe["enabled"], updated_at=now)
+                    self.reply(200, probe)
+                elif method == "POST" and path[1:] == ["run"]:
+                    # Synthetic receipt only: never execute any script submitted by a UI test.
+                    new_run = dict(run, id="fixture-manual-run", probe_id=pid, started_at=now, manual=True)
+                    probe["latest_run"] = new_run
+                    runs[pid] = [new_run] + runs.get(pid, [])
+                    self.reply(200, {"ok":True, "probe_id":pid})
+                elif method == "DELETE" and len(path) == 1:
+                    del probes[pid]; runs.pop(pid, None)
+                    self.reply(200, {"ok":True})
+                else:
+                    self.reply(404, {})
+        return True
+
     def do_GET(self):
+        if self.sentinel_fixture():
+            return
         if self.home_mail_fixture():
             return
         if self.notebook_fixture():
@@ -589,11 +673,11 @@ try {
             if request.path.endswith("/plugins/pi-runner/api/status"):
                 return self.reply(403 if self.headers.get("X-Settings-Token") else 200, {})
             return self.reply(404, {})
-        if request.path.startswith("/executor-lock-test-") and "/plugins/notebook/" in request.path:
+        if request.path.startswith("/executor-lock-test-") and "/plugins/web-fixture/" in request.path:
             if self.headers.get("Authorization") != "Bearer simulator-only":
                 return self.reply(403, {})
             body, mime = None, None
-            if request.path.endswith("/plugins/notebook/"):
+            if request.path.endswith("/plugins/web-fixture/"):
                 body = b"""<!doctype html><html><head><meta name=viewport content='width=device-width'>
 <link rel=stylesheet href='./style.css'></head><body>
 <h1>Scoped plugin fixture</h1><button id=write>Verify interactive POST</button>
@@ -606,9 +690,9 @@ document.querySelector('#write').onclick=async()=>{
 };
 </script></body></html>"""
                 mime = "text/html; charset=utf-8"
-            elif request.path.endswith("/plugins/notebook/style.css"):
+            elif request.path.endswith("/plugins/web-fixture/style.css"):
                 body, mime = b"body{font:20px system-ui} output{display:block}", "text/css"
-            elif request.path.endswith("/plugins/notebook/data"):
+            elif request.path.endswith("/plugins/web-fixture/data"):
                 body, mime = b"GET OK", "text/plain"
             if body is None: return self.reply(404, {})
             self.send_response(200)
@@ -725,8 +809,12 @@ document.querySelector('#write').onclick=async()=>{
                 return self.reply(200, {"plugins":[{"id":"pi-runner","label":"Pi Runner","running":True,"has_http":True,"configured":True}]})
             if self.headers.get("X-Settings-Token") or self.headers.get("X-Tab-Token"):
                 return self.reply(403, {"detail": "unexpected privileged header"})
+        if path == ["plugins"] and instance.endswith(("-000000000261", "-000000000262", "-000000000263")):
+            return self.reply(200, {"plugins": [
+                {"id": "notebook", "label": "Notebook", "running": True, "has_http": True, "configured": True},
+                {"id": "sentinel-probe", "label": "Sentinel Probe", "running": True, "has_http": True, "configured": True}]})
         if path == ["plugins"] and instance.startswith("/executor-lock-test-"):
-            return self.reply(200, {"plugins": [{"id": "notebook", "label": "Notebook", "running": True, "has_http": True, "configured": True}]})
+            return self.reply(200, {"plugins": [{"id": "web-fixture", "label": "Web fixture", "running": True, "has_http": True, "configured": True}]})
         if path == ["plugins", "artifacts"]:
             return self.reply(200, {"running": True, "has_http": True})
         if instance.endswith("/plugins/artifacts") and len(path) == 3 and path[0] == "sessions" and path[1] in ("working", "sample", "composer-review") and path[2] == "artifacts":
@@ -765,6 +853,12 @@ document.querySelector('#write').onclick=async()=>{
                 {"id": 42, "ts": baseline - 30, "event": "attention", "heading": "Question is waiting",
                  "body": "Fixture notification details", "bark": 1, "webhook": 2},
             ]
+            if instance.endswith("-000000000262"):
+                events[1]["heading"] = "Notebook fixture notification"
+                events[1]["link"] = "http://127.0.0.1:7729/plugins/notebook/#note=sample"
+                events.append({"id": 44, "ts": baseline - 10, "event": "probe-abnormal",
+                    "heading": "Sentinel fixture notification", "body": "Probe detail fixture",
+                    "link": "http://localhost:7729/plugins/sentinel-probe/", "bark": 0, "webhook": 1})
             loopback = instance.endswith("-000000000117")
             linked = instance.endswith("-000000000116") or loopback
             if linked:
@@ -862,6 +956,13 @@ document.querySelector('#write').onclick=async()=>{
             rows = [{"id": "job-" + sid, "type": "bg-runner", "metadata": {"parent_sid": sid},
                      "name": "Index sample notes" if sid == "sample" else "Other work", "status": "running",
                      "updated_at": 100, "progress": 40, "archived": archives[sid]} for sid in ("sample", "working")]
+            if instance.endswith("-000000000260"):
+                # A representative multi-item alert card for wide Home QA.
+                rows.extend({"id": "qa-failed-" + str(n), "type": "bg-runner",
+                    "name": title, "status": "failed", "updated_at": time.time() - n * 16,
+                    "archived": False} for n, title in enumerate([
+                        "Synthetic model evaluation", "Fixture batch synchronization",
+                        "Synthetic data indexing"], 1))
             if path == ["tasks"] and query == {"type": ["bg-runner"], "archived": ["hide"], "limit": ["500"]}:
                 return self.reply(200, {"tasks": [row for row in rows if not row["archived"]]})
             if path == ["tasks"] and set(query) <= {"q", "archived"}:
@@ -1206,6 +1307,8 @@ document.querySelector('#write').onclick=async()=>{
             pass
 
     def write_chat(self):
+        if self.sentinel_fixture():
+            return
         if self.home_mail_fixture():
             return
         if self.notebook_fixture():
@@ -1213,7 +1316,7 @@ document.querySelector('#write').onclick=async()=>{
         if self.executor_lock_route():
             return
         request = urlsplit(self.path)
-        if request.path.startswith("/executor-lock-test-") and request.path.endswith("/plugins/notebook/data"):
+        if request.path.startswith("/executor-lock-test-") and request.path.endswith("/plugins/web-fixture/data"):
             if self.command != "POST" or self.headers.get("Authorization") != "Bearer simulator-only":
                 return self.reply(403, {})
             payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))

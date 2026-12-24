@@ -691,7 +691,7 @@ struct NativePluginsView: View {
             }
         }
         .workspacePaneCanvas(palette.grouped)
-        .fullScreenCover(item: $webPage) { page in PluginWebPage(route: page, api: api) }
+        .fullScreenCover(item: $webPage) { page in WorkspacePluginPage(route: page, api: api) }
         .navigationTitle("Plugins")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
@@ -739,7 +739,7 @@ struct NativePluginsView: View {
                                              spacing: 12, alignment: .topLeading)], alignment: .leading, spacing: 12) {
                     ForEach(entries) { plugin in
                         if let page = launchPage(plugin) {
-                            Button { webPage = page } label: { launchTile(plugin, systemImage: systemImage, opens: true) }
+                            Button { webPage = page } label: { launchTile(plugin, systemImage: systemImage, opens: true, native: page.nativeDestination != nil) }
                                 .buttonStyle(.plain)
                         } else if plugin.builtin != true {
                             Button {
@@ -766,12 +766,12 @@ struct NativePluginsView: View {
         return ScopedPluginRoute(base: api.baseURL, title: plugin.title, pluginID: plugin.id)
     }
 
-    private func launchTile(_ plugin: NativePlugin, systemImage: String, opens: Bool) -> some View {
+    private func launchTile(_ plugin: NativePlugin, systemImage: String, opens: Bool, native: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Image(systemName: systemImage).font(.title3.weight(.medium)).foregroundStyle(.tint)
                 Spacer()
-                Image(systemName: opens ? "arrow.up.right" : "chevron.forward")
+                Image(systemName: opens && !native ? "rectangle.on.rectangle" : "chevron.forward")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary).accessibilityHidden(true)
             }
             Text(plugin.title).font(.subheadline.weight(.semibold)).lineLimit(2)
@@ -1007,7 +1007,7 @@ private struct NativePluginDetail: View {
                 overview.navigationTitle(plugin.title).navigationBarTitleDisplayMode(.inline)
             }
         }
-        .fullScreenCover(item: $webPage) { page in PluginWebPage(route: page, api: api) }
+        .fullScreenCover(item: $webPage) { page in WorkspacePluginPage(route: page, api: api) }
         .task { await load() }
         .confirmationDialog("Change plugin state?", isPresented: $confirmsAction, titleVisibility: .visible) {
             if let action {

@@ -1,5 +1,13 @@
 import Foundation
 
+/// App-native plugin destinations. Register exact plugin identifiers, not
+/// display names or untrusted URL substrings. The registry is shared by
+/// the Plugins launcher, notifications, Markdown and linked web pages.
+enum NativePluginDestination: Equatable {
+    case notebook(noteID: String?)
+    case sentinelProbe(probeID: String?)
+}
+
 /// A browser capability bound to one plugin or one known built-in UI.
 /// Browser URLs contain no native server credentials or host information.
 struct ScopedPluginRoute: Identifiable {
@@ -40,6 +48,33 @@ struct ScopedPluginRoute: Identifiable {
     var configurationPluginID: String? {
         guard !builtin, scope.hasPrefix("/plugins/") else { return nil }
         return String(scope.dropFirst("/plugins/".count))
+    }
+
+    /// Only UI entry URLs are promoted to native destinations. Plugin API
+    /// and asset/download URLs still belong to their scoped resource route.
+    var nativeDestination: NativePluginDestination? {
+        guard let pluginID = configurationPluginID,
+              let parts = URLComponents(url: entry, resolvingAgainstBaseURL: false),
+              parts.percentEncodedPath == prefix + scope || parts.percentEncodedPath == prefix + scope + "/" else { return nil }
+        func opaqueID(_ value: String?) -> String? {
+            guard let value, !value.isEmpty, value.utf8.count <= 512,
+                  !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  !value.contains("/"), !value.contains("\\"), value != ".", value != ".." else { return nil }
+            return value
+        }
+        func fragmentID(_ key: String) -> String? {
+            guard let fragment = parts.percentEncodedFragment,
+                  let query = URLComponents(string: "?" + fragment), query.fragment == nil,
+                  let items = query.queryItems, items.count == 1, items[0].name == key else { return nil }
+            return opaqueID(items[0].value)
+        }
+        switch pluginID {
+        case "notebook":
+            return .notebook(noteID: fragmentID("note"))
+        case "sentinel-probe":
+            return .sentinelProbe(probeID: fragmentID("probe"))
+        default: return nil
+        }
     }
 
     var entry: URL {
@@ -145,6 +180,29 @@ struct ScopedPluginRoute: Identifiable {
     func needsNativeTokenWithoutMarker(_ local: URL, method: String) -> Bool {
         scope == "/plugins/codex-cli-runner" && method == "GET" &&
             allowsSettingsToken(local, method: method)
+    }
+
+    /// An explicitly tapped link can lead from one isolated plugin origin
+    /// to another *native* plugin page. This grants no HTTP access to that
+    /// other plugin from the original WebView.
+    func nativeLinkedURL(_ url: URL) -> URL? {
+        let candidate: URL
+        if let local = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           local.scheme == Self.scheme, local.host == host {
+            guard local.user == nil, local.password == nil, local.port == nil,
+                  Self.safePath(local.percentEncodedPath),
+                  var parts = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+            let path = local.percentEncodedPath
+            let relative = !prefix.isEmpty && path.hasPrefix(prefix + "/") ? String(path.dropFirst(prefix.count)) : path
+            guard relative.hasPrefix("/plugins/") else { return nil }
+            parts.percentEncodedPath = prefix + relative
+            parts.percentEncodedQuery = local.percentEncodedQuery
+            parts.percentEncodedFragment = local.percentEncodedFragment
+            guard let resolved = parts.url else { return nil }
+            candidate = resolved
+        } else { candidate = url }
+        guard let target = Self.recognize(candidate, base: base), target.nativeDestination != nil else { return nil }
+        return candidate
     }
 
     /// Translate an explicitly tapped absolute service link to this view's

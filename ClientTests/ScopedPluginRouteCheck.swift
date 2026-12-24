@@ -4,9 +4,31 @@ import Foundation
         let base = URL(string:"http://example.invalid:7729/api/proxy/abc/7729")!
         let r = ScopedPluginRoute(base: base,title:"Notebook",pluginID:"notebook")!
         precondition(r.upstream(r.entry,method:"GET")?.absoluteString == base.absoluteString + "/plugins/notebook/")
+        precondition(r.nativeDestination == .notebook(noteID:nil))
+        let nativeNote = ScopedPluginRoute.recognize(URL(string:"http://localhost:7729/plugins/notebook/#note=note%20id")!, base:base)!
+        precondition(nativeNote.nativeDestination == .notebook(noteID:"note id"))
+        let sentinel = ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/plugins/sentinel-probe")!,base:base)!
+        precondition(sentinel.nativeDestination == .sentinelProbe(probeID:nil))
+        precondition(ScopedPluginRoute.recognize(URL(string:"http://127.0.0.1:7729/plugins/sentinel-probe/")!,base:base)?.nativeDestination == .sentinelProbe(probeID:nil))
+        precondition(ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/plugins/notebook/assets/sample/fixture.png")!,base:base)?.nativeDestination == nil)
+        precondition(ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/plugins/notebook/api/notes")!,base:base)?.nativeDestination == nil)
+        precondition(ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/plugins/notebook-other/")!,base:base)?.nativeDestination == nil)
+        precondition(ScopedPluginRoute.recognize(URL(string:"https://unrelated.invalid/plugins/notebook/")!,base:base) == nil)
+        let invalidNote = ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/plugins/notebook/#note=..%2Fsecret")!,base:base)!
+        precondition(invalidNote.nativeDestination == .notebook(noteID:nil))
+        let event = try! JSONDecoder().decode(WorkspaceNotification.self,from: Data(#"{"id":1,"ts":0,"event":"probe-abnormal","heading":"Probe fixture","link":"http://localhost:7729/plugins/sentinel-probe/"}"#.utf8))
+        guard case .web(let eventURL) = event.destination(base:base) else { fatalError("Expected plugin link destination") }
+        precondition(ScopedPluginRoute.recognize(eventURL,base:base)?.nativeDestination == .sentinelProbe(probeID:nil))
+
         func local(_ path: String)->URL { URL(string:path,relativeTo:r.entry)!.absoluteURL }
         precondition(r.upstream(local("/plugins/notebook/api/upload"),method:"POST")?.absoluteString == base.absoluteString + "/plugins/notebook/api/upload")
         precondition(r.upstream(local("/plugins/tables/api"),method:"GET") == nil)
+        let cross = local("/plugins/sentinel-probe/")
+        precondition(r.upstream(cross,method:"GET") == nil)
+        precondition(r.nativeLinkedURL(cross)?.absoluteString == base.absoluteString + "/plugins/sentinel-probe/")
+        precondition(r.nativeLinkedURL(local("/plugins/unknown/")) == nil)
+        precondition(r.nativeLinkedURL(local("/plugins/sentinel-probe/api/probes")) == nil)
+
         precondition(r.upstream(local("/api/settings"),method:"POST") == nil)
         precondition(r.upstream(local("/plugins/notebook/%2fapi"),method:"GET") == nil)
         precondition(r.upstream(local("/plugins/notebook/%252e%252e"),method:"GET") == nil)

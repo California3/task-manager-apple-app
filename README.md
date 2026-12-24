@@ -4,6 +4,25 @@ A native SwiftUI client for talking to agents on a Task Manager server. On iPhon
 
 In a chat, open **Conversation actions → Session information** to choose a model, select a supported 1M context window, inspect token and cost breakdowns, or request compact. Controls follow the selected runner’s advertised capabilities.
 
+### Native-first plugin navigation
+
+A plugin's web URL identifies its page; it does not require a browser. Plugins
+Launch/Manage, notification Open actions, and links opened from native content
+or scoped web pages share the plugin destination registry in
+`ScopedPluginRoute.nativeDestination` and the presentation switch in
+`WorkspacePluginPage`. Notebook and Sentinel Probe have independent native
+SwiftUI workspaces. Notebook's existing `#note=<id>` links open the exact
+note; Sentinel Probe's existing notification URL opens its probe directory.
+
+Register new high-frequency plugins by their exact server plugin identifier
+and supported UI entry/deep-link format in this registry. Keep the existing
+server API, typed client and connection/authentication settings. Unknown
+plugins retain the current scoped, immersive WebView; external origins,
+API endpoints and attachment/resource URLs are not promoted to native plugin
+pages. Preserve the configured server's proxy mount and the existing
+service-loopback alias handling. Native navigation must never grant a WebView
+cross-plugin HTTP access or automatically execute an operation.
+
 On Apple Silicon macOS, run `bash scripts/prepare-embedded-tailscale.sh` once after a clean checkout and whenever the pinned SDK changes. This prepares the dependency in the checkout without installing a system VPN or changing system-wide settings. Xcode Cloud runs the same script after cloning.
 
 Open `TaskManager.xcodeproj` on a Mac in Xcode 27.3 and select the **TaskManager** scheme. The build uses the iOS 27.3 SDK and supports deployment to iOS 18 or later. Enter a reachable backend address in Settings — `http://` and `https://` (IP or hostname) are both accepted. Plaintext HTTP shows a non-blocking warning. HTTPS certificate chain and hostname are always verified by the app (`SecTrustEvaluateWithError`), redirects are never followed, and the credential is attached only to the exact same origin (scheme + host + port) you typed — never downgraded to HTTP or forwarded to another host. Credentials are stored in Keychain per server. **Open Demo Workspace** opens an in-memory task and todo demo.

@@ -17,7 +17,8 @@ struct NotebookWorkspace: View {
     @State private var compactColumn: NavigationSplitViewColumn = .sidebar
     @State private var visibility = NavigationSplitViewVisibility.all
     @State private var query = ""
-    @State private var loading = false
+    @State private var loading = true
+    @State private var hasLoadedIndex = false
     @State private var error: String?
     @State private var folderEdit: FolderEdit?
     @State private var folderName = ""
@@ -99,13 +100,25 @@ struct NotebookWorkspace: View {
             .workspacePaneCanvas(palette.grouped)
         } content: {
             List(selection: $selected) {
-                if let error {
-                    Label(error, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.secondary)
+                if let error, hasLoadedIndex {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .workspaceSplitDirectoryRow()
                 }
-                if loading && entries.isEmpty {
-                    ProgressView("Loading notes…")
+                if !hasLoadedIndex {
+                    if !loading, let error {
+                        ContentUnavailableView {
+                            Label("Couldn’t load notes", systemImage: "note.text")
+                        } description: { Text(error) } actions: {
+                            Button("Retry") { Task { await load() } }
+                        }
+                        .workspaceSplitDirectoryRow()
+                    }
+                    // Initial loading is painted on the pane, not inserted
+                    // into the selectable directory as a fake list item.
                 } else if filtered.isEmpty {
                     ContentUnavailableView(query.isEmpty ? "No Notes" : "No matching notes", systemImage: "note.text")
+                        .workspaceSplitDirectoryRow()
                 } else {
                     ForEach(filtered) { entry in
                         NavigationLink(value: entry.id) {
@@ -129,7 +142,12 @@ struct NotebookWorkspace: View {
                     }
                 }
             }
-            .listStyle(.plain)
+            .workspaceSplitDirectoryStyle(true)
+            .overlay(alignment: .top) {
+                if !hasLoadedIndex && loading {
+                    NotebookLoadingSkeleton(kind: .directory)
+                }
+            }
             .workspaceBottomSearch(query: $query, prompt: "Search Notes", id: "notebook-search")
             .refreshable { await load() }
             .navigationTitle(folderTitle)
@@ -165,6 +183,7 @@ struct NotebookWorkspace: View {
             .workspacePaneCanvas(palette.detail)
         }
         .navigationSplitViewStyle(.balanced)
+        .modifier(IndependentWorkspaceLinkRouter(api: api, close: close))
         .task(id: Query(text: query, revision: listRevision)) {
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(280)) }
             guard !Task.isCancelled else { return }
@@ -222,7 +241,13 @@ struct NotebookWorkspace: View {
             HStack {
                 Label(title, systemImage: icon)
                 Spacer()
-                Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if hasLoadedIndex {
+                    Text(count.formatted()).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                } else if loading {
+                    Capsule().fill(Color.primary.opacity(0.10))
+                        .frame(width: 14, height: 7)
+                        .accessibilityHidden(true)
+                }
             }
         }
     }
@@ -238,6 +263,7 @@ struct NotebookWorkspace: View {
             guard !Task.isCancelled, query == q else { return }
             entries = result.0
             folders = result.1
+            hasLoadedIndex = true
             if let target = homeTarget, !resolvedHomeTarget, selected == target.noteID {
                 // The note may have moved since Home fetched its metadata.
                 // Resolve its actual folder from the fresh index, but keep
@@ -282,7 +308,6 @@ private struct NotebookDetail: View {
     @State private var editing = false
     @State private var confirmingDelete = false
     @State private var mutating = false
-    @State private var webPage: ScopedPluginRoute?
 
     var body: some View {
         Group {
@@ -316,7 +341,7 @@ private struct NotebookDetail: View {
                 }
                 .refreshable { await load() }
             } else if loading {
-                ProgressView("Loading note…")
+                NotebookLoadingSkeleton(kind: .detail)
             } else if missing, let session {
                 ContentUnavailableView {
                     Label("Session Note", systemImage: "note.text")
@@ -353,7 +378,6 @@ private struct NotebookDetail: View {
                             ForEach(folders) { folder in Button(folder.name) { Task { await move(folder.id) } } }
                         }
                         Button("Copy Markdown", systemImage: "document.on.document") { UIPasteboard.general.string = note.content ?? "" }
-                        Button("Open Web Editor", systemImage: "globe") { openWebEditor() }
                         Button("Delete Note", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     } label: { Label("Note actions", systemImage: "ellipsis.circle") }
                     .disabled(mutating)
@@ -361,9 +385,6 @@ private struct NotebookDetail: View {
             }
         }
         .task { await load() }
-        .fullScreenCover(item: $webPage, onDismiss: { Task { await load(); onChange() } }) { page in
-            PluginWebPage(route: page, api: api)
-        }
         .fullScreenCover(isPresented: $editing) {
             if let note {
                 NotebookEditor(api: api, note: note, folder: note.folder, name: "Edit Note") { saved in
@@ -386,13 +407,6 @@ private struct NotebookDetail: View {
         } message: { Text("This deletes the shared Notebook document on the server.") }
     }
 
-    private func openWebEditor() {
-        let root = api.baseURL.appendingPathComponent("plugins", isDirectory: true).appendingPathComponent("notebook", isDirectory: true)
-        guard var parts = URLComponents(url: root, resolvingAgainstBaseURL: false) else { return }
-        parts.fragment = "note=" + id
-        if let url = parts.url { webPage = ScopedPluginRoute.recognize(url, base: api.baseURL) }
-    }
-
     @MainActor private func load() async {
         loading = note == nil; defer { loading = false }
         do { let result = try await api.notebookNote(id); guard !Task.isCancelled else { return }; note = result; missing = false; error = nil }
@@ -410,5 +424,97 @@ private struct NotebookDetail: View {
         mutating = true; defer { mutating = false }
         do { try await api.moveNotebookNote(id, folder: folder); await load(); onChange() }
         catch { self.error = error.localizedDescription }
+    }
+}
+
+// Native pane silhouettes, with the same quiet bounded pulse as Chat history.
+// They have no model IDs, selection targets or fake content, and disappear
+// as soon as the real index/document (including a valid empty index) arrives.
+private struct NotebookLoadingSkeleton: View {
+    enum Kind { case directory, detail }
+    let kind: Kind
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
+    @ScaledMetric(relativeTo: .body) private var scale: CGFloat = 1
+    private var rowScale: CGFloat { min(max(scale, 1), 1.35) }
+
+    var body: some View {
+        GeometryReader { geometry in
+            if reduceMotion || phase != .active {
+                silhouettes(size: geometry.size, timestamp: nil)
+            } else {
+                TimelineView(.animation(minimumInterval: 0.05)) { frame in
+                    silhouettes(size: geometry.size, timestamp: frame.date)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .clipped()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kind == .directory ? "Loading notes" : "Loading note")
+        .accessibilityIdentifier(kind == .directory ? "notebook-index-loading" : "notebook-detail-loading")
+        .allowsHitTesting(false)
+    }
+
+    @ViewBuilder private func silhouettes(size: CGSize, timestamp: Date?) -> some View {
+        let gutter: CGFloat = kind == .directory ? 23 : 24
+        let width = max(0, min(size.width, kind == .directory ? size.width : 760) - 2 * gutter)
+        if width >= 40 {
+            switch kind {
+            case .directory:
+                // The placeholder spacing mirrors the title, timestamp and
+                // excerpt of the native directory row, rather than a card.
+                let rowHeight = 64 * rowScale
+                let rows = max(1, min(7, Int(max(0, size.height - 18) / rowHeight)))
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(0..<rows, id: \.self) { index in
+                        VStack(alignment: .leading, spacing: 7 * rowScale) {
+                            line(width: width * [0.78, 0.58, 0.85, 0.65, 0.72, 0.52, 0.68][index], height: 11)
+                            line(width: min(65 * rowScale, width * 0.40), height: 6, subdued: true)
+                            line(width: width * [0.91, 0.76, 0.63, 0.88, 0.70, 0.80, 0.61][index], height: 8, subdued: true)
+                        }
+                        .frame(width: width, height: rowHeight, alignment: .leading)
+                        .opacity(pulse(index, timestamp))
+                    }
+                }
+                .padding(.top, 9)
+                .padding(.horizontal, gutter)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            case .detail:
+                VStack(alignment: .leading, spacing: 19 * rowScale) {
+                    line(width: min(100 * rowScale, width * 0.46), height: 10, subdued: true)
+                        .opacity(pulse(0, timestamp))
+                    line(width: min(360 * rowScale, width * 0.82), height: 27)
+                        .opacity(pulse(1, timestamp))
+                        .padding(.bottom, 6 * rowScale)
+                    ForEach(0..<3, id: \.self) { index in
+                        VStack(alignment: .leading, spacing: 12 * rowScale) {
+                            line(width: width * 0.94, height: 9)
+                            line(width: width * 0.88, height: 9)
+                            line(width: width * [0.70, 0.54, 0.82][index], height: 9)
+                        }
+                        .opacity(pulse(index + 2, timestamp))
+                    }
+                }
+                .padding(gutter)
+                .frame(maxWidth: 760, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .top)
+            }
+        }
+    }
+
+    private func line(width: CGFloat, height: CGFloat, subdued: Bool = false) -> some View {
+        Capsule()
+            .fill(Color.primary.opacity(subdued ? 0.075 : 0.13))
+            .frame(width: width, height: height * rowScale)
+    }
+
+    private func pulse(_ index: Int, _ timestamp: Date?) -> Double {
+        guard let timestamp else { return 1 }
+        let offset = timestamp.timeIntervalSinceReferenceDate - Double(index) * 0.13
+        let moment = offset.truncatingRemainder(dividingBy: 2.8)
+        guard moment >= 0, moment < 1.8 else { return 0.70 }
+        return 0.70 + 0.30 * (1 - cos(2 * .pi * moment / 1.8)) / 2
     }
 }

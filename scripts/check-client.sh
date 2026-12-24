@@ -35,6 +35,9 @@ if [[ "$(uname -s)" == Darwin ]]; then
 fi
 
 "$compiler" "${args[@]}" TaskManager/WorkspaceNotification.swift TaskManager/ScopedPluginRoute.swift ClientTests/ScopedPluginRouteCheck.swift -o "$work/check-plugin-route"
+
+"$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" TaskManager/SentinelProbeAPI.swift ClientTests/SentinelProbeCheck.swift -o "$work/check-sentinel"
+"$work/check-sentinel"
 "$work/check-plugin-route"
 
 "$compiler" "${args[@]}" TaskManager/BridgeProtocol.swift ClientTests/BridgeProtocolCheck.swift -o "$work/check-bridge-protocol"

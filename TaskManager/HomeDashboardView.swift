@@ -32,6 +32,10 @@ struct HomeNotebookTarget: Hashable, Identifiable {
 // a fixed column by source index so a refresh changing heights never shuffles
 // cards, then advance just that column's next origin. SwiftUI still performs
 // measurement, layout, hit testing and accessibility in source order.
+private struct HomeMasonryColumn: LayoutValueKey {
+    static let defaultValue: Int? = nil
+}
+
 private struct HomeMasonryLayout: Layout {
     let columns: Int
     let spacing: CGFloat
@@ -43,7 +47,7 @@ private struct HomeMasonryLayout: Layout {
         var sizes: [CGSize] = []
         var positions: [CGFloat] = []
         for (index, card) in subviews.enumerated() {
-            let column = index % count
+            let column = (card[HomeMasonryColumn.self] ?? index) % count
             let size = card.sizeThatFits(ProposedViewSize(width: cellWidth, height: nil))
             sizes.append(size)
             positions.append(heights[column])
@@ -64,7 +68,7 @@ private struct HomeMasonryLayout: Layout {
         let grid = geometry(subviews, width: bounds.width)
         let count = max(1, columns)
         for (index, card) in subviews.enumerated() {
-            let column = index % count
+            let column = (card[HomeMasonryColumn.self] ?? index) % count
             card.place(at: CGPoint(x: bounds.minX + CGFloat(column) * (grid.width + spacing),
                                      y: bounds.minY + grid.y[index]),
                        anchor: .topLeading, proposal: ProposedViewSize(width: grid.width, height: grid.sizes[index].height))
@@ -93,15 +97,24 @@ struct HomeDashboardView: View {
     @State private var openedMail: HomeMailTarget?
     @State private var openedNote: HomeNotebookTarget?
     @State private var detailShowsMailSettings = false
+    @AppStorage("tm-home-card-order-v1") private var savedLayout = ""
+    @State private var layoutEdit: LayoutEdit?
+    private struct LayoutEdit: Identifiable {
+        let id = UUID()
+        let cards: [Section]
+    }
 
     private enum Section: String, CaseIterable {
-        case chats, tasks, wiki, notifications, todos, files, mail, notebook, system
+        // This is the intentional default priority, not a server ordering.
+        case attention, chats, tasks, wiki, sentinel, notifications, todos, files, mail, notebook, system
 
         var title: String {
             switch self {
+            case .attention: "Needs attention"
             case .chats: "Chats"
             case .tasks: "Tasks"
             case .wiki: "Wiki"
+            case .sentinel: "Sentinel Probe"
             case .notifications: "Notifications"
             case .todos: "Todos"
             case .files: "Files"
@@ -112,9 +125,11 @@ struct HomeDashboardView: View {
         }
         var icon: String {
             switch self {
+            case .attention: "exclamationmark.circle.fill"
             case .chats: "bubble.left.and.bubble.right.fill"
             case .tasks: "checklist"
             case .wiki: "book.fill"
+            case .sentinel: "waveform.path.ecg"
             case .notifications: "bell.fill"
             case .todos: "checkmark.circle.fill"
             case .files: "folder.fill"
@@ -125,9 +140,11 @@ struct HomeDashboardView: View {
         }
         var tint: Color {
             switch self {
+            case .attention: .orange
             case .chats: .blue
             case .tasks: .teal
             case .wiki: .indigo
+            case .sentinel: .green
             case .notifications: .orange
             case .todos: .green
             case .files: .blue
@@ -136,11 +153,13 @@ struct HomeDashboardView: View {
             case .system: .secondary
             }
         }
-        var destination: HomeDestination {
+        func destination(base: URL) -> HomeDestination {
             switch self {
+            case .attention: .chats // Priority card routes each row individually.
             case .chats: .chats
             case .tasks: .tasks
             case .wiki: .wiki
+            case .sentinel: HomeDashboardView.sentinelDestination(base: base)
             case .notifications: .module(.notifications)
             case .todos: .module(.todos)
             case .files: .module(.files)
@@ -149,6 +168,26 @@ struct HomeDashboardView: View {
             case .system: .module(.systemStatus)
             }
         }
+    }
+
+    private nonisolated static func sentinelDestination(base: URL, probeID: String? = nil) -> HomeDestination {
+        let root = base.appendingPathComponent("plugins", isDirectory: true)
+            .appendingPathComponent("sentinel-probe", isDirectory: true)
+        guard let probeID, var parts = URLComponents(url: root, resolvingAgainstBaseURL: false) else {
+            return .entity(.web(root))
+        }
+        var query = URLComponents()
+        query.queryItems = [URLQueryItem(name: "probe", value: probeID)]
+        parts.percentEncodedFragment = query.percentEncodedQuery
+        return .entity(.web(parts.url ?? root))
+    }
+
+    // Preserve the user's ordering of still-known cards; discard obsolete /
+    // duplicate IDs and append new cards in the current default order.
+    private var orderedCards: [Section] {
+        var seen: Set<Section> = []
+        let restored = savedLayout.split(separator: ",").compactMap { Section(rawValue: String($0)) }
+        return (restored + Section.allCases).filter { seen.insert($0).inserted }
     }
 
     private struct Entry: Identifiable {
@@ -248,8 +287,7 @@ struct HomeDashboardView: View {
                             .accessibilityHidden(true)
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
-                                attentionSection
-                                cardGrid(Section.allCases, columns: columns)
+                                cardGrid(orderedCards, columns: columns)
                             }
                             .padding(inset)
                         }
@@ -266,8 +304,7 @@ struct HomeDashboardView: View {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 16) {
                                 overview(width: leading)
-                                attentionSection
-                                cardGrid([.chats, .tasks, .wiki], columns: 1)
+                                cardGrid(Array(orderedCards.prefix(5)), columns: 1)
                             }
                             .padding(12)
                         }
@@ -275,7 +312,7 @@ struct HomeDashboardView: View {
                         .frame(width: leading)
                         .accessibilityIdentifier("home-book-primary")
                         ScrollView {
-                            cardGrid([.notifications, .todos, .files, .mail, .notebook, .system], columns: 1)
+                            cardGrid(Array(orderedCards.dropFirst(5)), columns: 1)
                                 .padding(12)
                         }
                         .frame(maxWidth: .infinity)
@@ -286,8 +323,7 @@ struct HomeDashboardView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 22) {
                             overview(width: width)
-                            attentionSection
-                            cardGrid(Section.allCases, columns: columns)
+                            cardGrid(orderedCards, columns: columns)
                         }
                         .padding(.horizontal, inset)
                         .padding(.top, 12)
@@ -318,10 +354,20 @@ struct HomeDashboardView: View {
                     }
                     .disabled(running)
                     .accessibilityIdentifier("home-refresh")
+                    Button("Edit Layout", systemImage: "square.grid.2x2") {
+                        layoutEdit = LayoutEdit(cards: orderedCards)
+                    }
+                    .accessibilityIdentifier("home-edit-layout")
                     Button("Connection Settings", systemImage: "gearshape", action: openSettings)
                         .accessibilityIdentifier("home-settings")
                 }
             }
+        }
+        .sheet(item: $layoutEdit) { edit in
+            HomeLayoutEditor(cards: edit.cards, onDone: { cards in
+                savedLayout = cards.map(\.rawValue).joined(separator: ",")
+                layoutEdit = nil
+            }, onCancel: { layoutEdit = nil })
         }
         .fullScreenCover(item: $openedNote) { target in
             NotebookWorkspace(api: api, homeTarget: target) { openedNote = nil }
@@ -353,12 +399,104 @@ struct HomeDashboardView: View {
         return partiallyOpen || fixture
     }
 
+    private var attentionEntries: [Entry] {
+        [Section.chats, .tasks, .todos].flatMap { slices[$0]?.attention ?? [] }
+            .sorted {
+                let lhs = $0.date ?? .distantPast
+                let rhs = $1.date ?? .distantPast
+                return lhs == rhs ? $0.id < $1.id : lhs > rhs
+            }
+    }
+
+    private var prioritizedAttention: [Entry] { Array(attentionEntries.prefix(4)) }
+
     private func cardGrid(_ sections: [Section], columns: Int) -> some View {
-        HomeMasonryLayout(columns: columns, spacing: 14) {
-            ForEach(sections, id: \.self) { section in
-                moduleCard(section)
+        let alerts = prioritizedAttention
+        let displayed = Array(sections.enumerated()).filter { $0.element != .attention || !alerts.isEmpty }
+        return HomeMasonryLayout(columns: columns, spacing: 14) {
+            ForEach(displayed, id: \.element) { index, section in
+                // Attention is conditional. Allocate it the next module's
+                // column without shifting any module when it appears/disappears.
+                let column = sections.prefix(index).filter { $0 != .attention }.count
+                if section == .attention {
+                    attentionCard(alerts)
+                        .layoutValue(key: HomeMasonryColumn.self, value: column)
+                } else {
+                    moduleCard(section)
+                        .layoutValue(key: HomeMasonryColumn.self, value: column)
+                }
             }
         }
+    }
+
+    /// The edit transaction belongs to the presented view. A value-carrying
+    /// sheet avoids the empty first frame from separately mutating two parent
+    /// @State values before presenting the sheet.
+    private struct HomeLayoutEditor: View {
+        @State private var layoutDraft: [Section]
+        let onDone: ([Section]) -> Void
+        let onCancel: () -> Void
+
+        init(cards: [Section], onDone: @escaping ([Section]) -> Void, onCancel: @escaping () -> Void) {
+            _layoutDraft = State(initialValue: cards)
+            self.onDone = onDone; self.onCancel = onCancel
+        }
+
+        var body: some View {
+        NavigationStack {
+            List {
+                SwiftUI.Section {
+                    ForEach(layoutDraft, id: \.self) { card in
+                        Label {
+                            Text(card.title)
+                        } icon: {
+                            Image(systemName: card.icon)
+                                .foregroundStyle(card.tint)
+                                .frame(width: 28)
+                        }
+                        .accessibilityIdentifier("home-layout-" + card.rawValue)
+                        .accessibilityAction(named: Text("Move earlier")) {
+                            guard let i = layoutDraft.firstIndex(of: card), i > 0 else { return }
+                            layoutDraft.move(fromOffsets: IndexSet(integer: i), toOffset: i - 1)
+                        }
+                        .accessibilityAction(named: Text("Move later")) {
+                            guard let i = layoutDraft.firstIndex(of: card), i + 1 < layoutDraft.count else { return }
+                            layoutDraft.move(fromOffsets: IndexSet(integer: i), toOffset: i + 2)
+                        }
+                    }
+                    .onMove { source, destination in
+                        layoutDraft.move(fromOffsets: source, toOffset: destination)
+                    }
+                } header: {
+                    Text("Card order")
+                } footer: {
+                    Text("Drag the handles to change the order on Home. Needs attention only appears when there are items to review. Your order is saved on this device.")
+                }
+                SwiftUI.Section {
+                    Button("Reset to Default", systemImage: "arrow.counterclockwise") {
+                        layoutDraft = Section.allCases
+                    }
+                    .accessibilityIdentifier("home-layout-reset")
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("Edit Home Layout")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                        .accessibilityIdentifier("home-layout-cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        onDone(layoutDraft)
+                    }
+                    .accessibilityIdentifier("home-layout-done")
+                }
+            }
+        }
+    }
+
     }
 
     private func overview(width: CGFloat) -> some View {
@@ -437,38 +575,47 @@ struct HomeDashboardView: View {
         .accessibilityIdentifier("home-overview-" + label.lowercased().replacingOccurrences(of: " ", with: "-"))
     }
 
-    @ViewBuilder private var attentionSection: some View {
-        let entries = [Section.chats, .tasks, .todos].flatMap { slices[$0]?.attention ?? [] }
-            .sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
-        if !entries.isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Needs attention", systemImage: "exclamationmark.circle")
-                    .font(.headline)
+    private func attentionCard(_ entries: [Entry]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(Color.orange)
+                    .frame(width: 32, height: 32)
+                    .background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+                    .accessibilityHidden(true)
+                Text("Needs attention")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
                     .accessibilityAddTraits(.isHeader)
-                VStack(spacing: 0) {
-                    ForEach(Array(entries.prefix(4).enumerated()), id: \.element.id) { index, entry in
-                        if index > 0 { Divider().padding(.leading, 34) }
-                        activityRow(entry)
-                            .padding(.vertical, 10)
-                    }
-                    if entries.count > 4 {
-                        Text("More in Chats, Tasks and Todos")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.top, 6)
-                    }
-                }
-                .padding(14)
-                .background(palette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .accessibilityIdentifier("home-attention")
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 3)
+            }
+            Text(entries.count == 1 ? "1 recent item" : "\(entries.count) recent items")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(entries) { entry in
+                Divider()
+                activityRow(entry)
+            }
+            if attentionEntries.count > entries.count {
+                Text("More in Chats, Tasks and Todos")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("home-attention")
     }
 
     private func moduleCard(_ section: Section) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Button { open(section.destination) } label: {
+            Button { open(section.destination(base: api.baseURL)) } label: {
                 HStack(spacing: 10) {
                     Image(systemName: section.icon)
                         .font(.body.weight(.semibold))
@@ -502,13 +649,18 @@ struct HomeDashboardView: View {
                 if !data.gauges.isEmpty {
                     systemGauges(data.gauges)
                 }
-                if data.rows.isEmpty && data.gauges.isEmpty {
-                    Text(section == .notifications ? "No events in the last 12 hours" : "No recent items")
+                let attentionIDs = Set(prioritizedAttention.map(\.id))
+                let recentRows = data.rows.filter { !attentionIDs.contains($0.id) }.prefix(3)
+                if recentRows.isEmpty && data.gauges.isEmpty {
+                    Text(data.rows.isEmpty
+                         ? (section == .notifications ? "No events in the last 12 hours" :
+                            section == .sentinel ? "No probes configured" : "No recent items")
+                         : "Recent items in Needs attention")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 6)
                 } else {
-                    ForEach(Array(data.rows.prefix(3).enumerated()), id: \.element.id) { index, row in
+                    ForEach(Array(recentRows)) { row in
                         Divider()
                         activityRow(row)
                     }
@@ -680,13 +832,17 @@ struct HomeDashboardView: View {
         if secondary {
             async let wiki: Void = update(.wiki) { try await wikiSnapshot() }
             async let todos: Void = update(.todos) { try await workSnapshot(.todos) }
-            async let files: Void = update(.files) { try await fileSnapshot() }
-            _ = await (wiki, todos, files)
+            // Sentinel is aggregated once per secondary refresh (3 minutes),
+            // not on the 30-second active Chats/Tasks cadence.
+            async let sentinel: Void = update(.sentinel) { try await sentinelSnapshot() }
+            _ = await (wiki, todos, sentinel)
             guard !Task.isCancelled else { return }
+            async let files: Void = update(.files) { try await fileSnapshot() }
             async let mail: Void = update(.mail) { try await mailSnapshot() }
             async let system: Void = update(.system) { try await systemSnapshot() }
-            async let notebook: Void = update(.notebook) { try await notebookSnapshot() }
-            _ = await (mail, system, notebook)
+            _ = await (files, mail, system)
+            guard !Task.isCancelled else { return }
+            await update(.notebook) { try await notebookSnapshot() }
             if !Task.isCancelled { lastSecondary = Date() }
         }
     }
@@ -724,7 +880,7 @@ struct HomeDashboardView: View {
                          destination: .entity(.session(chat.id, event: nil)))
         }
         return Snapshot(detail: "\(active.count) active · \(awaiting.count) awaiting",
-                        rows: ordered.prefix(3).map(entry), attention: awaiting.prefix(4).map(entry),
+                        rows: ordered.prefix(7).map(entry), attention: awaiting.prefix(4).map(entry),
                         primaryCount: awaiting.count, secondaryCount: active.count)
     }
 
@@ -739,18 +895,19 @@ struct HomeDashboardView: View {
             issues.contains($0.status) && (!completed.contains($0.status) || $0.updated >= terminalBoundary)
         }
         func entry(_ item: WorkItem) -> Entry {
-            let tint: Color = issues.contains(item.status) ? .orange :
+            let failed = item.status == "failed" || item.status == "error"
+            let tint: Color = failed ? .red : issues.contains(item.status) ? .orange :
                 inProgress.contains(item.status) ? .teal : .secondary
             return Entry(id: kind.rawValue + "-" + item.id.value, title: item.title,
                          detail: item.statusLabel, date: item.updated.timeIntervalSince1970 > 946684800 ? item.updated : nil, tint: tint,
-                         icon: issues.contains(item.status) ? "exclamationmark.circle" :
+                         icon: failed ? "xmark.circle" : issues.contains(item.status) ? "exclamationmark.circle" :
                             (completed.contains(item.status) ? "checkmark.circle" : "circle.dashed"),
                          progress: item.progress.flatMap { $0.isFinite && inProgress.contains(item.status) ? $0 : nil },
                          destination: kind == .tasks ? .entity(.task(item.id.value)) : .module(.todos))
         }
         let queued = rows.filter { !completed.contains($0.status) && !inProgress.contains($0.status) }.count
         return Snapshot(detail: "\(active.count) in progress · \(queued) queued",
-                        rows: rows.prefix(3).map(entry), attention: attention.prefix(4).map(entry),
+                        rows: rows.prefix(7).map(entry), attention: attention.prefix(4).map(entry),
                         primaryCount: active.count, secondaryCount: queued)
     }
 
@@ -764,6 +921,62 @@ struct HomeDashboardView: View {
             Entry(id: "wiki-" + $0.id, title: $0.title, detail: ($0.tags ?? []).prefix(2).joined(separator: " · "),
                   date: date($0.updatedAt), icon: "doc.text", destination: .entity(.wiki($0.id)))
         })
+    }
+
+    private func sentinelSnapshot() async throws -> Snapshot {
+        let probes = try await api.sentinelProbes().items
+        func health(_ probe: SentinelProbe) -> String {
+            if probe.running { return "Running" }
+            if !probe.enabled { return "Paused" }
+            switch probe.latestRun?.status.lowercased() {
+            case "normal": return "Healthy"
+            case "warning": return "Warning"
+            case "abnormal": return "Abnormal"
+            default: return "Not reported"
+            }
+        }
+        func priority(_ probe: SentinelProbe) -> Int {
+            // Recent problems and active executions surface before ordinary
+            // healthy results; disabled probes remain visible but last.
+            switch health(probe) {
+            case "Abnormal": 0
+            case "Warning": 1
+            case "Running": 2
+            case "Not reported": 3
+            case "Healthy": 4
+            default: 5
+            }
+        }
+        func timestamp(_ probe: SentinelProbe) -> Double {
+            let raw = probe.latestRun?.startedAt ?? probe.updatedAt ?? 0
+            return raw.isFinite ? raw : 0
+        }
+        let sorted = probes.sorted {
+            if priority($0) != priority($1) { return priority($0) < priority($1) }
+            if timestamp($0) != timestamp($1) { return timestamp($0) > timestamp($1) }
+            return $0.id < $1.id
+        }
+        let counts = Dictionary(grouping: probes, by: health).mapValues(\.count)
+        let issues = (counts["Warning"] ?? 0) + (counts["Abnormal"] ?? 0)
+        var summary = "\(counts["Healthy"] ?? 0) healthy · \(issues) attention · \(counts["Running"] ?? 0) running"
+        if let paused = counts["Paused"], paused > 0 { summary += " · \(paused) paused" }
+        if let unknown = counts["Not reported"], unknown > 0 { summary += " · \(unknown) not reported" }
+        if probes.isEmpty { summary = "0 probes" }
+        let rows = sorted.filter {
+            $0.id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"#, options: .regularExpression) != nil
+        }.prefix(3).map { probe -> Entry in
+            let state = health(probe)
+            let tint: Color = state == "Abnormal" ? .red : state == "Warning" ? .orange :
+                state == "Healthy" ? .green : state == "Running" ? .teal : .secondary
+            let icon: String = state == "Abnormal" ? "xmark.circle" : state == "Warning" ? "exclamationmark.triangle" :
+                state == "Healthy" ? "checkmark.circle" : state == "Running" ? "circle.dashed" : "pause.circle"
+            // Show status and time, never shell source, output or arbitrary
+            // metric contents, in this Home summary.
+            return Entry(id: "sentinel-" + probe.id, title: probe.name, detail: state,
+                         date: date(timestamp(probe)), tint: tint, icon: icon,
+                         destination: Self.sentinelDestination(base: api.baseURL, probeID: probe.id))
+        }
+        return Snapshot(detail: summary, rows: rows)
     }
 
     private func noticeSnapshot() async throws -> Snapshot {

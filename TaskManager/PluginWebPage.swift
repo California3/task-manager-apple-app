@@ -205,13 +205,32 @@ struct WorkspaceWebPresentation: Identifiable {
     }
 }
 
+/// The one launch surface for all known plugins, regardless of where the
+/// request originated. Never fetch the web entry for registered native UIs.
+struct WorkspacePluginPage: View {
+    let route: ScopedPluginRoute
+    let api: TaskManagerAPI
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        switch route.nativeDestination {
+        case .notebook(let id):
+            NotebookWorkspace(api: api, homeTarget: id.map { HomeNotebookTarget(noteID: $0, folderID: nil) }) { dismiss() }
+        case .sentinelProbe(let id):
+            SentinelProbeWorkspace(api: api, probeID: id) { dismiss() }
+        case nil:
+            PluginWebPage(route: route, api: api)
+        }
+    }
+}
+
 struct WorkspaceWebPage: View {
     let page: WorkspaceWebPresentation
     let api: TaskManagerAPI
 
     var body: some View {
         if let route = page.scopedRoute {
-            PluginWebPage(route: route, api: api)
+            WorkspacePluginPage(route: route, api: api)
         } else {
             WorkspaceBrowserPage(url: page.url, api: api)
         }
@@ -234,6 +253,36 @@ struct InternalPluginLinkRouter: ViewModifier {
     }
 }
 
+/// A native independent page might already be presented above the workspace.
+/// Its links need their own presentation boundary rather than asking the root
+/// tab to present a second modal behind it. Existing core entity routes return
+/// to the root navigation, while plugin URLs use the same destination registry.
+struct IndependentWorkspaceLinkRouter: ViewModifier {
+    let api: TaskManagerAPI
+    let close: () -> Void
+    @Environment(\.openURL) private var parentOpenURL
+    @State private var linkedPage: WorkspaceWebPresentation?
+
+    func body(content: Content) -> some View {
+        content.environment(\.openURL, OpenURLAction { url in
+            guard let target = WorkspaceServerLink.destination(url.absoluteString, base: api.baseURL) else {
+                return ["http", "https"].contains(url.scheme?.lowercased() ?? "") ? .discarded : .systemAction
+            }
+            switch target {
+            case .web(let resolved):
+                linkedPage = WorkspaceWebPresentation(url: resolved, api: api)
+            default:
+                close()
+                parentOpenURL(url)
+            }
+            return .handled
+        })
+        .fullScreenCover(item: $linkedPage) { page in
+            AnyView(WorkspaceWebPage(page: page, api: api))
+        }
+    }
+}
+
 /// Real web pages keep normal WebKit behavior, including navigation, JS and
 /// cookies, but use a page-local, nonpersistent store. No Panel, Admin,
 /// Executor or Bridge credentials are injected. The same opt-in Network
@@ -251,6 +300,7 @@ private struct WorkspaceBrowserPage: View {
     @State private var reload = UUID()
     @State private var goBack = UUID()
     @State private var canGoBack = false
+    @State private var nativePluginPage: ScopedPluginRoute?
 
     var body: some View {
         NavigationStack {
@@ -263,7 +313,8 @@ private struct WorkspaceBrowserPage: View {
                         ZStack {
                             WorkspaceBrowserContainer(url: url, base: api.baseURL, proxy: api.scopedProxy,
                                 loading: $loading, failure: $failure, title: $title, canvas: $canvas,
-                                canGoBack: $canGoBack, goBack: goBack).id(reload)
+                                canGoBack: $canGoBack, goBack: goBack,
+                                openNativePlugin: { nativePluginPage = $0 }).id(reload)
                             if loading { ProgressView().controlSize(.large) }
                             if let failure {
                                 ContentUnavailableView {
@@ -297,6 +348,10 @@ private struct WorkspaceBrowserPage: View {
             }
         }
         .accessibilityIdentifier("workspace-browser-page")
+        .fullScreenCover(item: $nativePluginPage) { route in
+            // Break the recursive SwiftUI view type at a presentation boundary.
+            AnyView(WorkspacePluginPage(route: route, api: api))
+        }
     }
 
     private func refresh() {
@@ -317,6 +372,7 @@ private struct WorkspaceBrowserContainer: UIViewRepresentable {
     @Binding var canvas: UIColor
     @Binding var canGoBack: Bool
     let goBack: UUID
+    let openNativePlugin: (ScopedPluginRoute) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> WKWebView {
@@ -379,6 +435,14 @@ private struct WorkspaceBrowserContainer: UIViewRepresentable {
                   parts.user == nil, parts.password == nil else { return false }
             return true
         }
+        private func nativePluginLink(_ action: WKNavigationAction, from web: WKWebView) -> ScopedPluginRoute? {
+            guard action.navigationType == .linkActivated, action.targetFrame?.isMainFrame != false,
+                  let url = action.request.url, (action.request.httpMethod ?? "GET") == "GET",
+                  !WorkspaceServerLink.isLoopbackAlias(url) || web.url.map({ TaskManagerAPI.sameOrigin($0, owner.base) }) == true,
+                  let route = ScopedPluginRoute.recognize(url, base: owner.base), route.nativeDestination != nil else { return nil }
+            return route
+        }
+
         func webView(_ web: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
@@ -387,6 +451,9 @@ private struct WorkspaceBrowserContainer: UIViewRepresentable {
                 decisionHandler(.allow); return
             }
             guard isWeb(url) else { decisionHandler(.cancel); return }
+            if let route = nativePluginLink(action, from: web) {
+                decisionHandler(.cancel); owner.openNativePlugin(route); return
+            }
             if WorkspaceServerLink.isLoopbackAlias(url), url != owner.url,
                WorkspaceServerLink.resolve(url.absoluteString, base: owner.base) != url || !TaskManagerAPI.sameOrigin(url, owner.base) {
                 // Only explicit links on an already connected service page
@@ -405,6 +472,10 @@ private struct WorkspaceBrowserContainer: UIViewRepresentable {
         }
         func webView(_ web: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let route = nativePluginLink(action, from: web) {
+                owner.openNativePlugin(route)
+                return nil
+            }
             if action.navigationType == .linkActivated, let url = action.request.url, isWeb(url) {
                 if WorkspaceServerLink.isLoopbackAlias(url) {
                     if let source = web.url, TaskManagerAPI.sameOrigin(source, owner.base),
@@ -874,8 +945,15 @@ private struct PluginWebContainer: UIViewRepresentable {
             }
         }
         init(_ parent: PluginWebContainer) { self.parent = parent; bridge = PluginWebBridge(route: parent.route, api: parent.api) }
+        private func nativeUIURL(_ url: URL) -> URL? {
+            parent.route.nativeLinkedURL(url)
+        }
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             guard let url = action.request.url else { decisionHandler(.cancel); return }
+            if action.navigationType == .linkActivated, action.targetFrame?.isMainFrame != false,
+               (action.request.httpMethod ?? "GET") == "GET", let native = nativeUIURL(url) {
+                decisionHandler(.cancel); parent.outside = native; return
+            }
             if parent.route.upstream(url, method: action.request.httpMethod ?? "GET") != nil {
                 decisionHandler(.allow)
             } else {
@@ -888,7 +966,8 @@ private struct PluginWebContainer: UIViewRepresentable {
         }
         func webView(_ webView: WKWebView, createWebViewWith config: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             if let url = action.request.url, action.navigationType == .linkActivated {
-                if parent.route.upstream(url, method: "GET") != nil { webView.load(action.request) }
+                if let native = nativeUIURL(url) { parent.outside = native }
+                else if parent.route.upstream(url, method: "GET") != nil { webView.load(action.request) }
                 else if let local = parent.route.localLoopbackLink(url) { webView.load(URLRequest(url: local)) }
                 else if let resolved = WorkspaceServerLink.resolve(url.absoluteString, base: parent.api.baseURL) { parent.outside = resolved }
             }; return nil

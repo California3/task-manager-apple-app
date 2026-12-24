@@ -122,6 +122,18 @@ final class HomeDashboardTests: XCTestCase {
             add(image)
         }
 
+        let attention = app.descendants(matching: .any)["home-attention"].firstMatch
+        XCTAssertTrue(attention.waitForExistence(timeout: 15), app.debugDescription)
+        let waiting = app.buttons.matching(identifier: "home-row-todos-todo-waiting")
+        XCTAssertEqual(waiting.count, 1, "An attention row must not repeat in Todos.")
+        if wide {
+            let tasks = app.buttons["home-module-tasks"].firstMatch
+            let chats = app.buttons["home-module-chats"].firstMatch
+            XCTAssertLessThan(attention.frame.width, scroll.frame.width * 0.70, "Priority card shares a masonry column.")
+            XCTAssertLessThan(abs(attention.frame.minY - tasks.frame.minY), 32)
+            XCTAssertLessThanOrEqual(attention.frame.maxY, chats.frame.minY + 2)
+        }
+        capture("Home Needs attention masonry card")
         let mail = app.buttons["home-row-mail-home-archive:shared:opaque"].firstMatch
         let mailHeader = app.buttons["home-module-mail"].firstMatch
         reveal(mailHeader)
@@ -190,6 +202,7 @@ final class HomeDashboardTests: XCTestCase {
             let ch = app.buttons["home-module-chats"].firstMatch
             let ta = app.buttons["home-module-tasks"].firstMatch
             let wi = app.buttons["home-module-wiki"].firstMatch
+            let se = app.buttons["home-module-sentinel"].firstMatch
             let no = app.buttons["home-module-notifications"].firstMatch
             let td = app.buttons["home-module-todos"].firstMatch
             let fi = app.buttons["home-module-files"].firstMatch
@@ -199,18 +212,18 @@ final class HomeDashboardTests: XCTestCase {
                 XCTAssertGreaterThan(abs(wi.frame.minY - no.frame.minY), 7,
                                      "Second-row cards should advance by their own column heights.")
             } else {
-                XCTAssertGreaterThan(max(no.frame.minY, max(td.frame.minY, fi.frame.minY)) -
-                                     min(no.frame.minY, min(td.frame.minY, fi.frame.minY)), 7,
+                XCTAssertGreaterThan(max(se.frame.minY, max(no.frame.minY, td.frame.minY)) -
+                                     min(se.frame.minY, min(no.frame.minY, td.frame.minY)), 7,
                                      "Second-row cards should advance by their own column heights.")
             }
             XCTAssertGreaterThan(ta.frame.minX, ch.frame.minX)
-            let nextInChatColumn = twoColumns ? wi : no
+            let nextInChatColumn = twoColumns ? wi : se
             let chatRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-row-chat-"))
                 .allElementsBoundByIndex.filter { abs($0.frame.minX - ch.frame.minX) < 5 && $0.frame.minY >= ch.frame.maxY }
             let lastChatRowBottom = try XCTUnwrap(chatRows.map { $0.frame.maxY }.max())
             XCTAssertLessThanOrEqual(nextInChatColumn.frame.minY - lastChatRowBottom, 54,
                                     "Avoid reserving the tallest neighboring card's height; next card follows with just native insets and spacing.")
-            let columnsBefore = [ch, ta, wi, no, td, fi].map { $0.frame.minX }
+            let columnsBefore = [ch, ta, wi, se, no, td, fi].map { $0.frame.minX }
             let refresh = app.buttons["home-refresh"].firstMatch
             XCTAssertTrue(refresh.isHittable)
             if !refresh.isEnabled {
@@ -220,11 +233,79 @@ final class HomeDashboardTests: XCTestCase {
             refresh.tap()
             let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: refresh)
             XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 15), .completed)
-            for (before, after) in zip(columnsBefore, [ch, ta, wi, no, td, fi].map { $0.frame.minX }) {
+            for (before, after) in zip(columnsBefore, [ch, ta, wi, se, no, td, fi].map { $0.frame.minX }) {
                 XCTAssertEqual(before, after, accuracy: 2, "Refresh must not migrate a card to another column.")
             }
             capture("Home independent masonry columns")
         }
+        #endif
+    }
+
+    @MainActor
+    func testHomeReorderAndSentinelExactProbe() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the isolated Home fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.prefix(23)) + "-000000000263"
+        if let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] { app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port }
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" { app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1" }
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        func openHome() {
+            app.launch()
+            let side = app.buttons["workspace-side-tab-home"].firstMatch
+            let native = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier == %@", "Home", "house")).firstMatch
+            let home = side.exists ? side : native.exists ? native : app.tabBars.buttons["Home"].firstMatch
+            XCTAssertTrue(home.waitForExistence(timeout: 15)); home.tap()
+        }
+        openHome()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let scroll = app.scrollViews["home-dashboard"].firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+        let sentinelRow = app.buttons["home-row-sentinel-fixture-probe"].firstMatch
+        for _ in 0..<6 where !sentinelRow.isHittable { scroll.swipeUp(velocity: .slow) }
+        XCTAssertTrue(sentinelRow.waitForExistence(timeout: 15), app.debugDescription)
+        let summary = app.staticTexts["home-summary-sentinel"].firstMatch
+        XCTAssertTrue(summary.label.contains("1 healthy"))
+        sentinelRow.tap()
+        XCTAssertTrue(app.navigationBars["Fixture health probe"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        let close = app.buttons.matching(identifier: "sentinel-close").allElementsBoundByIndex.first(where: \.isHittable)
+        XCTAssertNotNil(close); close?.tap()
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10))
+        let edit = app.buttons["home-edit-layout"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 8)); edit.tap()
+        let sentinel = app.descendants(matching: .any)["home-layout-sentinel"].firstMatch
+        let chats = app.descendants(matching: .any)["home-layout-chats"].firstMatch
+        XCTAssertTrue(sentinel.waitForExistence(timeout: 8), app.debugDescription); XCTAssertTrue(chats.exists)
+        XCTAssertGreaterThan(sentinel.frame.minY, chats.frame.minY)
+        let reorder = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND (label CONTAINS[c] %@ OR label CONTAINS %@)", "Sentinel Probe", "Reorder", "排序")).firstMatch
+        let cell = app.cells.containing(.any, identifier: "home-layout-sentinel").firstMatch
+        let chatCell = app.cells.containing(.any, identifier: "home-layout-chats").firstMatch
+        let source = reorder.exists && reorder.isHittable ? reorder.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            : (cell.exists ? cell : sentinel).coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5))
+        let drop = (chatCell.exists ? chatCell : chats).coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.1))
+        source.press(forDuration: 0.5, thenDragTo: drop, withVelocity: .slow, thenHoldForDuration: 1.0)
+        let reordered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            sentinel.exists && chats.exists && sentinel.frame.minY < chats.frame.minY
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [reordered], timeout: 8), .completed,
+                       "Moving the native reorder handle changes the draft.")
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = "Home layout editor reordered Sentinel"; screenshot.lifetime = .keepAlways; add(screenshot)
+        app.buttons["home-layout-done"].tap()
+        app.terminate()
+        openHome()
+        XCTAssertTrue(edit.waitForExistence(timeout: 8)); edit.tap()
+        XCTAssertTrue(sentinel.waitForExistence(timeout: 8))
+        XCTAssertLessThan(sentinel.frame.minY, chats.frame.minY, "Saved layout survives app relaunch.")
+        let reset = app.buttons["home-layout-reset"].firstMatch
+        for _ in 0..<5 where !reset.isHittable { app.swipeUp() }
+        XCTAssertTrue(reset.waitForExistence(timeout: 8)); reset.tap()
+        app.buttons["home-layout-done"].tap()
         #endif
     }
 

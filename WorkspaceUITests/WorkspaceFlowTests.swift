@@ -251,9 +251,9 @@ final class WorkspaceFlowTests: XCTestCase {
         let plugins = app.descendants(matching: .any)["more-module-plugins"].firstMatch
         XCTAssertTrue(plugins.waitForExistence(timeout: 10))
         plugins.tap()
-        let notebook = app.descendants(matching: .any)["plugin-launch-notebook"].firstMatch
-        XCTAssertTrue(notebook.waitForExistence(timeout: 12))
-        notebook.tap()
+        let webFixture = app.descendants(matching: .any)["plugin-launch-web-fixture"].firstMatch
+        XCTAssertTrue(webFixture.waitForExistence(timeout: 12))
+        webFixture.tap()
         XCTAssertTrue(app.webViews["plugin-web-view"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["Scoped plugin fixture"].firstMatch.waitForExistence(timeout: 20))
         XCTAssertTrue(app.staticTexts["GET OK"].firstMatch.waitForExistence(timeout: 20))
@@ -261,7 +261,7 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["POST OK"].firstMatch.waitForExistence(timeout: 20))
         capture("Full-page scoped plugin through Executor Lock")
         app.buttons["Close"].firstMatch.tap()
-        XCTAssertTrue(notebook.waitForExistence(timeout: 10))
+        XCTAssertTrue(webFixture.waitForExistence(timeout: 10))
         #endif
     }
 
@@ -1020,6 +1020,140 @@ final class WorkspaceFlowTests: XCTestCase {
         openPinnedMessages(in: app)
         XCTAssertTrue(app.staticTexts["Ready for a message"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["reveal-pin-archived-checkpoint"].waitForNonExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testNotebookPluginLaunchShowsNativeLoadingSkeleton() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000261"
+        let app = try openChat(landscape: wide, fixture: fixture)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let plugins = app.buttons["more-module-plugins"]
+        if !plugins.isHittable { app.swipeUp() }
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
+        let notebook = app.descendants(matching: .any)["plugin-launch-notebook"].firstMatch
+        XCTAssertTrue(notebook.waitForExistence(timeout: 12)); notebook.tap()
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        if !wide {
+            let all = app.staticTexts["All Notes"].firstMatch
+            if all.waitForExistence(timeout: 2) && all.isHittable { all.tap() }
+        }
+        let skeleton = app.descendants(matching: .any)["notebook-index-loading"].firstMatch
+        XCTAssertTrue(skeleton.waitForExistence(timeout: 4))
+        XCTAssertFalse(app.staticTexts["No Notes"].exists)
+        capture("Notebook native list skeleton")
+        let entry = app.descendants(matching: .any)["notebook-note-sample"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 15))
+        XCTAssertTrue(skeleton.waitForNonExistence(timeout: 3)); entry.tap()
+        let detailLoading = app.descendants(matching: .any)["notebook-detail-loading"].firstMatch
+        XCTAssertTrue(detailLoading.waitForExistence(timeout: 4))
+        capture("Notebook native detail skeleton")
+        XCTAssertTrue(app.staticTexts["Fixture Session Note"].waitForExistence(timeout: 12))
+        XCTAssertFalse(detailLoading.exists)
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        XCTAssertTrue(app.buttons["notebook-edit-note"].exists)
+    }
+
+    @MainActor
+    func testNotificationPluginLinkOpensExactNativeNotebook() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000262"
+        let app = try openChat(landscape: wide, fixture: fixture)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let notifications = app.buttons["more-module-notifications"]
+        if !notifications.isHittable { app.swipeUp() }
+        XCTAssertTrue(notifications.waitForExistence(timeout: 10)); notifications.tap()
+        let row = app.buttons["notification-42"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8)); row.tap()
+        let open = app.buttons["notification-open-entity"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+        XCTAssertTrue(app.staticTexts["Fixture Session Note"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["notebook-edit-note"].exists)
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        XCTAssertFalse(app.webViews["workspace-browser-webview"].exists)
+        capture("Notification opens exact native Notebook note")
+    }
+
+    @MainActor
+    func testChatHTTPPluginLinkOpensNativeNote() throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000264"
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad, fixture: fixture)
+        let link = app.links.matching(NSPredicate(format: "label CONTAINS %@", "Open synthetic notebook")).firstMatch
+        if link.waitForExistence(timeout: 5) {
+            link.tap()
+        } else {
+            let message = chatRows(app, containing: "Open synthetic notebook").firstMatch
+            XCTAssertTrue(message.waitForExistence(timeout: 10), app.debugDescription)
+            message.tap()
+        }
+        XCTAssertTrue(app.staticTexts["Fixture Session Note"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.buttons["notebook-edit-note"].exists)
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        capture("Chat HTTP link opens native Notebook")
+    }
+
+    @MainActor
+    func testSentinelProbeLaunchAndNativeHistory() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000263"
+        let app = try openChat(landscape: wide, fixture: fixture)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let plugins = app.buttons["more-module-plugins"]
+        if !plugins.isHittable { app.swipeUp() }
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
+        let launcher = app.descendants(matching: .any)["plugin-launch-sentinel-probe"].firstMatch
+        XCTAssertTrue(launcher.waitForExistence(timeout: 12)); launcher.tap()
+        let probe = app.descendants(matching: .any)["sentinel-probe-fixture-probe"].firstMatch
+        XCTAssertTrue(probe.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        capture("Sentinel Probe native directory")
+        probe.tap()
+        XCTAssertTrue(app.staticTexts["Synthetic probe passed"].waitForExistence(timeout: 10))
+        capture("Sentinel Probe native overview")
+        let range = app.segmentedControls["sentinel-history-range"].firstMatch
+        if !range.isHittable { app.swipeUp() }
+        XCTAssertTrue(range.waitForExistence(timeout: 10))
+        let run = app.descendants(matching: .any)["sentinel-history-fixture-run"].firstMatch
+        for _ in 0..<4 where !run.isHittable { app.swipeUp() }
+        XCTAssertTrue(run.waitForExistence(timeout: 12)); capture("Sentinel native history")
+        run.tap()
+        XCTAssertTrue(app.navigationBars["Run Details"].waitForExistence(timeout: 10))
+        let output = app.staticTexts["Synthetic fixture output"].firstMatch
+        for _ in 0..<3 where !output.isHittable { app.swipeUp() }
+        XCTAssertTrue(output.waitForExistence(timeout: 10))
+        capture("Sentinel run output")
+    }
+
+    @MainActor
+    func testSentinelNotificationOpensNativePlugin() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000262"
+        let app = try openChat(landscape: wide, fixture: fixture)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let notifications = app.buttons["more-module-notifications"]
+        if !notifications.isHittable { app.swipeUp() }
+        XCTAssertTrue(notifications.waitForExistence(timeout: 10)); notifications.tap()
+        let row = app.buttons["notification-44"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8)); row.tap()
+        let open = app.buttons["notification-open-entity"].firstMatch
+        XCTAssertTrue(open.waitForExistence(timeout: 5)); open.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["sentinel-probe-fixture-probe"].firstMatch.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        XCTAssertFalse(app.webViews["workspace-browser-webview"].exists)
+        // Create a disabled synthetic probe; the test server stores it but never executes a script.
+        let create = app.buttons["sentinel-new-probe"].firstMatch
+        XCTAssertTrue(create.waitForExistence(timeout: 8)); create.tap()
+        let name = app.textFields["sentinel-editor-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 8)); name.tap(); name.typeText("Native fixture new probe")
+        XCTAssertEqual(app.switches["sentinel-editor-enabled"].value as? String, "0")
+        capture("Sentinel Probe native editor")
+        app.buttons["sentinel-editor-save"].tap()
+        XCTAssertTrue(app.navigationBars["Native fixture new probe"].waitForExistence(timeout: 14))
+        capture("Sentinel created disabled probe")
     }
 
     @MainActor
