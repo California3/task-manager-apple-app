@@ -288,6 +288,25 @@ private actor FakeBridge: BridgeClientTransport {
         precondition(directAfterRecovery.data == Data(#"{"sessions":[]}"#.utf8) && submissionsAfterRecovery == 1)
         RouteFixture.reset(.offline)
 
+        // A disabled Bridge must not permanently suppress direct recovery.
+        let disabledJournal = BridgeJournal(file: temporary.appendingPathComponent("disabled-fallback-recovery"))
+        let disabledCloud = FakeBridge(journal: disabledJournal)
+        let disabled = BridgeRouteCoordinator(route: route, direct: client, cloud: disabledCloud,
+            journal: disabledJournal, identity: identity, identityCheck: { identity },
+            fallbackCheck: { false }, outageCooldown: 0.05)
+        do { _ = try await disabled.perform(read); preconditionFailure("disabled fallback accepted") }
+        catch BridgeRoutingError.unavailable { }
+        RouteFixture.reset(.connected)
+        try await Task.sleep(for: .milliseconds(80))
+        _ = await disabled.currentMode()
+        try await Task.sleep(for: .milliseconds(150))
+        let disabledRecovered = await disabled.currentMode()
+        let disabledSubmissions = await disabledCloud.count()
+        precondition(disabledRecovered == "connected" && disabledSubmissions == 0,
+                     "configured path must recover without enabling Bridge")
+        RouteFixture.reset(.offline)
+        print("PASS direct recovery with disabled Bridge and no CloudKit submission")
+
         // An automatic status probe with a failing direct credential must
         // clear cached presentation and must not submit a CloudKit retry.
         let denialJournal = BridgeJournal(file: temporary.appendingPathComponent("automatic-recovery-denial"))

@@ -336,7 +336,7 @@ actor BridgeRouteCoordinator {
             defer { self.recoveryProbe = nil }
             do {
                 try await self.configuredClient().checkConnection()
-                guard await self.identityCheck() == self.identity, await self.fallbackCheck(),
+                guard await self.identityCheck() == self.identity,
                       self.directEpoch == epoch else { return }
                 // Keep currently visible cached data and outstanding writes;
                 // normal reads now naturally use the configured transport.
@@ -554,13 +554,15 @@ actor BridgeRouteCoordinator {
                 await cloud.clearPresentation(route: route)
             }
             if mode != .connected {
-                directProbeAfter = .distantPast
+                if !authorizedIdentity { directProbeAfter = .distantPast }
                 mode = .offline
             }
         } else {
             authorizationInvalidated = false
-            probeNormalRouteWhenDue()
         }
+        // Disabling Bridge must not disable recovery of the configured
+        // route. Its independent authenticated health probe still runs.
+        if authorizedIdentity { probeNormalRouteWhenDue() }
         if mode == .offline, directProbeAfter != .distantPast,
            readCache.values.contains(where: { Date().timeIntervalSince($0.collected) < staleLifetime }) {
             return "cached"
@@ -715,8 +717,15 @@ actor BridgeRouteCoordinator {
             throw BridgeRoutingError.accountChanged
         }
         guard await fallbackCheck() else {
-            recordDirect(.offline); invalidateReads()
-            await cloud.clearPresentation(route: route)
+            // Revoke the Bridge cache and stale receipts, but preserve the
+            // known transport-outage deadline for normal-route recovery.
+            if !authorizationInvalidated {
+                directEpoch = UUID()
+                invalidateReads()
+                authorizationInvalidated = true
+                await cloud.clearPresentation(route: route)
+            }
+            if mode != .connected { mode = .offline }
             throw BridgeRoutingError.unavailable
         }
     }

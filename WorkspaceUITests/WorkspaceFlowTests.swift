@@ -2209,6 +2209,8 @@ final class WorkspaceFlowTests: XCTestCase {
 
         let preview = app.descendants(matching: .any).matching(identifier: "chat-stream-preview").firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 10), "The partial delta must render as a preview.")
+        let historyBefore = app.scrollViews["chat-history"].frame
+        let composerBefore = composer.frame
 
         let streamError = app.staticTexts["chat-stream-error"]
         XCTAssertTrue(streamError.waitForExistence(timeout: 15), "A dropped feed must announce the retry.")
@@ -2219,8 +2221,12 @@ final class WorkspaceFlowTests: XCTestCase {
         let history = app.scrollViews["chat-history"]
         let reconnect = app.buttons["chat-stream-reconnect"]
         XCTAssertTrue(reconnect.exists)
-        XCTAssertLessThanOrEqual(history.frame.maxY, min(streamError.frame.minY, reconnect.frame.minY) + 1,
-                                 "The transcript viewport must end before the notice and its action.")
+        XCTAssertEqual(history.frame.maxY, historyBefore.maxY, accuracy: 2,
+                       "A connection notice must not resize the transcript viewport.")
+        XCTAssertEqual(composer.frame.minY, composerBefore.minY, accuracy: 2,
+                       "A connection notice must not move the composer.")
+        XCTAssertGreaterThan(history.frame.maxY, composer.frame.maxY,
+                             "The full-height transcript must extend behind notices and composer.")
         XCTAssertLessThanOrEqual(max(streamError.frame.maxY, reconnect.frame.maxY), composer.frame.minY,
                                  "The notice must not cover the composer.")
         capture("Dropped feed with reconnect notice")

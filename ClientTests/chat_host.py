@@ -59,6 +59,7 @@ class Chat:
         self.fork_rejected = False
         self.used = 250
         self.drop_streams = False
+        self.ui_drop_timing = False
         self.failed_once = False
         self.script = {
             "latency-echo": "echo",
@@ -271,11 +272,23 @@ class Chat:
         reply = "Received " + text
         assistant = self.turn("assistant", reply)
         with self.condition:
-            self.turns.extend([user, assistant])
+            self.turns.append(user)
+            if not self.ui_drop_timing:
+                self.turns.append(assistant)
             self.frames.append({"type": "jsonl", "events": [user]})
             self.frames.append({"type": "sdk_assistant_delta", "text": reply[:8], "index": 0})
-            self.drop_streams = True
+            if not self.ui_drop_timing:
+                self.drop_streams = True
             self.condition.notify_all()
+        # XCTest must be able to observe the partial delta before immediate
+        # canonical receipt reconciliation. Only the isolated UI fixture
+        # uses this dwell; the protocol latency fixture remains unchanged.
+        if self.ui_drop_timing:
+            time.sleep(3.0)
+            with self.condition:
+                self.turns.append(assistant)
+                self.drop_streams = True
+                self.condition.notify_all()
         time.sleep(5.0)
         with self.condition:
             self.drop_streams = False
@@ -323,6 +336,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.instances[instance] = {"permission-question": Chat("permission-question")}
                 if instance.endswith("-000000000055"):
                     self.server.instances[instance] = {"latency-drop": Chat("latency-drop")}
+                    self.server.instances[instance]["latency-drop"].ui_drop_timing = True
                 if instance.endswith("-000000000057"):
                     self.server.instances[instance] = {"working": Chat("working")}
                 if instance.endswith("-000000000056"):

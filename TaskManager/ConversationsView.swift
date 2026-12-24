@@ -1485,6 +1485,7 @@ private struct ConversationDirectorySearch: ViewModifier {
 /// and always place its send row against the current safe-area bottom.
 private struct BottomAnchoredChatLayout: Layout {
     let spacing: CGFloat
+    var overlaysFooter = false
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let measured = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
@@ -1496,7 +1497,7 @@ private struct BottomAnchoredChatLayout: Layout {
         guard subviews.count == 2 else { return }
         let footer = subviews[1]
         let footerHeight = min(bounds.height, footer.sizeThatFits(.init(width: bounds.width, height: nil)).height)
-        let contentHeight = min(bounds.height, max(0, bounds.height - footerHeight - spacing))
+        let contentHeight = overlaysFooter ? bounds.height : min(bounds.height, max(0, bounds.height - footerHeight - spacing))
         subviews[0].place(at: bounds.origin, anchor: .topLeading,
                           proposal: .init(width: bounds.width, height: contentHeight))
         footer.place(at: CGPoint(x: bounds.midX, y: bounds.maxY), anchor: .bottom,
@@ -1511,7 +1512,7 @@ struct ChatScrollEdgeEffect: ViewModifier {
         if #available(iOS 26.0, *) {
             content
                 .scrollEdgeEffectHidden(true, for: .top)
-                .scrollEdgeEffectStyle(showsBottomGlass ? .soft : nil, for: .bottom)
+                .scrollEdgeEffectHidden(showsBottomGlass, for: .bottom)
         } else {
             content
         }
@@ -1789,6 +1790,7 @@ private struct TranscriptView: View {
     @State private var compactPending = false
     @State private var reconnecting = false
     @State private var actionError: String?
+    @State private var floatingFooterHeight: CGFloat = 0
     @State private var generation = 0
     @State private var liveConfirmed = false
     // The authenticated session-state endpoint, not the SSE header, proves
@@ -2231,21 +2233,19 @@ private struct TranscriptView: View {
     }
 
     private func transcript(usesDuoOuterToolbar: Bool) -> some View {
-        // Keep the existing composer/keyboard viewport and scroll anchor.
-        // Text notices use their own glass backing independently of that layout.
+        // The scroll viewport never changes when a status notice arrives.
+        // Only the terminal clearance follows the measured floating footer;
+        // readers away from the tail keep their current offset. Keep the
+        // physical hinge split independent when a device is half-folded.
         let showsLookup = history.loaded && navigation.target != nil && hasTranscriptContent
-        let hasFooterNotice = showsLookup || menuNotice != nil || actionError != nil || reconnecting || bridgePolling
-        let glassOverlap: CGFloat = tabletopDivision == nil && !hasFooterNotice && !paused && supportsComposer
-            && (canChooseMode || !usesDuoOuterToolbar) ? 48 : 0
+        let immersive = tabletopDivision == nil
+        let glassOverlap = immersive ? floatingFooterHeight : 0
         let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
-        let spacing: CGFloat = hasFooterNotice ? 8 : -glassOverlap
         let layout: AnyLayout
         if let tabletopDivision {
             layout = AnyLayout(DuoTabletopChatLayout(division: tabletopDivision))
-        } else if UIDevice.current.userInterfaceIdiom == .pad, !ProcessInfo.processInfo.isiOSAppOnMac {
-            layout = AnyLayout(BottomAnchoredChatLayout(spacing: spacing))
         } else {
-            layout = AnyLayout(VStackLayout(spacing: spacing))
+            layout = AnyLayout(BottomAnchoredChatLayout(spacing: 0, overlaysFooter: true))
         }
         return layout {
             ScrollView {
@@ -2265,7 +2265,7 @@ private struct TranscriptView: View {
             .simultaneousGesture(TapGesture().onEnded {
                 if composerFocused { composerFocused = false }
             })
-            .modifier(ChatScrollEdgeEffect(showsBottomGlass: glassOverlap > 0))
+            .modifier(ChatScrollEdgeEffect(showsBottomGlass: immersive))
             .scrollBounceBehavior(history.before == nil ? .basedOnSize : .always)
             .scrollIndicators(suppressHistoryIndicator ? .never : .automatic, axes: .vertical)
             .onScrollGeometryChange(for: Bool.self) { geometry in
@@ -2436,6 +2436,56 @@ private struct TranscriptView: View {
                 initialProgressVisible = waitingForInitialHistory
             }
             .overlay(alignment: .top) {
+                // Transient notices do not participate in the composer or
+                // transcript layout. Keep the bottom reading anchor and
+                // glass controls exactly where they were before the notice.
+                if showsLookup || menuNotice != nil || actionError != nil || reconnecting || bridgePolling {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if showsLookup, let target = navigation.target {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .accessibilityHidden(true)
+                                Text(lookupTitle(target))
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityIdentifier("chat-reveal-status")
+                                Button("Cancel") {
+                                    if case .restore = target { readingAnchor = nil }
+                                    navigation.cancelLookup()
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .buttonStyle(.borderless)
+                                .frame(minHeight: 44)
+                                .accessibilityIdentifier("chat-reveal-cancel")
+                            }
+                            .padding(.horizontal, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .modifier(WorkspaceNoticeSurface())
+                        }
+                        if let menuNotice {
+                            WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
+                        }
+                        if let actionError {
+                            WorkspaceStatusNotice(actionError, icon: "exclamationmark.circle")
+                        }
+                        if bridgePolling && !reconnecting {
+                            WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
+                                                  identifier: "chat-bridge-sync")
+                        }
+                        if reconnecting {
+                            WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
+                                                  identifier: "chat-stream-error", actionTitle: "Retry now",
+                                                  actionIdentifier: "chat-stream-reconnect") { generation += 1 }
+                        }
+                    }
+                    .padding(.horizontal, wideWorkspace ? 22 : 14)
+                    .padding(.top, 8)
+                    .frame(maxWidth: 760)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .overlay(alignment: .top) {
                 if fetchingOlder && !showsLookup {
                     ProgressView()
                         .controlSize(.small)
@@ -2530,43 +2580,6 @@ private struct TranscriptView: View {
             .frame(maxHeight: .infinity)
             DuoTabletopComposerArea(active: tabletopDivision != nil) {
                 VStack(alignment: .leading, spacing: 8) {
-                    if showsLookup, let target = navigation.target {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .accessibilityHidden(true)
-                            Text(lookupTitle(target))
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .accessibilityIdentifier("chat-reveal-status")
-                            Button("Cancel") {
-                                if case .restore = target { readingAnchor = nil }
-                                navigation.cancelLookup()
-                            }
-                            .font(.footnote.weight(.semibold))
-                            .buttonStyle(.borderless)
-                            .frame(minHeight: 44)
-                            .accessibilityIdentifier("chat-reveal-cancel")
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .modifier(WorkspaceNoticeSurface())
-                    }
-                    if let menuNotice {
-                        WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
-                    }
-                    if let actionError {
-                        WorkspaceStatusNotice(actionError, icon: "exclamationmark.circle")
-                    }
-                    if bridgePolling && !reconnecting {
-                        WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
-                                              identifier: "chat-bridge-sync")
-                    }
-                    if reconnecting {
-                        WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
-                                              identifier: "chat-stream-error", actionTitle: "Retry now",
-                                              actionIdentifier: "chat-stream-reconnect") { generation += 1 }
-                    }
                     if paused {
                         VStack(spacing: 7) {
                             Label(chatPhase, systemImage: "pause.circle")
@@ -2621,6 +2634,31 @@ private struct TranscriptView: View {
                 .padding(.bottom, composerBottomGutter(usesDuoOuterToolbar: usesDuoOuterToolbar))
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { height in
+                    guard immersive, floatingFooterHeight != height else { return }
+                    floatingFooterHeight = height
+                    // Only tail following is permitted to correct the end.
+                    // Never scroll a reader away from an older message.
+                    if navigation.tracksBottom { viewportRevision += 1 }
+                }
+            }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active, api.hasResourceRouter else { return }
+            while !Task.isCancelled {
+                let mode = await api.currentRouteMode()
+                if mode == "connected" || mode == "bridged" {
+                    // This is a route-status error, not a failed/uncertain
+                    // send receipt. Keep those per-message errors intact.
+                    if actionError == BridgeRoutingError.unavailable.localizedDescription {
+                        actionError = nil
+                    }
+                    if mode == "connected", bridgePolling {
+                        bridgePolling = false
+                        reconnecting = false
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }
         .background {
@@ -3712,6 +3750,10 @@ private struct TranscriptView: View {
         if !history.loaded && !canMeasureEntireTranscript(snapshot.turns) { useLazyTranscript = true }
         history = snapshot
         initialHistoryError = nil
+        if actionError == BridgeRoutingError.unavailable.localizedDescription {
+            let mode = await api.currentRouteMode()
+            if mode == "connected" || mode == "bridged" { actionError = nil }
+        }
         // An older reply with the same words is not evidence the live turn
         // landed. Only consider canonical events added by this catch-up.
         if livePreview.isOrphaned(snapshot: livePreview.text, among: added) {
