@@ -1784,9 +1784,21 @@ final class WorkspaceFlowTests: XCTestCase {
         capture("iPad garden conversation with separate draft")
         // XCTest can call rows behind the iPad keyboard hittable.
         // Use the visible sidebar search to bring the row above it.
-        let search = app.searchFields["chat-session-bottom-search"].firstMatch
-        XCTAssertTrue(search.isHittable)
-        search.tap()
+        let searchID = "chat-session-bottom-search"
+        let search = app.searchFields[searchID].firstMatch
+        let dock = app.buttons[searchID].firstMatch
+        func openDirectorySearch() {
+            // The visible sidebar capsule is a native launch button, not an
+            // editable search field until it is promoted above the keyboard.
+            if !search.exists {
+                waitUntil("Sidebar search launcher is reachable above the keyboard.") { dock.exists && dock.isHittable }
+                dock.tap()
+                XCTAssertTrue(search.waitForExistence(timeout: 8))
+            }
+            waitUntil("Promoted search is ready.") { search.isHittable }
+            search.tap()
+        }
+        openDirectorySearch()
         search.typeText("Reading")
         XCTAssertTrue(listA.waitForExistence(timeout: 8) && listA.isHittable)
         listA.tap()
@@ -1799,7 +1811,7 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         XCTAssertFalse(garden.exists)
         capture("iPad restored field notes")
-        search.tap()
+        openDirectorySearch()
         search.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Reading".count) + "Garden")
         XCTAssertTrue(listB.waitForExistence(timeout: 8) && listB.isHittable)
         listB.tap()
