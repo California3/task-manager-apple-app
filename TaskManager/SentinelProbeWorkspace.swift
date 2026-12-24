@@ -133,7 +133,13 @@ struct SentinelProbeWorkspace: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $column) {
-            directory
+            // Bound scrolling to the safe-area viewport. Native List normally
+            // extends under navigation chrome even with a custom background.
+            GeometryReader { viewport in
+                directory
+                    .frame(width: viewport.size.width, height: viewport.size.height)
+                    .clipped()
+            }
                 .navigationTitle(horizontalSizeClass == .compact ? "Sentinel Probe" : "Probes")
                 .navigationBarTitleDisplayMode(.inline)
                 .navigationSplitViewColumnWidth(min: 235, ideal: 325, max: 400)
@@ -262,6 +268,16 @@ struct SentinelProbeWorkspace: View {
                     }
                 }
                 Section {
+                    // Keep this heading in the same scroll flow as its rows.
+                    // A native pinned List section header with a transparent
+                    // canvas can overlap the first visible probe during scroll.
+                    Text("Monitoring")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .accessibilityAddTraits(.isHeader)
+                        .padding(.top, 12)
+                        .padding(.horizontal, 10)
+                        .workspaceSplitDirectoryRow()
                     if visibleProbes.isEmpty {
                         ContentUnavailableView(query.isEmpty && filter == "all" ? "No Probes" : "No Matching Probes",
                             systemImage: "waveform.path.ecg", description: Text("Create a probe or change the filters."))
@@ -287,7 +303,7 @@ struct SentinelProbeWorkspace: View {
                         .accessibilityIdentifier("sentinel-probe-" + probe.id)
                         .contextMenu { actionButtons(probe) }
                     }
-                } header: { Text("Monitoring") }
+                }
                 if let version = list.version {
                     Section {
                         LabeledContent("Plugin version", value: version)
@@ -321,6 +337,7 @@ struct SentinelProbeWorkspace: View {
             }
         }
         .workspaceSplitDirectoryStyle(true)
+        .accessibilityIdentifier("sentinel-probe-list")
         .modifier(SentinelDirectoryScrollEdge())
         .workspaceBottomSearch(query: $query, prompt: "Search Probes", id: "sentinel-search",
                                dockEnabled: horizontalSizeClass != .compact && !ProcessInfo.processInfo.isiOSAppOnMac)

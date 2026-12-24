@@ -333,7 +333,7 @@ final class GalleryCaptureTests: XCTestCase {
         try assertRightRailMatchesCanvas(app, "Workspace Settings detail")
         let mode = ProcessInfo.processInfo.environment["TM_GALLERY_MODE"] ?? "portrait"
         if mode == "portrait" || mode == "duo-outer" {
-            XCTAssertTrue(app.navigationBars["Wiki"].exists)
+            XCTAssertTrue(app.navigationBars["Wiki Runtime"].waitForExistence(timeout: 5))
         } else if mode.hasPrefix("duo-inner") || mode.hasPrefix("duo-book")
                     || app.windows.firstMatch.frame.width > 920 {
             XCTAssertTrue(wiki.isHittable, "Wide details should leave the directory visible.")

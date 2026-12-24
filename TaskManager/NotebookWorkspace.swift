@@ -9,6 +9,7 @@ struct NotebookWorkspace: View {
     let homeTarget: HomeNotebookTarget?
     let close: () -> Void
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.workspaceManagementSurfaceEnabled) private var managementSurfaceEnabled
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var phase
     @State private var sync = NotebookLiveSync()
@@ -200,7 +201,7 @@ struct NotebookWorkspace: View {
                         .accessibilityIdentifier("notebook-new-note")
                 }
             }
-            .workspacePaneCanvas(palette.directory)
+            .workspacePaneCanvas(managementSurfaceEnabled ? palette.grouped : palette.directory)
         } detail: {
             NavigationStack {
                 if let selected {

@@ -1200,6 +1200,22 @@ final class WorkspaceFlowTests: XCTestCase {
                 && !filter.frame.isEmpty && app.windows.firstMatch.frame.contains(filter.frame)
         }
         capture("Sentinel summary unobscured below navigation toolbar")
+        let list = app.descendants(matching: .any)["sentinel-probe-list"].firstMatch
+        XCTAssertTrue(list.waitForExistence(timeout: 8))
+        let initialCountY = count.frame.minY
+        let upper = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        let lower = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+        lower.press(forDuration: 0.10, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0.2)
+        waitUntil("Scrolling moves the probe list while the native title stays present.") {
+            (!count.exists || count.frame.minY < initialCountY - 60)
+                && app.buttons["sentinel-close"].exists && app.buttons["sentinel-new-probe"].exists
+        }
+        capture("Sentinel scrolled directory with isolated navigation bar")
+        upper.press(forDuration: 0.10, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.2)
+        waitUntil("Scroll returns to the probe summary.") {
+            count.exists && abs(count.frame.minY - initialCountY) < 20 && filter.exists
+        }
+        capture("Sentinel summary restored after scrolling")
         // The narrow iOS presentation reports nested SwiftUI Menu AX
         // elements non-hittable despite their visible on-screen frames.
         // Exercise the actual touch and require the status menu to open.
@@ -1220,6 +1236,7 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["chat-session-note"].tap()
         let edit = app.buttons["notebook-edit-note"]
         XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        capture("Notebook management surfaces before editing")
         let scheme = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
         let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] ?? "18443"
         let base = "\(scheme)://127.0.0.1:\(port)/test-\(try XCTUnwrap(UUID(uuidString: fixture)).uuidString)/api/"

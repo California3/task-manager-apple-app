@@ -333,6 +333,7 @@ struct ConversationsView: View {
         .fullScreenCover(item: $rowPanel) { panel in
             if case .notebook(let session) = panel {
                 NotebookWorkspace(api: api, session: session) { rowPanel = nil }
+                    .workspaceManagementSurface()
             } else {
             NavigationStack {
                 Group {
@@ -2762,6 +2763,7 @@ private struct TranscriptView: View {
         }
         .fullScreenCover(isPresented: $showsNotebook) {
             NotebookWorkspace(api: api, session: conversation) { showsNotebook = false }
+                .workspaceManagementSurface()
         }
         .fullScreenCover(item: $inlineArtifactReference) { artifact in
             ArtifactFullPage(api: api, sessionID: conversation.id, artifactID: artifact.id,

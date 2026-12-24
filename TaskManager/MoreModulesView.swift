@@ -15,6 +15,7 @@ struct MoreModulesView: View {
     @Environment(\.isWideWorkspace) private var wideWorkspace
     @Environment(\.workspaceUsesSideTabs) private var sideWorkspace
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.workspaceManagementSurfaceEnabled) private var managementSurfaceEnabled
 
     private var usesWideGrid: Bool { wideWorkspace || sideWorkspace }
     private var gridWidth: CGFloat { sideWorkspace ? 1360 : (wideWorkspace ? 864 : 860) }
@@ -30,6 +31,13 @@ struct MoreModulesView: View {
         var usesReadingSurface: Bool {
             switch self {
             case .mails, .skills: true
+            default: false
+            }
+        }
+
+        var usesManagementSurface: Bool {
+            switch self {
+            case .todos, .files, .notebook, .executors, .keyvalue, .settings, .notifications: true
             default: false
             }
         }
@@ -155,6 +163,7 @@ struct MoreModulesView: View {
         }
         .fullScreenCover(isPresented: $showsNotebook) {
             NotebookWorkspace(api: api) { showsNotebook = false }
+                .workspaceManagementSurface()
         }
         .onChange(of: requestedHomeModule, initial: true) { _, module in
             guard let module else { return }
@@ -171,10 +180,16 @@ struct MoreModulesView: View {
     }
 
     private func moduleSurfaceIsReading(_ module: Module) -> Bool {
-        module.usesReadingSurface && !(module == .mails && showsMailSettings)
+        (module.usesReadingSurface && !(module == .mails && showsMailSettings))
+            || (managementSurfaceEnabled && module.usesManagementSurface)
     }
 
     private func destination(_ module: Module) -> AnyView {
+        let view = rawDestination(module)
+        return module.usesManagementSurface ? AnyView(view.workspaceManagementSurface()) : view
+    }
+
+    private func rawDestination(_ module: Module) -> AnyView {
         switch module {
         case .todos: return AnyView(WorkspaceView(api: api, kind: .todos, embedded: true, openSettings: openSettings))
         case .files: return AnyView(NativeGlobalFilesView(api: api))

@@ -104,6 +104,14 @@ private struct AppWindow: View {
             (UIDevice.current.userInterfaceIdiom == .pad && viewportSize.width >= 850)
     }
 
+    // Compact and portrait surfaces are already approved. Only a desktop or
+    // genuinely roomy landscape/inner viewport opts into the revised palette;
+    // the outer phone display does not qualify even when rotated.
+    private var managementSurfaceEnabled: Bool {
+        ProcessInfo.processInfo.isiOSAppOnMac
+            || (wideViewport && viewportSize.height >= 540)
+    }
+
     private let panePalette = WorkspacePanePalette.native
 
     var body: some View {
@@ -121,7 +129,8 @@ private struct AppWindow: View {
                             if usesSideTabs || wideViewport {
                                 // One surface underneath the whole window and
                                 // the glass rail, not a separately painted strip.
-                                let grouped = (selectedTab == .home && !homeUsesReadingSurface) || selectedTab == .tasks ||
+                                let grouped = (selectedTab == .home && !homeUsesReadingSurface) ||
+                                    (selectedTab == .tasks && !managementSurfaceEnabled) ||
                                     (selectedTab == .chats && chatsUsesGroupedSurface) ||
                                     (selectedTab == .wiki && wikiUsesGroupedSurface) ||
                                     (selectedTab == .more && !moreUsesReadingSurface)
@@ -143,6 +152,7 @@ private struct AppWindow: View {
                         }
                     } else {
                         WorkspaceView(api: nil) { showingSettings = true }
+                            .workspaceManagementSurface()
                     }
                 }
                     .id(workspaceID)
@@ -169,6 +179,7 @@ private struct AppWindow: View {
         .environment(\.isWideWorkspace, wideViewport)
         .environment(\.workspaceUsesSideTabs, usesSideTabs)
         .environment(\.workspacePanePalette, panePalette)
+        .environment(\.workspaceManagementSurfaceEnabled, managementSurfaceEnabled)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) {
             profileSync.observed($0)
@@ -450,6 +461,7 @@ private struct AppWindow: View {
             WikiWorkspaceView(api: api, usesGroupedSurface: $wikiUsesGroupedSurface, requestedEntity: $requestedEntity)
         case .tasks:
             WorkspaceView(api: api, kind: .tasks, requestedEntity: $requestedEntity) { showingSettings = true }
+                .workspaceManagementSurface()
         case .more:
             MoreModulesView(api: api, usesReadingSurface: $moreUsesReadingSurface, requestedNotification: $requestedNotification, requestedHomeModule: $requestedHomeModule, openNotificationEntity: { openNotificationEntity($0, api: api) }) { showingSettings = true }
         }
