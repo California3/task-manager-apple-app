@@ -22,6 +22,13 @@ struct HomeMailTarget: Hashable, Identifiable {
     var id: Self { self }
 }
 
+// Exact IDs from Home summaries, not filenames, titles, or list positions.
+private enum HomeInspectorTarget: Hashable, Identifiable {
+    case file(String)
+    case todo(String)
+    var id: Self { self }
+}
+
 struct HomeNotebookTarget: Hashable, Identifiable {
     let noteID: String
     let folderID: String?
@@ -96,6 +103,7 @@ struct HomeDashboardView: View {
     @State private var horizontalDivision: CGRect?
     @State private var openedMail: HomeMailTarget?
     @State private var openedNote: HomeNotebookTarget?
+    @State private var openedInspector: HomeInspectorTarget?
     @State private var detailShowsMailSettings = false
     @AppStorage("tm-home-card-order-v1") private var savedLayout = ""
     @State private var layoutEdit: LayoutEdit?
@@ -201,6 +209,7 @@ struct HomeDashboardView: View {
         let destination: HomeDestination
         var mailTarget: HomeMailTarget? = nil
         var notebookTarget: HomeNotebookTarget? = nil
+        var inspectorTarget: HomeInspectorTarget? = nil
     }
 
     private struct Snapshot {
@@ -345,6 +354,14 @@ struct HomeDashboardView: View {
                 NativeMailView(api: api, showsMailSettings: $detailShowsMailSettings, homeMessage: target)
                     .background(palette.detail.ignoresSafeArea(.container))
             }
+            .navigationDestination(item: $openedInspector) { target in
+                switch target {
+                case .file(let id):
+                    NativeGlobalFilesView(api: api, homeFileID: id)
+                case .todo(let id):
+                    WorkspaceView(api: api, kind: .todos, embedded: true, homeTodoID: id, openSettings: openSettings)
+                }
+            }
             .navigationTitle("Home")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -378,8 +395,8 @@ struct HomeDashboardView: View {
         .onChange(of: openedMail) { _, route in
             if route == nil { detailShowsMailSettings = false }
         }
-        .task(id: isVisible && scenePhase == .active && openedMail == nil && openedNote == nil) {
-            guard isVisible && scenePhase == .active && openedMail == nil && openedNote == nil else { return }
+        .task(id: isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil) {
+            guard isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil else { return }
             // Lifecycle-bound, read-only polling. Other tabs and background
             // scenes do not keep the dashboard querying the server.
             while !Task.isCancelled {
@@ -687,6 +704,7 @@ struct HomeDashboardView: View {
         Button {
             if let mail = entry.mailTarget { openedMail = mail }
             else if let note = entry.notebookTarget { openedNote = note }
+            else if let inspector = entry.inspectorTarget { openedInspector = inspector }
             else { open(entry.destination) }
         } label: {
             HStack(alignment: .top, spacing: 9) {
@@ -903,7 +921,8 @@ struct HomeDashboardView: View {
                          icon: failed ? "xmark.circle" : issues.contains(item.status) ? "exclamationmark.circle" :
                             (completed.contains(item.status) ? "checkmark.circle" : "circle.dashed"),
                          progress: item.progress.flatMap { $0.isFinite && inProgress.contains(item.status) ? $0 : nil },
-                         destination: kind == .tasks ? .entity(.task(item.id.value)) : .module(.todos))
+                         destination: kind == .tasks ? .entity(.task(item.id.value)) : .module(.todos),
+                         inspectorTarget: kind == .todos ? .todo(item.id.value) : nil)
         }
         let queued = rows.filter { !completed.contains($0.status) && !inProgress.contains($0.status) }.count
         return Snapshot(detail: "\(active.count) in progress · \(queued) queued",
@@ -992,7 +1011,7 @@ struct HomeDashboardView: View {
         let rows = catalog.files.sorted { ($0.uploadedAt ?? .distantPast) > ($1.uploadedAt ?? .distantPast) }
         return Snapshot(detail: "\(catalog.facets.totalCount) files · recent uploads", rows: rows.prefix(3).map {
             Entry(id: "file-" + $0.id, title: $0.localName, detail: ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file),
-                  date: $0.uploadedAt, icon: "doc", destination: .module(.files))
+                  date: $0.uploadedAt, icon: "doc", destination: .module(.files), inspectorTarget: .file($0.id))
         })
     }
 

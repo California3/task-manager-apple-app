@@ -5,6 +5,7 @@ import UIKit
 struct NativeGlobalFilesView: View {
     @Environment(\.workspacePanePalette) private var palette
     let api: TaskManagerAPI
+    let homeFileID: String?
     @State private var query = GlobalFileQuery()
     @State private var catalog: GlobalFileCatalog?
     @State private var failure: String?
@@ -15,6 +16,15 @@ struct NativeGlobalFilesView: View {
     @State private var stagedTask = ""
     @State private var showingPickerError = false
     @State private var selected: GlobalFile?
+    @State private var homeFile: GlobalFile?
+    @State private var homeFailure: String?
+    @State private var homeGeneration = 0
+    @State private var homeSelectionActive = true
+
+    init(api: TaskManagerAPI, homeFileID: String? = nil) {
+        self.api = api
+        self.homeFileID = homeFileID
+    }
 
     private struct UploadSelection: Identifiable {
         let url: URL
@@ -27,6 +37,25 @@ struct NativeGlobalFilesView: View {
 
     var body: some View {
         ModuleSplitViewport { layout in
+            if !layout.split && homeFileID != nil {
+                // The Home route already occupies a navigation entry. Reuse
+                // it for the file itself instead of pushing another page.
+                if let file = selected ?? homeFile {
+                    GlobalFileDetail(api: api, initial: file, embedded: false) { removed(file) }
+                        .id(file.id)
+                } else {
+                    homePreview
+                        .navigationTitle("Preview")
+                }
+            } else {
+                catalogWorkspace(layout: layout)
+            }
+        }
+        .task(id: homeGeneration) { await loadHomeFile() }
+    }
+
+    private func catalogWorkspace(layout: ModuleSplitLayout) -> some View {
+        Group {
             if layout.split {
                 layout.columns {
                     fileList(split: true)
@@ -37,6 +66,8 @@ struct NativeGlobalFilesView: View {
                         GlobalFileDetail(api: api, initial: selected, embedded: true) { removed(selected) }
                             .id(selected.id)
                             .accessibilityIdentifier("global-files-inline-detail")
+                    } else if homeFileID != nil && homeSelectionActive {
+                        homePreview
                     } else {
                         emptyPreview
                     }
@@ -95,6 +126,39 @@ struct NativeGlobalFilesView: View {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             }
             await load(filter)
+        }
+    }
+
+    @ViewBuilder private var homePreview: some View {
+        if let homeFailure {
+            ContentUnavailableView {
+                Label("Couldn’t open file", systemImage: "doc.badge.exclamationmark")
+            } description: {
+                Text(homeFailure)
+            } actions: {
+                Button("Retry") { homeGeneration += 1 }
+                    .accessibilityIdentifier("home-global-file-retry")
+            }
+            .accessibilityIdentifier("home-global-file-error")
+        } else {
+            ProgressView("Opening file…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityIdentifier("home-global-file-loading")
+        }
+    }
+
+    @MainActor private func loadHomeFile() async {
+        guard let id = homeFileID, homeFile == nil else { return }
+        homeFailure = nil
+        do {
+            let file = try await api.globalFile(id: id)
+            try Task.checkCancellation()
+            guard file.id == id else { throw TaskManagerAPI.Failure.invalidResponse }
+            homeFile = file
+            // A user selection during an outstanding request wins.
+            if homeSelectionActive { selected = file }
+        } catch {
+            if !Task.isCancelled { homeFailure = error.localizedDescription }
         }
     }
 
@@ -158,6 +222,12 @@ struct NativeGlobalFilesView: View {
                     Button("Retry") { generation += 1 }
                 }
             }
+            if split, query == GlobalFileQuery(), let homeFile,
+               !catalog.files.contains(where: { $0.id == homeFile.id }) {
+                Section("Opened from Home") {
+                    splitRow(homeFile)
+                }
+            }
             if catalog.files.isEmpty {
                 ContentUnavailableView(
                     query.text.isEmpty ? "No matching files" : "No search results",
@@ -168,16 +238,7 @@ struct NativeGlobalFilesView: View {
                 Section {
                     ForEach(catalog.files) { file in
                         if split {
-                            let active = selected?.id == file.id
-                            Button { selected = file } label: {
-                                fileRow(file)
-                                    .padding(.horizontal, 10)
-                                    .workspaceDirectorySelection(active)
-                            }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(active ? .isSelected : [])
-                                .workspaceSplitDirectoryRow()
-                                .accessibilityIdentifier("global-file-\(file.id)")
+                            splitRow(file)
                         } else {
                             NavigationLink {
                                 GlobalFileDetail(api: api, initial: file, embedded: false) { removed(file) }
@@ -202,6 +263,22 @@ struct NativeGlobalFilesView: View {
         .scrollContentBackground(split ? .hidden : .automatic)
         .refreshable { await load(query) }
         .accessibilityIdentifier("global-files-catalog")
+    }
+
+    private func splitRow(_ file: GlobalFile) -> some View {
+        let active = selected?.id == file.id
+        return Button {
+            homeSelectionActive = false
+            selected = file
+        } label: {
+            fileRow(file)
+                .padding(.horizontal, 10)
+                .workspaceDirectorySelection(active)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .workspaceSplitDirectoryRow()
+        .accessibilityIdentifier("global-file-\(file.id)")
     }
 
     private func fileRow(_ file: GlobalFile) -> some View {
@@ -231,7 +308,8 @@ struct NativeGlobalFilesView: View {
     }
 
     private func removed(_ file: GlobalFile) {
-        if selected?.id == file.id { selected = nil }
+        if selected?.id == file.id { selected = nil; homeSelectionActive = false }
+        if homeFile?.id == file.id { homeFile = nil }
         if let catalog {
             self.catalog = GlobalFileCatalog(files: catalog.files.filter { $0.id != file.id }, facets: catalog.facets)
         }
@@ -243,7 +321,8 @@ struct NativeGlobalFilesView: View {
             let result = try await api.globalFiles(filter)
             guard !Task.isCancelled, filter == query else { return }
             catalog = result
-            if let selected, !result.files.contains(where: { $0.id == selected.id }) { self.selected = nil }
+            if let selected, selected.id != homeFile?.id,
+               !result.files.contains(where: { $0.id == selected.id }) { self.selected = nil }
             failure = nil
         } catch {
             if !Task.isCancelled, filter == query { failure = error.localizedDescription }
@@ -573,6 +652,7 @@ private struct GlobalFileDetail: View {
         do {
             let fresh = try await api.globalFile(id: initial.id)
             try Task.checkCancellation()
+            guard fresh.id == initial.id else { throw TaskManagerAPI.Failure.invalidResponse }
             metadata = fresh
             switch fresh.previewKind {
             case .archive:

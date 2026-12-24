@@ -106,6 +106,61 @@ final class HomeDashboardTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeExactFilesAndTodosIncludingAttention() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires isolated gallery fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.prefix(23)) + "-000000000264"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18472"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let scroll = app.scrollViews["home-dashboard"].firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 15))
+
+        func reveal(_ id: String) throws -> XCUIElement {
+            let row = app.buttons[id].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 15), app.debugDescription)
+            // A partially visible row can be reported hittable even while
+            // its center is behind the floating native navigation bar.
+            for _ in 0..<16 {
+                let top = max(scroll.frame.minY, app.navigationBars.firstMatch.frame.maxY) + 14
+                let bottom = scroll.frame.maxY - 45
+                if row.isHittable && row.frame.midY > top && row.frame.midY < bottom { return row }
+                if row.frame.midY <= top { scroll.swipeDown(velocity: .slow) }
+                else { scroll.swipeUp(velocity: .slow) }
+            }
+            XCTFail("Home row not in unobscured content: " + id + " " + app.debugDescription)
+            return row
+        }
+        func returnHome() throws {
+            let back = try XCTUnwrap(app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+                ?? app.navigationBars.firstMatch.buttons.firstMatch)
+            XCTAssertTrue(back.isHittable, app.debugDescription)
+            back.tap()
+            XCTAssertTrue(scroll.waitForExistence(timeout: 12), app.debugDescription)
+        }
+        try reveal("home-row-file-home-file-exact").tap()
+        XCTAssertTrue(app.staticTexts["Exact Home file metadata"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["Wrong Home file metadata"].firstMatch.exists)
+        try returnHome()
+        // Attention uses the same exact destination as the ordinary Todo card.
+        try reveal("home-row-todos-home-todo-attention").tap()
+        XCTAssertTrue(app.staticTexts["Exact attention Todo brief"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["Wrong Todo brief"].firstMatch.exists)
+        try returnHome()
+        try reveal("home-row-todos-home-todo-regular").tap()
+        XCTAssertTrue(app.staticTexts["Exact regular Todo brief"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["Exact attention Todo brief"].firstMatch.exists)
+        try returnHome()
+        #endif
+    }
+
+    @MainActor
     func testHomeExactMailNotebookAndSystemStatus() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires the isolated Home fixture.")

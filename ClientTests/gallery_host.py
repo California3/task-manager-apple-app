@@ -15,7 +15,50 @@ from wiki_host import WikiHandler
 
 class GalleryHandler(WikiHandler, FilesHandler, MetricsHandler, MailHandler, AdminHandler):
     def do_GET(self):
-        path = urlsplit(self.path).path.partition("/api/")[2]
+        url_path = urlsplit(self.path).path
+        instance, _, path = url_path.partition("/api/")
+        if instance.endswith("-000000000264"):
+            if path == "mails/accounts":
+                if not self.authorized():
+                    return
+                return self.reply(200, {"accounts": []})
+            # Home exact routes: titles are intentionally identical, and the
+            # selected file has fallen outside the next catalog page.
+            if path == "files" or path.startswith("files/home-file-"):
+                if not self.authorized():
+                    return
+                exact = dict(id="home-file-exact", filename="shared-name.bin", size=18,
+                             content_type="application/octet-stream", source="Exact source",
+                             description="Exact Home file metadata", uploaded_at=1797000002)
+                decoy = dict(id="home-file-decoy", filename="shared-name.bin", size=32,
+                             content_type="application/octet-stream", source="Other source",
+                             description="Wrong Home file metadata", uploaded_at=1797000001)
+                if path == "files":
+                    with self.server.store_lock:
+                        visits = self.server.__dict__.setdefault("home_file_visits", {})
+                        count = visits.get(instance, 0)
+                        visits[instance] = count + 1
+                    return self.reply(200, dict(files=[exact, decoy] if count == 0 else [decoy],
+                        facets=dict(sources=["Exact source", "Other source"], total_count=2, total_size=50)))
+                if path == "files/home-file-exact":
+                    return self.reply(200, exact)
+                if path == "files/home-file-decoy":
+                    return self.reply(200, decoy)
+                return self.reply(404, {})
+            if path == "todos" or path in ("todos/home-todo-attention", "todos/home-todo-regular", "todos/home-todo-decoy"):
+                if not self.authorized():
+                    return
+                todos = [dict(id="home-todo-attention", title="Shared Todo title", status="waiting_user",
+                              updated_at=1797000003),
+                         dict(id="home-todo-regular", title="Shared Todo title", status="running",
+                              updated_at=1797000002),
+                         dict(id="home-todo-decoy", title="Shared Todo title", status="queued",
+                              updated_at=1797000001)]
+                if path == "todos":
+                    return self.reply(200, dict(todos=todos))
+                for row, body in zip(todos, ["Exact attention Todo brief", "Exact regular Todo brief", "Wrong Todo brief"]):
+                    if path == "todos/" + row["id"]:
+                        return self.reply(200, dict(row, body=body))
         if path == "settings/lock":
             return self.reply(200, {"locked": True, "pid": 227, "boot_time": time.time() - 7200,
                                     "default_in_use": False})

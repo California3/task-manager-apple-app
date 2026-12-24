@@ -5,6 +5,7 @@ struct WorkspaceView: View {
     let api: TaskManagerAPI?
     let fixedKind: WorkItem.Kind?
     let embedded: Bool
+    private let homeTodoTarget: WorkItem.ID?
     let openSettings: () -> Void
     @Binding var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationOpenError = false
@@ -12,6 +13,9 @@ struct WorkspaceView: View {
     @Environment(\.isWideWorkspace) private var isWideWorkspace
     @State private var kind: WorkItem.Kind
     @State private var embeddedDetail: WorkItem.ID?
+    @State private var homeTodoLoadedID: WorkItem.ID?
+    @State private var homeTodoFailure: String?
+    @State private var homeTodoAttempt = 0
     @State private var query = ""
     @State private var showsArchivedTasks = false
     @State private var selection: WorkItem.ID?
@@ -29,10 +33,15 @@ struct WorkspaceView: View {
 
     init(api: TaskManagerAPI?, kind: WorkItem.Kind? = nil, embedded: Bool = false,
          requestedEntity: Binding<WorkspaceNotificationNavigation?> = .constant(nil),
+         homeTodoID: String? = nil,
          openSettings: @escaping () -> Void) {
         self.api = api
         fixedKind = kind
         self.embedded = embedded
+        let target = embedded && kind == .todos
+            ? homeTodoID.map { WorkItem.ID(kind: .todos, value: $0) } : nil
+        homeTodoTarget = target
+        _embeddedDetail = State(initialValue: target)
         self.openSettings = openSettings
         _requestedEntity = requestedEntity
         _kind = State(initialValue: kind ?? .tasks)
@@ -61,13 +70,29 @@ struct WorkspaceView: View {
     }
 
     private var groups: [RowGroup: [WorkItem]] {
-        Dictionary(grouping: rows.filter { $0.id.kind == kind }) { RowGroup(status: $0.status) }
+        var visibleRows = rows.filter { $0.id.kind == kind }
+        // A direct Home link can address a Todo beyond the current list window.
+        // Only display its actual fetched record, and remain faithful to searches.
+        if let id = homeTodoTarget, homeTodoLoadedID == id, query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let item = cache[id], !visibleRows.contains(where: { $0.id == id }) {
+            visibleRows.append(item)
+        }
+        return Dictionary(grouping: visibleRows) { RowGroup(status: $0.status) }
     }
 
     private struct ListRequest: Equatable {
         let kind: WorkItem.Kind
         let query: String
         let archivedOnly: Bool
+    }
+
+    private struct HomeTodoRequest: Equatable {
+        let id: WorkItem.ID
+        let attempt: Int
+    }
+
+    private var homeTodoRequest: HomeTodoRequest? {
+        homeTodoTarget.map { HomeTodoRequest(id: $0, attempt: homeTodoAttempt) }
     }
 
     private var listRequest: ListRequest {
@@ -85,16 +110,22 @@ struct WorkspaceView: View {
                         } detail: {
                             // The selected item's own title is the detail heading.
                             // Avoid a second full-width title bar inside More.
-                            detail(embeddedDetail, embeddedInWidePane: true)
+                            homeAwareTodoDetail(embeddedDetail, embeddedInWidePane: true)
                                 .id(embeddedDetail)
                                 .accessibilityIdentifier(layout.book ? "todos-book-detail" : "todos-split-detail")
                         }
+                        .navigationTitle(kind.title)
+                    } else if let target = homeTodoTarget {
+                        // Home already pushed this page. Present the selected
+                        // detail directly, so one Back returns to Home.
+                        homeAwareTodoDetail(embeddedDetail ?? target)
+                            .id(embeddedDetail ?? target)
                     } else {
                         itemList(splitEmbedded: false)
                             .navigationDestination(item: $embeddedDetail) { detail($0) }
+                            .navigationTitle(kind.title)
                     }
                 }
-                .navigationTitle(kind.title)
             } else if fixedKind == .tasks {
                 ModuleSplitViewport { layout in
                     if layout.split {
@@ -115,6 +146,11 @@ struct WorkspaceView: View {
             } else {
                 nativeWorkspaceNavigation
             }
+        }
+        .task(id: homeTodoRequest) {
+            guard let request = homeTodoRequest else { return }
+            if homeTodoLoadedID == request.id { return }
+            await loadHomeTodo(request)
         }
         .task(id: requestedEntity?.id) {
             guard fixedKind == .tasks, let api, let request = requestedEntity,
@@ -170,6 +206,54 @@ struct WorkspaceView: View {
             itemList(splitEmbedded: false)
         } detail: {
             detail(selection)
+        }
+    }
+
+    @ViewBuilder private func homeAwareTodoDetail(_ id: WorkItem.ID?, embeddedInWidePane: Bool = false) -> some View {
+        if let id, id == homeTodoTarget, homeTodoLoadedID != id {
+            Group {
+                if let homeTodoFailure {
+                    ContentUnavailableView {
+                        Label("Couldn’t open Todo", systemImage: "checklist")
+                    } description: {
+                        Text(homeTodoFailure)
+                    } actions: {
+                        Button("Retry") { homeTodoAttempt += 1 }
+                            .accessibilityIdentifier("home-todo-retry")
+                    }
+                    .accessibilityIdentifier("home-todo-open-error")
+                } else {
+                    ProgressView("Loading Todo…")
+                        .accessibilityIdentifier("home-todo-loading")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(WorkInspectorCanvas(enabled: embeddedInWidePane || isWideWorkspace, isList: false))
+            .navigationTitle("Todo")
+        } else {
+            detail(id, embeddedInWidePane: embeddedInWidePane)
+        }
+    }
+
+    @MainActor private func loadHomeTodo(_ request: HomeTodoRequest) async {
+        homeTodoFailure = nil
+        do {
+            let item: WorkItem
+            if let api {
+                item = try await api.detail(request.id)
+            } else if let target = demo.items(.todos, search: "").first(where: { $0.id == request.id }) {
+                item = target
+            } else {
+                throw TaskManagerAPI.Failure.invalidResponse
+            }
+            try Task.checkCancellation()
+            guard homeTodoRequest == request else { return }
+            guard item.id == request.id else { throw TaskManagerAPI.Failure.invalidResponse }
+            cache[request.id] = item
+            homeTodoLoadedID = request.id
+        } catch {
+            guard !Task.isCancelled, homeTodoRequest == request else { return }
+            homeTodoFailure = "This Todo could not be loaded. It may no longer exist or the server may be unavailable."
         }
     }
 
@@ -283,7 +367,7 @@ struct WorkspaceView: View {
             .scrollContentBackground(ownsBackground ? .hidden : .automatic)
             .accessibilityIdentifier(splitTasks ? "tasks-split-list" : splitEmbedded ? "todos-split-list" : "workspace-items-list")
             .overlay {
-                if rows.isEmpty, listError == nil {
+                if groups.isEmpty, listError == nil {
                     if loading {
                         ProgressView("Loading…")
                     } else if api != nil || !query.isEmpty {
@@ -389,6 +473,7 @@ struct WorkspaceView: View {
 
     @MainActor private func reload(_ request: ListRequest) async {
         let loadID = UUID()
+        let loadedHomeAtStart = homeTodoLoadedID
         lastLoad = loadID
         loading = true
         defer {
@@ -403,7 +488,13 @@ struct WorkspaceView: View {
             }
             guard !Task.isCancelled, lastLoad == loadID, request == listRequest else { return }
             rows = results
-            for item in results { cache[item.id] = item }
+            for item in results {
+                // Don't let a simultaneous summary-only list response replace
+                // the exact linked Todo detail just fetched above.
+                if item.id != homeTodoLoadedID || loadedHomeAtStart == homeTodoLoadedID {
+                    cache[item.id] = item
+                }
+            }
             listError = nil
         } catch {
             guard !Task.isCancelled, lastLoad == loadID, request == listRequest else { return }
@@ -1093,6 +1184,7 @@ struct WorkDetail: View {
             if let parentSession { result = try await api.backgroundDetail(summary.id, session: parentSession) }
             else { result = try await api.detail(summary.id) }
             guard !Task.isCancelled, lastLoad == loadID else { return }
+            guard result.id == summary.id else { throw TaskManagerAPI.Failure.invalidResponse }
             detail = result
             if summary.id.kind == .tasks {
                 let entries = try await api.logs(summary.id)
