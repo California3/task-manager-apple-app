@@ -91,7 +91,6 @@ struct HomeDashboardView: View {
     let openSettings: () -> Void
 
     @Environment(\.workspacePanePalette) private var palette
-    @Environment(\.workspaceManagementSurfaceEnabled) private var managementSurfaceEnabled
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
     @State private var slices: [Section: Snapshot] = [:]
@@ -359,10 +358,8 @@ struct HomeDashboardView: View {
                 switch target {
                 case .file(let id):
                     NativeGlobalFilesView(api: api, homeFileID: id)
-                        .workspaceManagementSurface()
                 case .todo(let id):
                     WorkspaceView(api: api, kind: .todos, embedded: true, homeTodoID: id, openSettings: openSettings)
-                        .workspaceManagementSurface()
                 }
             }
             .navigationTitle("Home")
@@ -391,9 +388,8 @@ struct HomeDashboardView: View {
         }
         .fullScreenCover(item: $openedNote) { target in
             NotebookWorkspace(api: api, homeTarget: target) { openedNote = nil }
-                .workspaceManagementSurface()
         }
-        .onChange(of: (openedMail != nil && !detailShowsMailSettings) || (managementSurfaceEnabled && openedInspector != nil), initial: true) { _, reading in
+        .onChange(of: openedMail != nil && !detailShowsMailSettings, initial: true) { _, reading in
             usesReadingSurface = reading
         }
         .onChange(of: openedMail) { _, route in

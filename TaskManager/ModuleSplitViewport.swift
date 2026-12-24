@@ -1,23 +1,13 @@
 import SwiftUI
 import UIKit
 
-// Shared Apple semantic surfaces. The management scope opts in only
-// for desktop and roomy landscape/inner-screen presentations.
+// One Apple semantic surface palette for every screen and presentation.
+// Layout size changes geometry, never the color scheme.
 struct WorkspacePanePalette: Equatable {
     let directory: Color
     let grouped: Color
     let detail: Color
     let card: Color
-
-    // Scoped settings-style surfaces for the management modules. Use the
-    // platform semantic colors: a primary canvas, subtle grouped cards,
-    // and a secondary sidebar surface. Compact/portrait keeps native.
-    static var management: WorkspacePanePalette {
-        .init(directory: Color(uiColor: .secondarySystemBackground),
-              grouped: Color(uiColor: .systemBackground),
-              detail: Color(uiColor: .systemBackground),
-              card: Color(uiColor: .secondarySystemBackground))
-    }
 
     static var native: WorkspacePanePalette {
         .init(directory: Color(uiColor: .secondarySystemBackground),
@@ -29,34 +19,11 @@ struct WorkspacePanePalette: Equatable {
 
 }
 
-private struct WorkspaceManagementSurfaceKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-private struct WorkspaceManagementSurfaceModifier: ViewModifier {
-    @Environment(\.workspaceManagementSurfaceEnabled) private var enabled
-    @Environment(\.workspacePanePalette) private var inherited
-
-    func body(content: Content) -> some View {
-        // Keep the same view identity through rotations and fold changes;
-        // only semantic paint changes, not navigation or selection state.
-        content.environment(\.workspacePanePalette, enabled ? .management : inherited)
-            .background {
-                if enabled { WorkspacePanePalette.management.grouped.ignoresSafeArea(.container) }
-            }
-    }
-}
-
 private struct WorkspacePanePaletteKey: EnvironmentKey {
     static var defaultValue: WorkspacePanePalette { .native }
 }
 
 extension EnvironmentValues {
-    var workspaceManagementSurfaceEnabled: Bool {
-        get { self[WorkspaceManagementSurfaceKey.self] }
-        set { self[WorkspaceManagementSurfaceKey.self] = newValue }
-    }
-
     var workspacePanePalette: WorkspacePanePalette {
         get { self[WorkspacePanePaletteKey.self] }
         set { self[WorkspacePanePaletteKey.self] = newValue }
@@ -66,10 +33,6 @@ extension EnvironmentValues {
 // Initial loads belong to the pane itself, not a scrollable row. Match
 // Wiki's loading treatment without changing inline operation indicators.
 extension View {
-    func workspaceManagementSurface() -> some View {
-        modifier(WorkspaceManagementSurfaceModifier())
-    }
-
     /// One canvas behind a page's controls and its scrolling content. Only
     /// the paint extends into the safe area; the native toolbar and picker
     /// keep their own material, sizing, and hit regions.

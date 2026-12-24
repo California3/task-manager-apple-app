@@ -216,10 +216,8 @@ struct WorkspacePluginPage: View {
         switch route.nativeDestination {
         case .notebook(let id):
             NotebookWorkspace(api: api, homeTarget: id.map { HomeNotebookTarget(noteID: $0, folderID: nil) }) { dismiss() }
-                .workspaceManagementSurface()
         case .sentinelProbe(let id):
             SentinelProbeWorkspace(api: api, probeID: id) { dismiss() }
-                .workspaceManagementSurface()
         case nil:
             PluginWebPage(route: route, api: api)
         }

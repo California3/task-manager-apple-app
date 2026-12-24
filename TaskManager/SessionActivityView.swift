@@ -37,7 +37,6 @@ struct SessionActivityView: View {
             section("Background tasks", background, empty: "No linked background tasks", status: { $0.status }) { item in
                 NavigationLink {
                     WorkDetail(summary: item, api: api, initialLogs: [], parentSession: conversation.id)
-                        .workspaceManagementSurface()
                 } label: { row(item.title, item.statusLabel) }
             }
             section("Native tasks", native, empty: "No native tasks", status: { $0.status }) { task in
