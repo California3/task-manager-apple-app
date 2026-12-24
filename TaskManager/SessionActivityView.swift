@@ -19,7 +19,13 @@ struct SessionActivityView: View {
             section("Subagents", workers, empty: "No recent subagents", status: { $0.status }) { worker in
                 Button { onOpenWorker(worker) } label: {
                     HStack {
-                        row(worker.displayTitle, worker.status)
+                        VStack(alignment: .leading, spacing: 3) {
+                            row(worker.displayTitle, worker.status)
+                            if worker.pendingQueueCount > 0 {
+                                Label("\(worker.pendingQueueCount) queued", systemImage: "tray.full")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
                         Spacer()
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                             .foregroundStyle(.tertiary)
@@ -168,6 +174,7 @@ struct MessageForkRoute: Identifiable, Hashable {
     let messageID: String
     let preview: String
     var existingWorker: SessionWorker? = nil
+    var returnsToActivity: Bool = true
     let id = UUID()
     var title: String { mode == .ask ? "Fork to Ask" : "Fork as subagent" }
 }
@@ -214,6 +221,10 @@ struct MessageForkView: View {
     private var turns: [ChatEvent] { history.turns }
     @FocusState private var composing: Bool
     @State private var confirmsInterruption = false
+    @State private var confirmsRelease = false
+    @State private var confirmsResend = false
+    @State private var uncertainPrompt: String?
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.workspacePanePalette) private var palette
     @State private var selectedTab = WorkerTab.chat
 
@@ -235,10 +246,11 @@ struct MessageForkView: View {
         _needsLocalExecutor = State(initialValue: route.existingWorker == nil && !(parent.subagentExecutorPref ?? "").isEmpty)
     }
 
-    private var readyToSend: Bool {
-        !posting && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        (worker == nil ? !needsLocalExecutor : worker?.acceptsFollowUp == true)
+    private var trimmedPrompt: String { prompt.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var canSubmit: Bool {
+        !posting && !trimmedPrompt.isEmpty && (worker == nil ? !needsLocalExecutor : worker?.acceptsFollowUp == true)
     }
+    private var readyToSend: Bool { canSubmit && uncertainPrompt != trimmedPrompt }
 
     var body: some View {
         Group {
@@ -274,20 +286,39 @@ struct MessageForkView: View {
         }
         .confirmationDialog("Terminate this subagent?", isPresented: $confirmsInterruption, titleVisibility: .visible) {
             Button("Terminate", role: .destructive) { Task { await manage(.interrupt) } }
+        } message: {
+            Text("This older server does not advertise the idle lifecycle. The current run will be interrupted.")
+        }
+        .confirmationDialog("Release this subagent?", isPresented: $confirmsRelease, titleVisibility: .visible) {
+            Button("Release", role: .destructive) { Task { await manage(.release) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The worker process closes and queued work will no longer run. You can still read the history but cannot continue this subagent. To stop only the current reply, use Interrupt.")
+        }
+        .confirmationDialog("Send the message again?", isPresented: $confirmsResend, titleVisibility: .visible) {
+            Button("Send Again") { Task { await sendPrompt(allowUncertain: true) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The previous delivery was not confirmed. Check the transcript and queue first. Sending again may duplicate that message.")
         }
         .confirmationDialog("Use Local for future subagents?", isPresented: $confirmsLocalExecutor, titleVisibility: .visible) {
             Button("Use Local") { Task { await selectLocalExecutor() } }
         } message: {
             Text("The server requires a local executor for message forks. This changes the session’s default for future subagents, not existing workers.")
         }
-        .task(id: worker?.id) {
-            guard let id = worker?.id else { return }
+        .task(id: ActiveWorkerPoll(id: worker?.id, scene: scenePhase)) {
+            guard scenePhase == .active, let id = worker?.id else { return }
             while !Task.isCancelled {
                 await refresh(workerID: id)
                 let isActive = worker.map { $0.canManageRunning || ["pending", "redirecting", "controlled"].contains($0.status) } ?? false
                 do { try await Task.sleep(for: .seconds(isActive ? 2 : 5)) } catch { return }
             }
         }
+    }
+
+    private struct ActiveWorkerPoll: Equatable {
+        let id: Int?
+        let scene: ScenePhase
     }
 
     private var forkSetup: some View {
@@ -325,7 +356,7 @@ struct MessageForkView: View {
     private func statusColor(_ status: String) -> Color {
         switch status {
         case "running", "pending", "redirecting", "controlled": .accentColor
-        case "done", "completed", "success": .green
+        case "done", "completed", "success", "idle": .green
         case "failed", "interrupted": .red
         case "waiting": .orange
         default: .secondary
@@ -402,6 +433,7 @@ struct MessageForkView: View {
             .padding(.vertical, 4)
             .background(tint.opacity(0.10), in: Capsule())
             .fixedSize(horizontal: true, vertical: false)
+            .accessibilityIdentifier("worker-status")
     }
 
     private func workerIdentity(_ worker: SessionWorker) -> some View {
@@ -420,6 +452,10 @@ struct MessageForkView: View {
                 Text(Duration.seconds(seconds), format: .units(allowed: [.hours, .minutes, .seconds], maximumUnitCount: 2))
             }
             if let cost = worker.costUsd { Text(cost, format: .currency(code: "USD").precision(.fractionLength(3))) }
+            if worker.pendingQueueCount > 0 {
+                Label("\(worker.pendingQueueCount)", systemImage: "tray.full")
+                    .accessibilityLabel("\(worker.pendingQueueCount) queued messages")
+            }
         }
         .font(.caption.monospacedDigit())
         .foregroundStyle(.secondary)
@@ -452,6 +488,9 @@ struct MessageForkView: View {
                 if let messageError { Text(messageError).font(.footnote).foregroundStyle(.red) }
             }
             workerControls(worker)
+            if worker.pendingQueueCount > 0 {
+                Section("Queued messages") { queuedMessages(worker, preview: false) }
+            }
             if let preview = worker.promptPreview, !preview.isEmpty {
                 Section("Prompt preview") { ChatMarkdown(source: preview).equatable() }
             }
@@ -467,20 +506,66 @@ struct MessageForkView: View {
     }
 
     @ViewBuilder private func workerControls(_ worker: SessionWorker) -> some View {
-        if worker.canManageRunning || worker.status == "controlled" {
+        if worker.canManageRunning || worker.status == "controlled" || worker.canRelease {
             Section("Worker controls") {
+                if worker.supportsLiveIntervention && (worker.canManageRunning || worker.status == "idle") {
+                    Button("Take over", systemImage: "hand.raised") { Task { await manage(.takeControl) } }
+                    Button("Redirect using draft", systemImage: "arrow.triangle.branch") { Task { await manage(.redirect) } }
+                        .disabled(trimmedPrompt.isEmpty)
+                }
                 if worker.canManageRunning {
-                    if worker.supportsLiveIntervention {
-                        Button("Take over", systemImage: "hand.raised") { Task { await manage(.takeControl) } }
-                        Button("Redirect using draft", systemImage: "arrow.triangle.branch") { Task { await manage(.redirect) } }
-                            .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if worker.supportsPersistentLifecycle {
+                        Button("Interrupt", systemImage: "stop.circle") { Task { await manage(.interrupt) } }
+                            .accessibilityIdentifier("worker-interrupt")
+                    } else {
+                        Button("Terminate", systemImage: "stop.circle", role: .destructive) { confirmsInterruption = true }
+                            .accessibilityIdentifier("worker-legacy-terminate")
                     }
-                    Button("Terminate", systemImage: "stop.circle", role: .destructive) { confirmsInterruption = true }
-                } else {
+                }
+                if worker.status == "controlled" {
                     Button("Return control", systemImage: "arrow.uturn.backward") { Task { await manage(.returnControl) } }
+                }
+                if worker.canRelease {
+                    Button("Release", systemImage: "trash", role: .destructive) { confirmsRelease = true }
+                        .accessibilityIdentifier("worker-release")
+                    Text("Release closes this worker but keeps its conversation history.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .disabled(posting)
+        }
+    }
+
+    @ViewBuilder private func queuedMessages(_ worker: SessionWorker, preview: Bool) -> some View {
+        let items = preview ? Array(worker.queueItems.prefix(2)) : worker.queueItems
+        ForEach(items) { message in
+            HStack(spacing: 8) {
+                Text(message.text?.isEmpty == false ? message.text! : "Queued message")
+                    .font(.subheadline).lineLimit(preview ? 1 : 4)
+                Spacer(minLength: 4)
+                Button {
+                    Task { await cancelQueuedMessage(message.n) }
+                } label: {
+                    Image(systemName: "xmark.circle.fill").font(.body)
+                        .foregroundStyle(.secondary).frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .disabled(posting)
+                .accessibilityLabel("Cancel queued message")
+                .accessibilityIdentifier("worker-queue-cancel-" + String(message.n))
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("worker-queue-row-" + String(message.n))
+        }
+        if worker.pendingQueueCount > items.count {
+            if preview {
+                Button("View all queued messages", systemImage: "list.bullet") { selectedTab = .info }
+                    .font(.caption).buttonStyle(.plain)
+                    .accessibilityIdentifier("worker-queue-more")
+            } else {
+                Text("Some queued messages are not available in the server snapshot.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -583,17 +668,37 @@ struct MessageForkView: View {
 
     @ViewBuilder private func workerComposer(_ worker: SessionWorker) -> some View {
         let canRedirect = worker.supportsLiveIntervention && worker.canManageRunning
-        if worker.acceptsFollowUp || canRedirect || messageError != nil {
+        if worker.acceptsFollowUp || canRedirect || messageError != nil || worker.pendingQueueCount > 0 || worker.status == "released" {
             VStack(alignment: .leading, spacing: 6) {
                 if let messageError {
                     WorkspaceStatusNotice(messageError, icon: "exclamationmark.circle")
+                }
+                if worker.status == "released" {
+                    Label("Released · History only", systemImage: "archivebox")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .accessibilityIdentifier("worker-released")
+                }
+                if worker.pendingQueueCount > 0 {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("\(worker.pendingQueueCount) queued · Sends in order", systemImage: "tray.full")
+                            .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("worker-queue-count")
+                        queuedMessages(worker, preview: true)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
+                if uncertainPrompt == trimmedPrompt, canSubmit {
+                    Button("Review before resending", systemImage: "exclamationmark.circle") { confirmsResend = true }
+                        .font(.caption).accessibilityIdentifier("worker-review-resend")
                 }
                 if worker.acceptsFollowUp || canRedirect {
                     VStack(alignment: .leading, spacing: 2) {
                         ComposerTextView(text: $prompt, selection: $workerSelection,
                                          focused: $workerEditorFocused, composing: $workerEditorComposing,
                                          replacement: workerReplacement, confirmedSend: nil, choices: false,
-                                         accessibilityTitle: worker.acceptsFollowUp ? "Message this subagent" : "Draft a redirect",
+                                         accessibilityTitle: worker.queuesFollowUp ? "Queue a message" : worker.acceptsFollowUp ? "Message this subagent" : "Draft a redirect",
                                          accessibilityID: "message-fork-prompt",
                                          hardwareSubmit: {
                                              guard readyToSend, !workerEditorComposing else { return }
@@ -601,7 +706,7 @@ struct MessageForkView: View {
                                          }, handle: { _ in })
                             .overlay(alignment: .topLeading) {
                                 if prompt.isEmpty {
-                                    Text(worker.acceptsFollowUp ? "Message this subagent…" : "Draft a redirect…")
+                                    Text(worker.queuesFollowUp ? "Queue a message…" : worker.acceptsFollowUp ? "Message this subagent…" : "Draft a redirect…")
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .padding(.top, 10)
@@ -611,7 +716,13 @@ struct MessageForkView: View {
                             }
                             .padding(.horizontal, 12)
                         HStack(spacing: 1) {
-                            if !worker.acceptsFollowUp && canRedirect {
+                            if worker.queuesFollowUp {
+                                Text("Sends after this reply")
+                                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 8)
+                            } else if worker.status == "controlled" {
+                                Text("May interrupt this reply")
+                                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 8)
+                            } else if !worker.acceptsFollowUp && canRedirect {
                                 Text("Use Info → Redirect using draft")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -634,7 +745,7 @@ struct MessageForkView: View {
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                .accessibilityLabel("Send follow-up")
+                                .accessibilityLabel(worker.queuesFollowUp ? "Queue follow-up" : "Send follow-up")
                                 .accessibilityIdentifier("message-fork-send")
                                 .disabled(!readyToSend || workerEditorComposing)
                             }
@@ -703,10 +814,13 @@ struct MessageForkView: View {
             .accessibilityIdentifier("message-fork-prompt")
         if posting { ProgressView() }
         if let messageError { Text(messageError).font(.footnote).foregroundStyle(.red) }
+        if uncertainPrompt == trimmedPrompt, canSubmit {
+            Button("Review before resending") { confirmsResend = true }
+        }
     }
 
-    @MainActor private func sendPrompt() async {
-        guard readyToSend else { return }
+    @MainActor private func sendPrompt(allowUncertain: Bool = false) async {
+        guard canSubmit, allowUncertain || readyToSend else { return }
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         mutation = UUID()
         posting = true
@@ -718,10 +832,12 @@ struct MessageForkView: View {
             if let worker {
                 let body = route.mode == .ask ? ComposerMode.ask.encode(text) : text
                 self.worker = try await api.sendToMessageFork(body, in: parent.id, workerID: worker.id)
+                onSpawn()
             } else {
                 worker = try await api.spawnMessageFork(parent.id, through: route.messageID, prompt: text, ask: route.mode == .ask)
                 onSpawn()
             }
+            uncertainPrompt = nil
             if prompt.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                 prompt = ""
                 workerSelection = NSRange(location: 0, length: 0)
@@ -731,7 +847,14 @@ struct MessageForkView: View {
         } catch TaskManagerAPI.Failure.messageForkRequiresLocalExecutor {
             needsLocalExecutor = true
             messageError = TaskManagerAPI.Failure.messageForkRequiresLocalExecutor.localizedDescription
-        } catch { messageError = error.localizedDescription }
+        } catch TaskManagerAPI.Failure.messageForkRejected(let reason) {
+            messageError = reason
+        } catch {
+            if TaskManagerAPI.sendResultIsUncertain(error) {
+                uncertainPrompt = text
+                messageError = "Delivery is uncertain. Check the transcript and queue before resending; the draft has been kept."
+            } else { messageError = error.localizedDescription }
+        }
     }
 
     @MainActor private func selectLocalExecutor() async {
@@ -749,13 +872,16 @@ struct MessageForkView: View {
         guard !posting, let worker else { return }
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if action == .redirect && text.isEmpty { return }
+        if action == .release && !worker.canRelease { return }
+        if action == .interrupt && !worker.canManageRunning { return }
         mutation = UUID()
         posting = true
         messageError = nil
         defer { posting = false }
         do {
             self.worker = try await api.manageWorker(action, in: parent.id, workerID: worker.id,
-                                                     text: action == .redirect ? text : nil)
+                                                     text: action == .redirect ? text : nil,
+                                                     persistentLifecycle: worker.supportsPersistentLifecycle)
             if action == .redirect && prompt.trimmingCharacters(in: .whitespacesAndNewlines) == text {
                 prompt = ""
                 workerSelection = NSRange(location: 0, length: 0)
@@ -763,6 +889,20 @@ struct MessageForkView: View {
             }
             onSpawn()
         } catch { messageError = error.localizedDescription }
+    }
+
+    @MainActor private func cancelQueuedMessage(_ number: Int) async {
+        guard !posting, let worker, worker.status != "released", worker.queueItems.contains(where: { $0.n == number }) else { return }
+        mutation = UUID()
+        posting = true
+        messageError = nil
+        defer { posting = false }
+        do {
+            self.worker = try await api.cancelWorkerQueuedMessage(in: parent.id, workerID: worker.id, number: number)
+            onSpawn()
+        } catch {
+            messageError = "Could not confirm cancellation. Refresh the queue before trying again. " + error.localizedDescription
+        }
     }
 
     private func localTranscriptSID(for worker: SessionWorker?) -> String? {
@@ -805,7 +945,7 @@ struct MessageForkView: View {
         defer { fetchingLatest = false }
         let revision = mutation
         do {
-            let latest = try await api.subagents(parent.id).first(where: { $0.id == workerID })
+            let latest = try await api.subagents(parent.id, limit: route.returnsToActivity ? 80 : 200).first(where: { $0.id == workerID })
             try Task.checkCancellation()
             guard !posting, mutation == revision, worker?.id == workerID else { return }
             if let latest { worker = latest }

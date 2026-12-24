@@ -1180,6 +1180,152 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeParitySentinelSummaryIsReachable() throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000125003"
+        let app = try openPluginTestWorkspace(fixture: fixture)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let plugins = app.buttons["more-module-plugins"]
+        if !plugins.isHittable { app.swipeUp() }
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
+        let launcher = app.descendants(matching: .any)["plugin-launch-sentinel-probe"].firstMatch
+        XCTAssertTrue(launcher.waitForExistence(timeout: 12)); launcher.tap()
+        let count = app.descendants(matching: .any)["sentinel-probe-count"].firstMatch
+        let filter = app.buttons["Filter Probes"].firstMatch
+        XCTAssertTrue(count.waitForExistence(timeout: 12), app.debugDescription)
+        waitUntil("The summary and its filter have visible on-screen geometry") {
+            let frame = count.frame
+            return count.exists && count.label == "12" && !frame.isEmpty
+                && app.windows.firstMatch.frame.contains(frame) && filter.exists
+                && !filter.frame.isEmpty && app.windows.firstMatch.frame.contains(filter.frame)
+        }
+        capture("Sentinel summary unobscured below navigation toolbar")
+        // The narrow iOS presentation reports nested SwiftUI Menu AX
+        // elements non-hittable despite their visible on-screen frames.
+        // Exercise the actual touch and require the status menu to open.
+        let window = app.windows.firstMatch
+        let center = CGVector(dx: filter.frame.midX - window.frame.minX,
+                              dy: filter.frame.midY - window.frame.minY)
+        window.coordinate(withNormalizedOffset: .zero).withOffset(center).tap()
+        let refresh = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Refresh")).firstMatch
+        XCTAssertTrue(refresh.waitForExistence(timeout: 8), "Tapping the visible filter must open the native menu.")
+    }
+
+    @MainActor
+    func testNativeParityNotebookRemoteSyncPreservesDraft() async throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000125002"
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad, fixture: fixture, needsLive: false)
+        let menu = app.buttons["Conversation actions"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 8)); menu.tap()
+        app.buttons["chat-session-note"].tap()
+        let edit = app.buttons["notebook-edit-note"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        let scheme = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
+        let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] ?? "18443"
+        let base = "\(scheme)://127.0.0.1:\(port)/test-\(try XCTUnwrap(UUID(uuidString: fixture)).uuidString)/api/"
+        func remoteUpdate(_ content: String) async throws {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: base + "fixture-notebook-remote-update")))
+            request.httpMethod = "POST"
+            request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(["content":content])
+            let (_, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        }
+        func status() async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: base + "fixture-notebook-status")))
+            request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        var connected = false
+        for _ in 0..<16 {
+            if try await status()["listeners"] as? Int ?? 0 > 0 { connected = true; break }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        XCTAssertTrue(connected,"Opening the native notebook establishes an SSE listener.")
+        try await remoteUpdate("# Clean remote update")
+        XCTAssertTrue(app.staticTexts["Clean remote update"].waitForExistence(timeout: 10))
+        edit.tap()
+        let title = app.textFields["notebook-editor-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8)); title.tap(); title.typeText(" Local")
+        try await remoteUpdate("# Remote revision during editing")
+        let banner = app.descendants(matching: .any)["notebook-remote-change-banner"].firstMatch
+        XCTAssertTrue(banner.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(title.value as? String,"Fixture Session Note Local")
+        capture("Notebook reports remote update without overwriting draft")
+        let save = app.buttons["notebook-editor-save"]
+        XCTAssertTrue(save.isEnabled); save.tap()
+        XCTAssertTrue(app.staticTexts["Fixture Session Note Local"].waitForExistence(timeout: 10))
+        let persisted = try await status()["note"] as? [String:Any]
+        XCTAssertEqual(persisted?["content"] as? String,"# Remote revision during editing")
+        XCTAssertEqual(persisted?["title"] as? String,"Fixture Session Note Local")
+    }
+
+    @MainActor
+    func testNativeParityPersistentWorkerLifecycle() throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000125001"
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad, fixture: fixture, needsLive: false)
+        let button = app.buttons["composer-workers"]
+        XCTAssertTrue(button.waitForExistence(timeout: 10)); button.tap()
+        let worker = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Persistent fixture worker")).firstMatch
+        XCTAssertTrue(worker.waitForExistence(timeout: 10)); worker.tap()
+        let prompt = app.descendants(matching: .any).matching(identifier: "message-fork-prompt").firstMatch
+        let send = app.buttons["message-fork-send"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 10))
+        prompt.tap(); prompt.typeText("Continue idle")
+        XCTAssertTrue(send.waitForExistence(timeout: 8)); XCTAssertTrue(send.isEnabled); send.tap()
+        waitUntil("Idle worker can continue; running worker can queue another message") { app.staticTexts["First continued fixture response"].exists }
+        prompt.tap(); prompt.typeText("Queue this turn")
+        // A simulator software keyboard can arrive after typeText returns
+        // and cover the old send-button frame. Dismiss it deliberately,
+        // then wait for a stable resting layout before testing one tap.
+        let history = app.scrollViews["worker-chat-history"]
+        let keyboard = app.keyboards.firstMatch
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            let hide = keyboard.buttons["Hide keyboard"]
+            if hide.waitForExistence(timeout: 6) { hide.tap() }
+            else { history.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.45)).tap() }
+        } else {
+            history.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.45)).tap()
+        }
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
+        var restingFrame = CGRect.null
+        var stableSince = Date.now
+        waitUntil("Queue button has a stable, exposed hit target") {
+            let frame = send.frame
+            if frame != restingFrame || keyboard.exists || !send.isEnabled || !send.isHittable {
+                restingFrame = frame
+                stableSince = .now
+                return false
+            }
+            return Date.now.timeIntervalSince(stableSince) >= 0.7
+        }
+        send.tap()
+        let cancel = app.buttons["worker-queue-cancel-1"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10)); capture("Running subagent with queued follow-up")
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 10))
+        let info = app.segmentedControls["worker-workspace-tabs"].buttons["Info"]
+        XCTAssertTrue(info.waitForExistence(timeout: 8)); info.tap()
+        let interrupt = app.buttons["worker-interrupt"]
+        XCTAssertTrue(interrupt.waitForExistence(timeout: 8)); interrupt.tap()
+        XCTAssertTrue(interrupt.waitForNonExistence(timeout: 10))
+        let release = app.buttons["worker-release"]
+        XCTAssertTrue(release.waitForExistence(timeout: 8)); capture("Idle worker with explicit Release")
+        release.tap()
+        // In a wide popover the original Release button is still in
+        // the AX hierarchy. Only tap the destructive confirmation action.
+        let confirm = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "Release", "worker-release")).firstMatch
+        waitUntil("Release confirmation action is visible") { confirm.exists && confirm.isHittable }
+        confirm.tap()
+        let chat = app.segmentedControls["worker-workspace-tabs"].buttons["Chat"]
+        XCTAssertTrue(chat.waitForExistence(timeout: 8)); chat.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["worker-released"].firstMatch.waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testSentinelProbeLaunchAndNativeHistory() throws {
         let wide = UIDevice.current.userInterfaceIdiom == .pad
         let fixture = String(UUID().uuidString.dropLast(12)) + "000000000263"

@@ -2,6 +2,13 @@ import Foundation
 
 // The web client recognizes these envelopes as server events, not user prose.
 struct TaskTranscriptCard {
+    struct WorkerTurn {
+        let number: Int
+        let timestamp: Double?
+        let query: String
+        let reply: String
+    }
+
     let title: String
     let icon: String
     let taskID: String
@@ -13,12 +20,19 @@ struct TaskTranscriptCard {
 
     let metadata: [String]
     let detailInitiallyExpanded: Bool?
-    var hasDetails: Bool { !summary.isEmpty || !events.isEmpty || !output.isEmpty }
+    let workerID: Int?
+    let workerTurns: [WorkerTurn]
+    var hasDetails: Bool { !summary.isEmpty || !events.isEmpty || !output.isEmpty || !workerTurns.isEmpty }
+
+    static func isSubagentEnvelope(_ source: String) -> Bool {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("<subagent-result>") || trimmed.hasPrefix("<subagent-reminder>")
+    }
 
     // Only the exact server envelope names at the start of canonical user
     // turns are eligible. Fenced examples and unrecognized tags stay prose.
     private static let opener = try! NSRegularExpression(
-        pattern: #"^<(task-notification|bg-event|bg-task-result|task-done|bg-intervention|bg-task-progress|bg-review|subagent-result)((?:\s+[a-z_][a-z0-9_-]*="[^"]*")*)\s*>"#
+        pattern: #"^<(task-notification|bg-event|bg-task-result|task-done|bg-intervention|bg-task-progress|bg-review|subagent-result|subagent-reminder)((?:\s+[a-z_][a-z0-9_-]*="[^"]*")*)\s*>"#
     )
     private static let attributes = try! NSRegularExpression(pattern: #"([a-z0-9_-]+)="([^"]*)""#)
     private static let entities = try! NSRegularExpression(pattern: #"&(?:amp|lt|gt|quot|apos|#(?:[0-9]{1,7}|x[0-9a-fA-F]{1,6}));"#)
@@ -85,6 +99,8 @@ struct TaskTranscriptCard {
         var output = values("stdout-tail").first ?? value("result")
         var metadata: [String] = []
         var expanded: Bool?
+        var workerID: Int?
+        var workerTurns: [WorkerTurn] = []
         switch kind {
         case "bg-event":
             title = "Monitor event"
@@ -134,19 +150,73 @@ struct TaskTranscriptCard {
         case "subagent-result":
             guard ["id", "title", "worker-sid", "status", "summary", "error"].contains(where: { !value($0).isEmpty }) else { return nil }
             taskID = value("id")
+            workerID = Int(taskID).flatMap { $0 > 0 ? $0 : nil }
             status = status.isEmpty ? "done" : status
             title = "Subagent" + value("title").withLabel(" · ", separator: "")
-            icon = value("branched-from").isEmpty ? (status == "done" ? "checkmark.circle" : "person.2") : "arrow.triangle.branch"
+            icon = value("branched-from").isEmpty ? (["done", "idle"].contains(status) ? "checkmark.circle" : "person.2") : "arrow.triangle.branch"
             metadata = [value("cost_usd").withLabel("Cost USD"), value("duration_ms").withLabel("Duration ms"), value("worker-sid").withLabel("Worker")]
             output = value("error")
-            expanded = status != "done"
+            // Extract the raw block before decoding XML entities so escaped
+            // markup in the query/reply cannot be mistaken for a nested tag.
+            if let block = body.range(of: "<turns>"), let end = body.range(of: "</turns>", range: block.upperBound..<body.endIndex) {
+                let source = String(body[block.upperBound..<end.lowerBound])
+                let raw = source as NSString
+                let regex = try! NSRegularExpression(pattern: #"<turn\s+n="([0-9]+)"\s*>([\s\S]*?)</turn>"#)
+                let matches = regex.matches(in: source, range: NSRange(location: 0, length: raw.length))
+                let unmatched = NSMutableString(string: source)
+                for match in matches.reversed() { unmatched.deleteCharacters(in: match.range) }
+                if unmatched.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    for match in matches {
+                        guard let number = Int(raw.substring(with: match.range(at: 1))) else { continue }
+                        let inner = raw.substring(with: match.range(at: 2))
+                        guard inner.contains("<query>"), inner.contains("</query>"), inner.contains("<reply>"), inner.contains("</reply>") else { continue }
+                        let innerNS = inner as NSString
+                        func pick(_ tag: String) -> String {
+                            let innerRegex = try! NSRegularExpression(pattern: "<" + tag + #">([\s\S]*?)</"# + tag + ">")
+                            guard let m = innerRegex.firstMatch(in: inner, range: NSRange(location: 0, length: innerNS.length)) else { return "" }
+                            return decodeEntities(innerNS.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                        let ts = Double(pick("ts")).flatMap { $0.isFinite && $0 > 0 && $0 < 4_102_444_800 ? $0 : nil }
+                        workerTurns.append(.init(number: number, timestamp: ts, query: pick("query"), reply: pick("reply")))
+                    }
+                }
+                if workerTurns.count != matches.count || workerTurns.isEmpty {
+                    // Malformed/new turn schema: retain text rather than
+                    // silently dropping an unreadable result.
+                    workerTurns = []
+                    if !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        output = [output, decodeEntities(source)].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                    }
+                }
+                if !workerTurns.isEmpty {
+                    metadata.append("\(workerTurns.count) turns")
+                    if summary == workerTurns.last?.reply { summary = "" }
+                }
+            } else if let opening = body.range(of: "<turns>") {
+                // Preserve a partially emitted or malformed batch intact.
+                output = [output, decodeEntities(String(body[opening.lowerBound...]))].filter { !$0.isEmpty }.joined(separator: "\n\n")
+            }
+            expanded = !["done", "idle"].contains(status)
+        case "subagent-reminder":
+            taskID = value("id")
+            guard let id = Int(taskID), id > 0 else { return nil }
+            workerID = id
+            title = "Subagent idle" + value("title").withLabel(" · ", separator: "")
+            icon = "hourglass"
+            status = "idle"
+            let seconds = value("idle_secs")
+            metadata = [seconds.withLabel("Idle (s)"), value("queued_count").withLabel("Queued"), value("cost_usd").withLabel("Cost USD")]
+            summary = "This worker remains available for follow-up. Release it when you no longer need it."
+            output = ""
+            expanded = nil
         default: break
         }
-        guard expanded != nil || ![taskID, status, summary, output].allSatisfy(\.isEmpty) || !events.isEmpty else { return nil }
+        guard expanded != nil || ![taskID, status, summary, output].allSatisfy(\.isEmpty) || !events.isEmpty || !workerTurns.isEmpty else { return nil }
         return Self(title: title, icon: icon, taskID: taskID, status: status, summary: summary,
                     events: events, output: output,
                     trailingText: trailing.trimmingCharacters(in: .whitespacesAndNewlines),
-                    metadata: metadata.filter { !$0.isEmpty }, detailInitiallyExpanded: expanded)
+                    metadata: metadata.filter { !$0.isEmpty }, detailInitiallyExpanded: expanded,
+                    workerID: workerID, workerTurns: workerTurns)
     }
 }
 
@@ -181,7 +251,7 @@ struct GenericTranscriptCard {
     // existing presentation. Common XML field names remain legal inside trees.
     private static let excludedRoots: Set<String> = [
         "task-notification", "bg-event", "bg-task-result", "task-done",
-        "bg-intervention", "bg-task-progress", "bg-review", "subagent-result",
+        "bg-intervention", "bg-task-progress", "bg-review", "subagent-result", "subagent-reminder",
         "html", "head", "body", "div", "span", "p", "pre", "code", "a",
         "b", "i", "u", "s", "em", "strong", "small", "sup", "sub", "mark",
         "br", "hr", "img", "table", "thead", "tbody", "tr", "td", "th",

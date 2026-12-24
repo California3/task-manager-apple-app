@@ -984,10 +984,11 @@ struct TaskManagerAPI {
         return result.data?.commands ?? []
     }
 
-    func subagents(_ sid: String) async throws -> [SessionWorker] {
+    func subagents(_ sid: String, limit: Int = 80) async throws -> [SessionWorker] {
         struct Result: Decodable { let subagents: [SessionWorker] }
+        guard (1...200).contains(limit) else { throw Failure.invalidResponse }
         let result: Result = try await request(["api", "claudes", sid, "subagents"],
-                                               query: [.init(name: "include_done", value: "true"), .init(name: "limit", value: "80")])
+                                               query: [.init(name: "include_done", value: "true"), .init(name: "limit", value: String(limit))])
         return result.subagents.filter { $0.parentSid == sid }
     }
 
@@ -1084,6 +1085,48 @@ struct TaskManagerAPI {
 
     private var notebookRoot: [String] { ["plugins", "notebook", "api"] }
 
+    #if canImport(Darwin)
+    /// Use the established authenticated, scoped stream transport. Notebook
+    /// is direct-only; never attempt to turn SSE into a Bridge operation.
+    func notebookEventLines() async throws -> LiveLines {
+        guard await currentRouteMode() == "connected" else { throw Failure.invalidResponse }
+        if hasDeferredNormalRoute {
+            guard let resolved = await materializedNormalRoute() else { throw Failure.invalidResponse }
+            return try await resolved.notebookEventLines()
+        }
+        let cap = 32 * 1024
+        guard var request = makeRequest(notebookRoot + ["events"], query: [], body: nil, streaming: true)
+        else { throw Failure.invalidURL }
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.timeoutInterval = 60
+        #if canImport(Network)
+        if (baseURL.scheme == "http" || scopedProxy != nil), usesNativeTransport {
+            let exchange = try await PlainTextTransport.eventStream(request, maxLineBytes: cap, proxy: scopedProxy)
+            guard exchange.status == 200 else { throw Failure.http(exchange.status) }
+            guard exchange.headers["content-type"]?.split(separator: ";").first?.lowercased() == "text/event-stream"
+            else { throw Failure.invalidResponse }
+            return LiveLines(wrapping: exchange.stream)
+        }
+        #endif
+        let bytes = try await urlSessionLive(request)
+        var iterator = bytes.makeAsyncIterator()
+        return LiveLines(pull: {
+            var line = Data()
+            var received = false
+            while let byte = try await iterator.next() {
+                received = true
+                if byte == 10 { break }
+                guard line.count < cap else { throw Failure.invalidResponse }
+                line.append(byte)
+            }
+            guard received else { return nil }
+            if line.last == 13 { line.removeLast() }
+            return String(decoding: line, as: UTF8.self)
+        })
+    }
+    #endif
+
     func notebookEntries(query: String) async throws -> [NotebookEntry] {
         struct Reply: Decodable { let notes: [NotebookEntry] }
         let reply: Reply = try await request(notebookRoot + ["notes"], query: [.init(name: "q", value: query)])
@@ -1111,8 +1154,8 @@ struct TaskManagerAPI {
         return try await notebookNote(session.id)
     }
 
-    func updateNotebookNote(_ note: NotebookNote, title: String, content: String) async throws -> NotebookNote {
-        struct Edit: Encodable { let title: String; let content: String; let rev: Int; let base_content: String }
+    func updateNotebookNote(_ note: NotebookNote, title: String?, content: String) async throws -> NotebookNote {
+        struct Edit: Encodable { let title: String?; let content: String; let rev: Int; let base_content: String }
         guard let id = note.id, let rev = note.rev, let base = note.content else { throw Failure.invalidResponse }
         let edit = Edit(title: title, content: content, rev: rev, base_content: base)
         let saved: NotebookNote = try await request(notebookRoot + ["notes", id], method: "PUT", body: JSONEncoder().encode(edit))
@@ -1302,15 +1345,30 @@ struct TaskManagerAPI {
     }
 
     enum WorkerAction: String {
-        case interrupt, redirect, takeControl = "take-control", returnControl = "return"
+        case interrupt, release, redirect, takeControl = "take-control", returnControl = "return"
     }
 
-    func manageWorker(_ action: WorkerAction, in sid: String, workerID: Int, text: String? = nil) async throws -> SessionWorker {
-        let payload: [String: String] = text.map { ["text": $0] } ?? [:]
+    func manageWorker(_ action: WorkerAction, in sid: String, workerID: Int, text: String? = nil,
+                      persistentLifecycle: Bool = false) async throws -> SessionWorker {
+        // Release is never substituted with interrupt on older servers.
+        guard workerID > 0, action != .release || persistentLifecycle else { throw Failure.invalidResponse }
+        let payload: [String: String] = action == .release || action == .interrupt && persistentLifecycle
+            ? ["reason": "user"] : (text.map { ["text": $0] } ?? [:])
         let worker: SessionWorker = try await request(["api", "claudes", sid, "subagents", String(workerID), action.rawValue],
                                                       body: JSONEncoder().encode(payload))
         guard worker.parentSid == sid, worker.id == workerID else { throw Failure.invalidResponse }
         return worker
+    }
+
+    func cancelWorkerQueuedMessage(in sid: String, workerID: Int, number: Int) async throws -> SessionWorker {
+        struct Receipt: Decodable { let snapshot: SessionWorker }
+        guard workerID > 0, number >= 0 else { throw Failure.invalidResponse }
+        let receipt: Receipt = try await request(
+            ["api", "claudes", sid, "subagents", String(workerID), "queue", String(number), "cancel"],
+            body: JSONEncoder().encode([String: String]()))
+        let snapshot = receipt.snapshot
+        guard snapshot.parentSid == sid, snapshot.id == workerID else { throw Failure.invalidResponse }
+        return snapshot
     }
 
     func pins(_ sid: String) async throws -> [ChatPin] {
@@ -1524,7 +1582,7 @@ struct TaskManagerAPI {
             let displayed = event.role == "assistant" ? event.text : ChatArtifactReference.plainDisplay(event.text)
             let trimmed = displayed.trimmingCharacters(in: .whitespacesAndNewlines)
             if event.role != "assistant",
-               trimmed.range(of: #"^<(?:task-notification|bg-event|bg-task-result|task-done|bg-intervention|bg-task-progress|bg-review|subagent-result)(?=[\s>])"#, options: .regularExpression) != nil {
+               trimmed.range(of: #"^<(?:task-notification|bg-event|bg-task-result|task-done|bg-intervention|bg-task-progress|bg-review|subagent-result|subagent-reminder)(?=[\s>])"#, options: .regularExpression) != nil {
                 continue
             }
             let normalized = String(trimmed.prefix(600))

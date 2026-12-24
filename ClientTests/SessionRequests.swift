@@ -523,6 +523,37 @@ struct SessionRequests {
         _ = try await api.manageWorker(.returnControl, in: sid, workerID: 31)
         expect("POST", "/session-1/subagents/31/interrupt", body: [:], reply: worker)
         _ = try await api.manageWorker(.interrupt, in: sid, workerID: 31)
+        let workerDecoder = JSONDecoder(); workerDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        let legacyWorker = try workerDecoder.decode(SessionWorker.self, from: Data(worker.utf8))
+        try check(!legacyWorker.supportsPersistentLifecycle && !legacyWorker.acceptsFollowUp && !legacyWorker.canRelease, "legacy running worker does not advertise queue/release")
+        let modernRunning = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"running","queued_count":2,"queued":[{"n":7,"text":"First request"},{"n":9,"text":"Second request"}]}"#
+        let oneQueued = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"running","queued_count":1,"queued":[{"n":9,"text":"Second request"}]}"#
+        let idleWorker = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"idle","queued_count":0,"queued":[]}"#
+        let releasedWorker = #"{"id":31,"parent_sid":"session-1","worker_sid":"worker-31","status":"released","queued_count":0,"queued":[]}"#
+        expect("POST", "/session-1/subagents/31/send", body: ["text":"First request"], reply: modernRunning)
+        let queuedWorker = try await api.sendToMessageFork("First request", in: sid, workerID: 31)
+        try check(queuedWorker.queuesFollowUp && queuedWorker.acceptsFollowUp && queuedWorker.canRelease && queuedWorker.pendingQueueCount == 2, "modern running accepts queued messages")
+        try check(queuedWorker.queueItems.map(\.n) == [7, 9], "server queue order and original stable IDs")
+        expect("POST", "/session-1/subagents/31/queue/7/cancel", body: [:], reply: #"{"snapshot":\#(oneQueued)}"#)
+        let remaining = try await api.cancelWorkerQueuedMessage(in: sid, workerID: 31, number: 7)
+        try check(remaining.queueItems.map(\.n) == [9], "only named queue entry is cancelled")
+        expect("POST", "/session-1/subagents/31/interrupt", body: ["reason":"user"], reply: idleWorker)
+        let idle = try await api.manageWorker(.interrupt, in: sid, workerID: 31, persistentLifecycle: true)
+        try check(idle.acceptsFollowUp && idle.canRelease && !idle.canManageRunning, "soft interrupt retains idle conversation")
+        expect("POST", "/session-1/subagents/31/send", body: ["text":"Continue"], reply: oneQueued)
+        _ = try await api.sendToMessageFork("Continue", in: sid, workerID: 31)
+        expect("POST", "/session-1/subagents/31/release", body: ["reason":"user"], reply: releasedWorker)
+        let released = try await api.manageWorker(.release, in: sid, workerID: 31, persistentLifecycle: true)
+        try check(!released.acceptsFollowUp && !released.canRelease && released.workerSid == "worker-31", "released worker is history-only")
+        do {
+            _ = try await api.manageWorker(.release, in: sid, workerID: 31)
+            try check(false, "legacy release request unexpectedly sent")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
+        expect("POST", "/session-1/subagents/31/queue/7/cancel", body: [:], reply: #"{"snapshot":{"id":31,"parent_sid":"other","status":"idle"}}"#)
+        do {
+            _ = try await api.cancelWorkerQueuedMessage(in: sid, workerID: 31, number: 7)
+            try check(false, "foreign queue response unexpectedly accepted")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
         expect("POST", "/session-1/kill", query: ["sig":"TERM"], reply: #"{"killed":true,"signal":"SIGTERM"}"#)
         try await api.stopSession(sid)
         expect("DELETE", "/session-1", status: 204, reply: "")

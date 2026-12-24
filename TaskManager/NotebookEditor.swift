@@ -6,15 +6,27 @@ import UniformTypeIdentifiers
 struct NotebookEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workspacePanePalette) private var palette
+    @Environment(\.scenePhase) private var phase
+    @FocusState private var titleFocused: Bool
     let api: TaskManagerAPI
     let name: String
-    let initialTitle: String
-    let initialContent: String
+    let wasNewNote: Bool
     let folder: String?
+    let sync: NotebookLiveSync
     let onSaved: (TaskManagerAPI.NotebookNote) throws -> Void
     @State private var note: TaskManagerAPI.NotebookNote?
     @State private var title: String
     @State private var content: String
+    @State private var syncedTitle: String
+    @State private var syncedContent: String
+    @State private var latestRemote: TaskManagerAPI.NotebookNote?
+    @State private var remoteDeleted = false
+    @State private var mergeConflict = false
+    @State private var showsLatest = false
+    @State private var acceptsLatest = false
+    @State private var wantsLatestAfterDismiss = false
+    @State private var readingRemote = false
+    @State private var remoteReadID = UUID()
     @State private var controller = NotebookTextController()
     @State private var mode = Mode.markdown
     @State private var saving = false
@@ -34,16 +46,32 @@ struct NotebookEditor: View {
     }
 
     init(api: TaskManagerAPI, note: TaskManagerAPI.NotebookNote?, folder: String?, name: String,
+         sync: NotebookLiveSync,
          onSaved: @escaping (TaskManagerAPI.NotebookNote) throws -> Void) {
         self.api = api; self.name = name; self.folder = folder; self.onSaved = onSaved
-        initialTitle = note?.title ?? ""; initialContent = note?.content ?? ""
+        self.sync = sync; self.wasNewNote = note == nil
         _note = State(initialValue: note)
         _title = State(initialValue: note?.title ?? "")
         _content = State(initialValue: note?.content ?? "")
+        _syncedTitle = State(initialValue: note?.title ?? "")
+        _syncedContent = State(initialValue: note?.content ?? "")
     }
 
-    private var dirty: Bool { title != initialTitle || content != initialContent || !pending.isEmpty }
+    private var dirty: Bool { title != syncedTitle || content != syncedContent || !pending.isEmpty }
     private var busy: Bool { saving || importing }
+    private var composing: Bool { titleFocused || controller.view?.markedTextRange != nil }
+    private var canSave: Bool { !busy && dirty && !remoteDeleted && sync.status != .directRequired }
+    private struct RemoteReadTrigger: Equatable {
+        let id: String?
+        let revision: NotebookRefreshStamp?
+        let busy: Bool
+        let titleFocused: Bool
+        let phase: ScenePhase
+    }
+    private var remoteReadTrigger: RemoteReadTrigger {
+        .init(id: note?.id, revision: note?.id.map { sync.revision(for: $0) },
+              busy: busy, titleFocused: titleFocused, phase: phase)
+    }
     var body: some View {
         NavigationStack {
             GeometryReader { geo in
@@ -52,6 +80,7 @@ struct NotebookEditor: View {
                     titleRow
                     modeSelector(wide: wide)
                     if mode != .preview || (mode == .split && wide) { formatBar }
+                    remoteNotice
                     if let error {
                         Label(error, systemImage: "exclamationmark.circle")
                             .font(.footnote).foregroundStyle(.red).padding(12)
@@ -90,7 +119,7 @@ struct NotebookEditor: View {
                         }.disabled(pending.contains { content.contains($0.reference) })
                         Button("Copy Markdown", systemImage: "document.on.document") { UIPasteboard.general.string = content }
                     } label: { Label("Document actions", systemImage: "ellipsis.circle") }
-                    Button("Save") { runSave() }.disabled(busy || !dirty)
+                    Button("Save") { runSave() }.disabled(!canSave)
                         .keyboardShortcut("s", modifiers: .command)
                         .accessibilityIdentifier("notebook-editor-save")
                 }
@@ -99,9 +128,30 @@ struct NotebookEditor: View {
                 Button("Keep Editing", role: .cancel) {}
                 Button("Discard", role: .destructive) { dismiss() }
             } message: {
-                Text(note != nil && initialTitle.isEmpty && initialContent.isEmpty ?
+                Text(wasNewNote && note != nil ?
                      "A draft may already exist on the server if attachment saving started." :
                      "Changes that have not been saved will be lost.")
+            }
+            .task(id: phase) {
+                if phase == .active { await sync.observe(api: api) }
+            }
+            .task(id: remoteReadTrigger) {
+                guard phase == .active, !busy else { return }
+                await reconcileRemote()
+            }
+            .fullScreenCover(isPresented: $showsLatest, onDismiss: {
+                guard wantsLatestAfterDismiss else { return }
+                wantsLatestAfterDismiss = false
+                if dirty || composing { acceptsLatest = true }
+                else if let latestRemote { adopt(latestRemote, discardDraft: true) }
+            }) { latestPreview }
+            .alert("Replace your draft with the latest version?", isPresented: $acceptsLatest) {
+                Button("Keep Draft", role: .cancel) {}
+                Button("Load Latest", role: .destructive) {
+                    if let latestRemote { adopt(latestRemote, discardDraft: true); showsLatest = false }
+                }
+            } message: {
+                Text("This discards your unsaved title, Markdown and staged attachments. No changes are sent to the server.")
             }
             .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
                 if case .success(let urls) = result { Task { await importFiles(urls) } }
@@ -125,6 +175,7 @@ struct NotebookEditor: View {
 
     private var titleRow: some View {
         TextField("Title", text: $title)
+            .focused($titleFocused)
             .font(.title2.bold())
             .padding(.horizontal, 20).padding(.vertical, 12)
             .disabled(busy).accessibilityIdentifier("notebook-editor-title")
@@ -157,7 +208,8 @@ struct NotebookEditor: View {
             if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ContentUnavailableView("Nothing to preview", systemImage: "doc.richtext")
             } else {
-                NotebookMarkdownPreview(source: content, api: api, noteID: note?.id, pending: pending)
+                NotebookMarkdownPreview(source: content, api: api, noteID: note?.id, pending: pending,
+                                        assetRevision: note?.id.map { sync.assetRevision(for: $0) })
                     .padding(20).frame(maxWidth: 760, alignment: .leading)
             }
         }
@@ -271,12 +323,12 @@ struct NotebookEditor: View {
     }
 
     private func runSave() {
-        guard !busy, dirty else { return }
+        guard canSave, controller.view?.markedTextRange == nil else { return }
         Task { await persist() }
     }
 
     @MainActor private func persist() async {
-        guard !busy, dirty else { return }
+        guard canSave, controller.view?.markedTextRange == nil else { return }
         saving = true; error = nil; defer { saving = false }
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = clean.isEmpty ? "Untitled" : clean
@@ -291,9 +343,21 @@ struct NotebookEditor: View {
             if note == nil {
                 let created = try await api.newNotebookNote(title: finalTitle, content: "", folder: folder)
                 note = created
+                // This receipt establishes the intentionally empty body.
+                syncedTitle = created.title ?? finalTitle
+                syncedContent = created.content ?? ""
             }
             guard let baseline = note, let id = baseline.id else { throw TaskManagerAPI.Failure.invalidResponse }
-            if baseline.rev == nil || baseline.content == nil { note = try await api.notebookNote(id) }
+            if baseline.rev == nil || baseline.content == nil {
+                // Missing a confirmed base revision is not permission to
+                // silently treat a different remote body as our baseline.
+                let fresh = try await api.notebookNote(id)
+                guard fresh.rev != nil, fresh.content == syncedContent,
+                      fresh.title == syncedTitle else {
+                    latestRemote = fresh; mergeConflict = true; return
+                }
+                note = fresh
+            }
             guard let baseline = note else { throw TaskManagerAPI.Failure.invalidResponse }
             for item in pending {
                 let asset = try await api.uploadNotebookAsset(item.bytes, filename: item.name, mime: item.mime, in: id)
@@ -303,11 +367,158 @@ struct NotebookEditor: View {
                 pending.removeAll { $0.id == item.id }
             }
             guard !content.contains("notebook-draft://") else { throw TaskManagerAPI.Failure.invalidResponse }
-            let saved = try await api.updateNotebookNote(baseline, title: finalTitle, content: content)
+            let titleEdit = NotebookDraftPolicy.titleForSave(title, baseline: syncedTitle)
+            // The exact last-confirmed revision and base body travel with
+            // the edit. Never rebase a rejected draft blindly to force a PUT.
+            let saved = try await api.updateNotebookNote(baseline, title: titleEdit, content: content)
             try onSaved(saved)
         } catch TaskManagerAPI.Failure.http(409) {
-            error = "Updated on another device. Your draft is preserved; copy your changes before reopening the latest version."
+            mergeConflict = true
+            error = nil
+        } catch TaskManagerAPI.Failure.http(404) {
+            error = "Couldn’t save. Checking whether the note still exists; your draft is preserved."
         } catch { self.error = error.localizedDescription }
+    }
+
+    @ViewBuilder private var remoteNotice: some View {
+        if remoteDeleted {
+            VStack(alignment: .leading, spacing: 5) {
+                Label("Deleted elsewhere", systemImage: "exclamationmark.triangle")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.orange)
+                    .accessibilityIdentifier("notebook-remote-deleted-banner")
+                Text("Your draft is still here. Saving to the deleted note is disabled. Copy or export Markdown before closing.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("Copy Draft") { UIPasteboard.general.string = content }
+                    if latestRemote != nil {
+                        Button("View Latest") { showsLatest = true }
+                            .accessibilityIdentifier("notebook-remote-latest")
+                    } else {
+                        Button("Check Again") { Task { await reconcileRemote() } }
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .disabled(busy || readingRemote)
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.10))
+        } else if latestRemote != nil || mergeConflict {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(mergeConflict ? "Couldn’t merge automatically" : "Updated elsewhere",
+                      systemImage: "arrow.triangle.2.circlepath")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.orange)
+                    .accessibilityIdentifier("notebook-remote-change-banner")
+                Text(mergeConflict
+                     ? "Your draft is unchanged. Review the latest version before deciding what to keep."
+                     : "Your draft is unchanged. Save requests a server merge; your edited title, if any, takes precedence.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    if latestRemote != nil {
+                        Button("View Latest") { showsLatest = true }
+                            .accessibilityIdentifier("notebook-remote-latest")
+                    } else {
+                        Button("Check Latest") { Task { await reconcileRemote() } }
+                    }
+                    Button("Copy Draft") { UIPasteboard.general.string = content }
+                }
+                .font(.caption.weight(.semibold))
+                .disabled(busy || readingRemote)
+            }
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.orange.opacity(0.10))
+        }
+        if sync.status == .retrying || sync.status == .directRequired {
+            Label(sync.status == .directRequired ? "Notebook sync requires the normal server connection." : "Live sync interrupted. Retrying…",
+                  systemImage: "icloud.slash")
+                .font(.caption).foregroundStyle(.secondary)
+                .padding(.horizontal, 12).padding(.vertical, 5)
+                .accessibilityIdentifier("notebook-live-sync-status")
+        }
+    }
+
+    private var latestPreview: some View {
+        NavigationStack {
+            if let latestRemote {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        Text(latestRemote.title ?? "Untitled")
+                            .font(.largeTitle.bold()).textSelection(.enabled)
+                        NotebookMarkdownPreview(source: latestRemote.content ?? "", api: api, noteID: latestRemote.id)
+                    }
+                    .padding(24).frame(maxWidth: 760, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .workspacePaneCanvas(palette.detail)
+                .navigationTitle("Latest Version").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done") { showsLatest = false }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("Load Latest") {
+                            wantsLatestAfterDismiss = true
+                            showsLatest = false
+                        }
+                    }
+                }
+            } else {
+                ContentUnavailableView("Latest version unavailable", systemImage: "doc")
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { showsLatest = false } } }
+            }
+        }
+    }
+
+    @MainActor private func adopt(_ remote: TaskManagerAPI.NotebookNote, discardDraft: Bool = false) {
+        if discardDraft { pending.removeAll() }
+        syncedTitle = remote.title ?? ""
+        syncedContent = remote.content ?? ""
+        title = syncedTitle
+        content = syncedContent
+        note = remote
+        latestRemote = nil
+        remoteDeleted = false
+        mergeConflict = false
+        error = nil
+    }
+
+    @MainActor private func reconcileRemote() async {
+        guard !busy, sync.status != .directRequired, let baseline = note, let id = baseline.id else { return }
+        let request = UUID()
+        remoteReadID = request
+        readingRemote = true
+        defer { if remoteReadID == request { readingRemote = false } }
+        do {
+            let fresh = try await api.notebookNote(id)
+            guard !Task.isCancelled, remoteReadID == request, !busy, note?.id == id,
+                  note?.rev == baseline.rev else { return }
+            // A deleted session-note ID may later be re-created. It is a
+            // different baseline; never silently merge a draft into it.
+            if remoteDeleted { latestRemote = fresh; return }
+            let disposition = NotebookDraftPolicy.disposition(
+                baseRevision: baseline.rev, baseTitle: syncedTitle, baseContent: syncedContent,
+                remoteRevision: fresh.rev, remoteTitle: fresh.title ?? "", remoteContent: fresh.content ?? "",
+                dirtyOrComposing: dirty || composing || mergeConflict || showsLatest)
+            switch disposition {
+            case .stale: break
+            case .metadataOnly:
+                // Move and asset events need no body replacement and must not
+                // alter the edit base or overwrite the editor's current input.
+                note = fresh
+            case .adopt: adopt(fresh)
+            case .preserveDraft:
+                latestRemote = fresh
+            }
+        } catch TaskManagerAPI.Failure.http(404) {
+            guard !Task.isCancelled, remoteReadID == request, !busy, note?.id == id else { return }
+            // Keep the editor mounted, even after deletion. Copy/export and
+            // existing local input remain available until the user closes it.
+            remoteDeleted = true; latestRemote = nil; mergeConflict = false; error = nil
+        } catch {
+            // A failed read is not a delete or a change. Keep the last note/
+            // original revision and wait for the next live reconciliation.
+        }
     }
 }
 

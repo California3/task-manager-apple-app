@@ -10,6 +10,9 @@ struct NotebookWorkspace: View {
     let close: () -> Void
     @Environment(\.workspacePanePalette) private var palette
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var phase
+    @State private var sync = NotebookLiveSync()
+    @State private var activeListRequest = UUID()
     @State private var folders: [TaskManagerAPI.NotebookFolder] = []
     @State private var entries: [TaskManagerAPI.NotebookEntry] = []
     @State private var folder: FolderScope? = .all
@@ -122,6 +125,12 @@ struct NotebookWorkspace: View {
             .workspacePaneCanvas(libraryCanvas)
         } content: {
             List {
+                if hasLoadedIndex, let message = syncMessage {
+                    Label(message, systemImage: "icloud.slash")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("notebook-live-sync-status")
+                        .workspaceSplitDirectoryRow()
+                }
                 if let error, hasLoadedIndex {
                     Label(error, systemImage: "exclamationmark.circle")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -196,7 +205,7 @@ struct NotebookWorkspace: View {
             NavigationStack {
                 if let selected {
                     NotebookDetail(api: api, id: selected, session: session?.id == selected ? session : nil,
-                                   folders: folders, onChange: { listRevision = UUID() },
+                                   folders: folders, sync: sync, onChange: { listRevision = UUID() },
                                    onDelete: { self.selected = nil; listRevision = UUID(); compactColumn = .content })
                     .id(selected)
                 } else {
@@ -221,9 +230,15 @@ struct NotebookWorkspace: View {
         // mobile keyboard’s safe area; Mac uses a native inline search field.
         .modifier(WorkspaceSearchHost())
         .modifier(IndependentWorkspaceLinkRouter(api: api, close: close))
-        .task(id: Query(text: query, revision: listRevision)) {
+        .task(id: phase) {
+            if phase == .active { await sync.observe(api: api) }
+        }
+        .task(id: Query(text: query, revision: listRevision, remoteRevision: sync.indexRevision)) {
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(280)) }
             guard !Task.isCancelled else { return }
+            // Keep the last successful list if the plugin is only reachable
+            // through its unsupported Bridge path. Reconcile on reconnect.
+            if hasLoadedIndex, sync.status == .directRequired { return }
             await load()
         }
         .onChange(of: folder) { _, next in
@@ -257,7 +272,7 @@ struct NotebookWorkspace: View {
             Text("Delete “\(item.name)”? Its notes will be moved to Unfiled.")
         }
         .fullScreenCover(isPresented: $newNote) {
-            NotebookEditor(api: api, note: nil, folder: folder?.folderID, name: "New Note") { result in
+            NotebookEditor(api: api, note: nil, folder: folder?.folderID, name: "New Note", sync: sync) { result in
                 guard let id = result.id else { throw TaskManagerAPI.Failure.invalidResponse }
                 selected = id
                 compactColumn = .detail
@@ -267,7 +282,14 @@ struct NotebookWorkspace: View {
         }
     }
 
-    private struct Query: Hashable { let text: String; let revision: UUID }
+    private struct Query: Hashable { let text: String; let revision: UUID; let remoteRevision: UUID }
+    private var syncMessage: String? {
+        switch sync.status {
+        case .retrying: "Live sync interrupted. Retrying…"
+        case .directRequired: "Notebook sync requires the normal server connection."
+        default: nil
+        }
+    }
     private var closeButton: some View {
         Button("Close", systemImage: "xmark", action: close).labelStyle(.iconOnly)
             .accessibilityIdentifier("notebook-close")
@@ -316,14 +338,16 @@ struct NotebookWorkspace: View {
     }
 
     @MainActor private func load() async {
+        let request = UUID()
+        activeListRequest = request
         loading = true
         let q = query
-        defer { if !Task.isCancelled { loading = false } }
+        defer { if activeListRequest == request, !Task.isCancelled { loading = false } }
         do {
             async let list = api.notebookEntries(query: q)
             async let groups = api.notebookFolders()
             let result = try await (list, groups)
-            guard !Task.isCancelled, query == q else { return }
+            guard !Task.isCancelled, activeListRequest == request, query == q else { return }
             entries = result.0
             folders = result.1
             hasLoadedIndex = true
@@ -344,10 +368,15 @@ struct NotebookWorkspace: View {
                 compactColumn = .detail
                 resolvedHomeTarget = true
             } else if case .named(let id) = folder, !folders.contains(where: { $0.id == id }) {
+                // A remote folder deletion must not destroy the selected
+                // note's detail (or its independent dirty editor).
+                if selected != nil { preservingFolderSelection = .all }
                 folder = .all
             }
             error = nil
-        } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        } catch {
+            if !Task.isCancelled, activeListRequest == request { self.error = error.localizedDescription }
+        }
     }
 
     @MainActor private func perform(_ action: () async throws -> Void) async {
@@ -361,16 +390,25 @@ private struct NotebookDetail: View {
     let id: String
     let session: Conversation?
     let folders: [TaskManagerAPI.NotebookFolder]
+    let sync: NotebookLiveSync
     let onChange: () -> Void
     let onDelete: () -> Void
     @Environment(\.workspacePanePalette) private var palette
     @State private var note: TaskManagerAPI.NotebookNote?
+    @State private var activeRead = UUID()
     @State private var loading = true
     @State private var missing = false
     @State private var error: String?
     @State private var editing = false
     @State private var confirmingDelete = false
     @State private var mutating = false
+    @State private var mergedReceipt = false
+
+    private struct ReadTrigger: Hashable {
+        let revision: NotebookRefreshStamp
+        let editing: Bool
+        let mutating: Bool
+    }
 
     var body: some View {
         Group {
@@ -384,7 +422,7 @@ private struct NotebookDetail: View {
                             Label(folder.name, systemImage: "folder")
                                 .font(.subheadline).foregroundStyle(.secondary)
                                 .accessibilityIdentifier("notebook-detail-folder")
-                        } else if note.folder == nil {
+                        } else {
                             Label("Unfiled", systemImage: "tray")
                                 .font(.subheadline).foregroundStyle(.secondary)
                                 .accessibilityIdentifier("notebook-detail-folder")
@@ -392,9 +430,19 @@ private struct NotebookDetail: View {
                         Text(note.title?.isEmpty == false ? note.title! : "Untitled")
                             .font(.largeTitle.bold()).textSelection(.enabled)
                             .accessibilityIdentifier("notebook-detail-title")
-                        if let error { Label(error, systemImage: "exclamationmark.circle").font(.footnote).foregroundStyle(.secondary) }
+                        if let error {
+                            Label(error, systemImage: "exclamationmark.circle")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if mergedReceipt {
+                            Label("Merged changes from another device.", systemImage: "checkmark.circle")
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("notebook-merged-banner")
+                        }
                         if let body = note.content, !body.isEmpty {
-                            NotebookMarkdownPreview(source: body, api: api, noteID: note.id).frame(maxWidth: .infinity, alignment: .leading)
+                            NotebookMarkdownPreview(source: body, api: api, noteID: note.id,
+                                                    assetRevision: sync.assetRevision(for: id))
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .accessibilityIdentifier("notebook-detail-content")
                         } else {
                             Text("No content yet").font(.body).foregroundStyle(.secondary)
@@ -432,7 +480,10 @@ private struct NotebookDetail: View {
         .toolbar {
             if let note {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button("Edit Note", systemImage: "square.and.pencil") { editing = true }
+                    Button("Edit Note", systemImage: "square.and.pencil") {
+                        activeRead = UUID()
+                        editing = true
+                    }
                         .disabled(note.rev == nil || mutating)
                         .accessibilityIdentifier("notebook-edit-note")
                     Menu {
@@ -447,12 +498,20 @@ private struct NotebookDetail: View {
                 }
             }
         }
-        .task { await load() }
+        .task(id: ReadTrigger(revision: sync.revision(for: id), editing: editing, mutating: mutating)) {
+            guard !editing, !mutating else { return }
+            if note != nil, sync.status == .directRequired { return }
+            await load()
+        }
         .fullScreenCover(isPresented: $editing) {
             if let note {
-                NotebookEditor(api: api, note: note, folder: note.folder, name: "Edit Note") { saved in
+                NotebookEditor(api: api, note: note, folder: note.folder, name: "Edit Note", sync: sync) { saved in
+                    // Refreshes from the detail are suspended while editing,
+                    // so a late delete or update cannot unmount the editor.
+                    activeRead = UUID()
                     self.note = saved
-                    error = saved.merged == true ? "Merged changes from another device." : nil
+                    mergedReceipt = saved.merged == true
+                    error = nil
                     onChange()
                     editing = false
                 }
@@ -471,10 +530,25 @@ private struct NotebookDetail: View {
     }
 
     @MainActor private func load() async {
-        loading = note == nil; defer { loading = false }
-        do { let result = try await api.notebookNote(id); guard !Task.isCancelled else { return }; note = result; missing = false; error = nil }
-        catch TaskManagerAPI.Failure.http(404) { if !Task.isCancelled { missing = true; note = nil } }
-        catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        guard !editing else { return }
+        let request = UUID()
+        activeRead = request
+        loading = note == nil && !missing
+        defer { if activeRead == request { loading = false } }
+        do {
+            let result = try await api.notebookNote(id)
+            guard !Task.isCancelled, activeRead == request, !editing else { return }
+            // Keep the existing ScrollView identity and reading position.
+            // Reject a delayed older revision, not a newer server snapshot.
+            if let old = note?.rev, let fresh = result.rev, fresh < old { return }
+            note = result; missing = false; error = nil
+        } catch TaskManagerAPI.Failure.http(404) {
+            guard !Task.isCancelled, activeRead == request, !editing else { return }
+            if note != nil { error = "This note was deleted elsewhere." }
+            missing = true; note = nil; mergedReceipt = false
+        } catch {
+            if !Task.isCancelled, activeRead == request, !editing { self.error = error.localizedDescription }
+        }
     }
 
     @MainActor private func ensure(_ session: Conversation) async {

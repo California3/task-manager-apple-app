@@ -589,6 +589,12 @@ enum WorkerActivityOrder {
     }
 }
 
+struct WorkerQueuedMessage: Decodable, Identifiable, Hashable {
+    let n: Int
+    let text: String?
+    var id: Int { n }
+}
+
 struct SessionWorker: Decodable, Identifiable, Hashable {
     let id: Int
     let parentSid: String
@@ -606,8 +612,22 @@ struct SessionWorker: Decodable, Identifiable, Hashable {
     var durationMs: Double? = nil
     var elapsedSecs: Double? = nil
     var costUsd: Double? = nil
-    var acceptsFollowUp: Bool { ["done", "completed", "success", "failed", "interrupted", "controlled"].contains(status) }
+    // Old servers omitted both queue fields and treated interrupt as terminal.
+    // Only positive wire evidence enables the new persistent lifecycle.
+    var queuedCount: Int? = nil
+    var queued: [WorkerQueuedMessage]? = nil
+    var supportsPersistentLifecycle: Bool { queuedCount != nil || queued != nil || ["idle", "released"].contains(status) }
+    var queueItems: [WorkerQueuedMessage] {
+        var seen = Set<Int>()
+        return (queued ?? []).filter { $0.n >= 0 && seen.insert($0.n).inserted }
+    }
+    var pendingQueueCount: Int { max(0, queuedCount ?? queueItems.count, queueItems.count) }
+    var queuesFollowUp: Bool { supportsPersistentLifecycle && ["running", "waiting", "redirecting"].contains(status) }
+    var acceptsFollowUp: Bool {
+        ["idle", "done", "completed", "success", "failed", "interrupted", "controlled"].contains(status) || queuesFollowUp
+    }
     var canManageRunning: Bool { ["running", "waiting"].contains(status) }
+    var canRelease: Bool { supportsPersistentLifecycle && ["idle", "running", "waiting", "controlled"].contains(status) }
     var supportsLiveIntervention: Bool { (type == nil || type == "instant") && (executorId ?? "").isEmpty }
     var displayTitle: String { title.flatMap { $0.isEmpty ? nil : $0 } ?? "Subagent #\(id)" }
 }

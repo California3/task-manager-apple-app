@@ -18,6 +18,7 @@ struct NotebookMarkdownPreview: View {
     let api: TaskManagerAPI
     let noteID: String?
     var pending: [NotebookPendingAsset] = []
+    var assetRevision: NotebookRefreshStamp? = nil
 
     private enum Part: Identifiable {
         case text(Int, String), asset(Int, String, String, Bool)
@@ -80,7 +81,12 @@ struct NotebookMarkdownPreview: View {
                             Label(label, systemImage: "paperclip").font(.subheadline).foregroundStyle(.secondary)
                         }
                     } else if let noteID, NotebookAssetPath.segments(reference, noteID: noteID) != nil {
-                        NotebookAttachmentView(api: api, noteID: noteID, target: reference, label: label, image: isImage)
+                        NotebookAttachmentView(api: api, noteID: noteID, target: reference, label: label,
+                                               image: isImage, assetRevision: assetRevision)
+                            // A remote Markdown edit can replace an asset
+                            // at the same positional part ID. Its image/file
+                            // state belongs to the scoped reference, not row position.
+                            .id(reference)
                     } else if let url = URL(string: reference), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
                         Link(destination: url) {
                             Label(label.isEmpty ? "Open linked image" : label, systemImage: "photo")
@@ -101,9 +107,12 @@ private struct NotebookAttachmentView: View {
     let target: String
     let label: String
     let image: Bool
+    let assetRevision: NotebookRefreshStamp?
+    private struct LoadKey: Hashable { let target: String; let revision: NotebookRefreshStamp? }
     @State private var picture: UIImage?
     @State private var file: URL?
     @State private var loading = false
+    @State private var fetchGeneration = UUID()
     @State private var error = false
     @State private var showFile = false
 
@@ -121,7 +130,11 @@ private struct NotebookAttachmentView: View {
                 if loading { ProgressView().controlSize(.small) }
             }
         }
-        .task(id: target) { if image { await fetch(open: false) } }
+        .task(id: LoadKey(target: target, revision: assetRevision)) {
+            // Existing image views keep their decoded picture on a metadata
+            // event. Missing assets can recover when an upload arrives.
+            if image && picture == nil { await fetch(open: false, replacing: true) }
+        }
         .sheet(isPresented: $showFile, onDismiss: { cleanup() }) {
             if let file {
                 NavigationStack {
@@ -137,10 +150,13 @@ private struct NotebookAttachmentView: View {
         .onDisappear { if !showFile { cleanup() } }
     }
 
-    @MainActor private func fetch(open: Bool) async {
-        guard !loading else { return }
+    @MainActor private func fetch(open: Bool, replacing: Bool = false) async {
+        guard !loading || replacing else { return }
         if file != nil, open { showFile = true; return }
-        loading = true; error = false; defer { loading = false }
+        let generation = UUID()
+        fetchGeneration = generation
+        loading = true; error = false
+        defer { if fetchGeneration == generation { loading = false } }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("notebook-" + UUID().uuidString, isDirectory: true)
         let filename = NotebookAssetPath.segments(target, noteID: noteID)?.last ?? "Attachment"
         let destination = directory.appendingPathComponent(filename)
@@ -148,6 +164,7 @@ private struct NotebookAttachmentView: View {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try await api.downloadNotebookAsset(target, noteID: noteID, to: destination)
             try Task.checkCancellation()
+            guard fetchGeneration == generation else { throw CancellationError() }
             let size = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard size <= ChatAttachment.maxBytes else { throw TaskManagerAPI.Failure.downloadTooLarge }
             if image {
@@ -166,7 +183,7 @@ private struct NotebookAttachmentView: View {
             }
         } catch {
             try? FileManager.default.removeItem(at: directory)
-            if !Task.isCancelled { self.error = true }
+            if !Task.isCancelled, fetchGeneration == generation { self.error = true }
         }
     }
 

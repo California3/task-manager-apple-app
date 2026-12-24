@@ -2174,6 +2174,7 @@ private struct TranscriptView: View {
                     openInlineArtifact(artifact)
                 },
                 openFullMessage: { source in readFullMessage(turn.id, source: source) },
+                openWorker: { id in Task { await openWorkerFromTranscript(id) } },
                 imageAPI: api, imageSessionID: conversation.id,
                 tool: permissionOrTool
             )
@@ -2717,7 +2718,7 @@ private struct TranscriptView: View {
         }
         .navigationDestination(item: $messageFork) { route in
             MessageForkView(api: api, parent: conversation, route: route, hingeClosed: duoHingeClosed,
-                            onReturnToActivity: route.existingWorker == nil ? nil : returnToSessionActivity,
+                            onReturnToActivity: route.existingWorker != nil && route.returnsToActivity ? returnToSessionActivity : nil,
                             onSurfaceChange: onDetailSurface) {
                 Task { await refreshComposerCapsules() }
             }
@@ -3379,6 +3380,25 @@ private struct TranscriptView: View {
                 menuNotice = "Link copied"
             }
             .accessibilityIdentifier("chat-message-copy-link")
+        }
+    }
+
+    @MainActor private func openWorkerFromTranscript(_ id: Int) async {
+        guard id > 0, messageFork == nil else { return }
+        do {
+            // Historical cards are read-only entry points. Resolve the
+            // worker under this parent; never revive or release from history.
+            let list = try await api.subagents(conversation.id, limit: 200)
+            try Task.checkCancellation()
+            guard messageFork == nil, let worker = list.first(where: { $0.id == id }) else {
+                if messageFork == nil { actionError = "This subagent is no longer in the server’s recent worker history." }
+                return
+            }
+            dismissComposerKeyboard()
+            messageFork = MessageForkRoute(mode: .subagent, messageID: "", preview: "", existingWorker: worker,
+                                          returnsToActivity: false)
+        } catch {
+            if !Task.isCancelled { actionError = error.localizedDescription }
         }
     }
 

@@ -114,9 +114,21 @@ struct NotebookMarkdownTextView: UIViewRepresentable {
         view.isEditable = enabled
         // A marked CJK input sequence must never be replaced by a rerender.
         if view.markedTextRange == nil, view.text != content {
-            let cursor = min(view.selectedRange.location, content.utf16.count)
+            let keepOffset = view.contentOffset
+            let count = content.utf16.count
+            let location = min(view.selectedRange.location, count)
+            let length = min(view.selectedRange.length, count - location)
+            // Programmatic changes (not keyboard edits) may replace a clean
+            // document with a server version. Preserve the reading offset
+            // and selection; stale undo entries cannot resurrect old text.
             view.text = content
-            view.selectedRange = NSRange(location: cursor, length: 0)
+            view.undoManager?.removeAllActions()
+            view.selectedRange = NSRange(location: location, length: length)
+            controller.selection = view.selectedRange
+            view.layoutIfNeeded()
+            let minY = -view.adjustedContentInset.top
+            let maxY = max(minY, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+            view.setContentOffset(CGPoint(x: keepOffset.x, y: min(max(keepOffset.y, minY), maxY)), animated: false)
         }
         view.changed = { [weak coordinator = context.coordinator] text, selection in
             coordinator?.owner.content = text

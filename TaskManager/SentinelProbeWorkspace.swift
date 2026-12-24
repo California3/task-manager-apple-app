@@ -236,6 +236,7 @@ struct SentinelProbeWorkspace: View {
                     VStack(alignment: .leading, spacing: 13) {
                         HStack(alignment: .firstTextBaseline) {
                             Text(list.items.count.formatted()).font(.system(.title, design: .rounded, weight: .bold)).monospacedDigit()
+                                .accessibilityIdentifier("sentinel-probe-count")
                             Text(list.items.count == 1 ? "Probe" : "Probes").foregroundStyle(.secondary)
                             Spacer()
                             filterMenu
@@ -320,6 +321,7 @@ struct SentinelProbeWorkspace: View {
             }
         }
         .workspaceSplitDirectoryStyle(true)
+        .modifier(SentinelDirectoryScrollEdge())
         .workspaceBottomSearch(query: $query, prompt: "Search Probes", id: "sentinel-search",
                                dockEnabled: horizontalSizeClass != .compact && !ProcessInfo.processInfo.isiOSAppOnMac)
         .refreshable { await load(); revision = UUID() }
@@ -388,6 +390,20 @@ struct SentinelProbeWorkspace: View {
         }
         await load()
         revision = UUID()
+    }
+}
+
+// The native split sidebar already reserves space for its navigation toolbar.
+// On the Mac-compatible runtime the additional top scroll-edge blur extends
+// below that toolbar and covers the first, interactive statistics card.
+// Keep list scrolling, the native toolbar and the bottom search unchanged.
+private struct SentinelDirectoryScrollEdge: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            content
+        }
     }
 }
 

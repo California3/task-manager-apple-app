@@ -15,6 +15,7 @@ struct ChatTranscriptMessage<Tool: View>: View {
     var artifactSessionID: String? = nil
     var openArtifact: ((ChatArtifactReference.Item) -> Void)? = nil
     var openFullMessage: ((String) -> Void)? = nil
+    var openWorker: ((Int) -> Void)? = nil
     var imageAPI: TaskManagerAPI? = nil
     var imageSessionID: String? = nil
     let tool: (ChatToolCall) -> Tool
@@ -49,7 +50,7 @@ struct ChatTranscriptMessage<Tool: View>: View {
                            streaming: streaming, keepMetadataHeight: keepMetadataHeight,
                            retry: retry, editInComposer: editInComposer,
                            artifactSessionID: artifactSessionID, openArtifact: openArtifact,
-                           openFullMessage: openFullMessage, imageAPI: imageAPI,
+                           openFullMessage: openFullMessage, openWorker: openWorker, imageAPI: imageAPI,
                            imageSessionID: imageSessionID)
             }
         }
@@ -73,6 +74,7 @@ struct ChatBubble: View {
     var artifactSessionID: String? = nil
     var openArtifact: ((ChatArtifactReference.Item) -> Void)? = nil
     var openFullMessage: ((String) -> Void)? = nil
+    var openWorker: ((Int) -> Void)? = nil
     var imageAPI: TaskManagerAPI? = nil
     var imageSessionID: String? = nil
     @State private var selectedPhoto: ChatPhoto?
@@ -115,8 +117,9 @@ struct ChatBubble: View {
     }
 
     var body: some View {
-        if !longInline, outgoing, turn.photos.isEmpty, case .canonical = turn.delivery, let card = TaskTranscriptCard.parse(modeText.text) {
-            TaskTranscriptCardView(card: card)
+        if (!longInline || turn.text.utf8.count <= 96_000 && TaskTranscriptCard.isSubagentEnvelope(modeText.text)),
+           outgoing, turn.photos.isEmpty, case .canonical = turn.delivery, let card = TaskTranscriptCard.parse(modeText.text) {
+            TaskTranscriptCardView(card: card, openWorker: openWorker, openFullMessage: openFullMessage)
         } else if !longInline, !streaming, turn.photos.isEmpty, case .canonical = turn.delivery,
                   outgoing || turn.role == "assistant",
                   let generic = GenericTranscriptCard.parse(outgoing ? modeText.text : turn.text),
@@ -336,10 +339,14 @@ struct ChatMessageMetadata: View {
 
 private struct TaskTranscriptCardView: View {
     let card: TaskTranscriptCard
+    var openWorker: ((Int) -> Void)?
+    var openFullMessage: ((String) -> Void)?
     @State private var expanded: Bool
 
-    init(card: TaskTranscriptCard) {
+    init(card: TaskTranscriptCard, openWorker: ((Int) -> Void)? = nil, openFullMessage: ((String) -> Void)? = nil) {
         self.card = card
+        self.openWorker = openWorker
+        self.openFullMessage = openFullMessage
         _expanded = State(initialValue: card.detailInitiallyExpanded ?? true)
     }
 
@@ -358,7 +365,16 @@ private struct TaskTranscriptCardView: View {
     private var details: some View {
         VStack(alignment: .leading, spacing: 7) {
             if !card.summary.isEmpty {
-                ChatMarkdown(source: card.summary).equatable()
+                if ChatBubble.needsPreview(card.summary), let openFullMessage {
+                    Text(verbatim: String(card.summary.prefix(1600))).lineLimit(12).textSelection(.enabled)
+                    Button("Read Full Summary") { openFullMessage(card.summary) }.font(.caption)
+                } else {
+                    ChatMarkdown(source: card.summary).equatable()
+                }
+            }
+            ForEach(Array(card.workerTurns.enumerated()), id: \.offset) { index, turn in
+                SubagentResultTurnView(turn: turn, initiallyExpanded: index == card.workerTurns.count - 1,
+                                       openFullMessage: openFullMessage)
             }
             ForEach(Array(card.events.enumerated()), id: \.offset) { _, event in
                 Label {
@@ -395,6 +411,12 @@ private struct TaskTranscriptCardView: View {
                     header
                     details
                 }
+                if let workerID = card.workerID, let openWorker {
+                    Divider()
+                    Button("Open Subagent", systemImage: "arrow.up.right") { openWorker(workerID) }
+                        .font(.caption.weight(.medium)).buttonStyle(.borderless)
+                        .accessibilityIdentifier("chat-open-subagent-" + String(workerID))
+                }
             }
             .padding(12)
             .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
@@ -406,6 +428,53 @@ private struct TaskTranscriptCardView: View {
         .frame(maxWidth: 580, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
+    }
+}
+
+
+private struct SubagentResultTurnView: View {
+    let turn: TaskTranscriptCard.WorkerTurn
+    var openFullMessage: ((String) -> Void)?
+    @State private var expanded: Bool
+
+    init(turn: TaskTranscriptCard.WorkerTurn, initiallyExpanded: Bool, openFullMessage: ((String) -> Void)?) {
+        self.turn = turn; self.openFullMessage = openFullMessage
+        _expanded = State(initialValue: initiallyExpanded)
+    }
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 7) {
+                Text("Query").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if ChatBubble.needsPreview(turn.query), let openFullMessage {
+                    Text(verbatim: String(turn.query.prefix(1200))).lineLimit(12).textSelection(.enabled)
+                    Button("Read Full Query") { openFullMessage(turn.query) }.font(.caption)
+                } else {
+                    Text(verbatim: turn.query.isEmpty ? "No query" : turn.query).textSelection(.enabled)
+                }
+                Text("Reply").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                if ChatBubble.needsPreview(turn.reply), let openFullMessage {
+                    Text(verbatim: String(turn.reply.prefix(1600))).lineLimit(12).textSelection(.enabled)
+                    Button("Read Full Reply") { openFullMessage(turn.reply) }.font(.caption)
+                } else {
+                    ChatMarkdown(source: turn.reply).equatable()
+                }
+            }
+            .font(.callout).padding(.top, 5)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Turn \(turn.number)").font(.caption.weight(.semibold))
+                Text(verbatim: turn.query.isEmpty ? "No query" : turn.query)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                if let timestamp = turn.timestamp {
+                    Text(Date(timeIntervalSince1970: timestamp), format: .dateTime.month().day().hour().minute())
+                        .font(.caption2).foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .accessibilityIdentifier("chat-subagent-result-turn-" + String(turn.number))
+        .padding(8)
+        .background(.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
     }
 }
 
