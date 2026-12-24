@@ -185,6 +185,7 @@ class Chat:
                 "created_at": time.time(), "updated_at": time.time(),
                 "model": self.model, "runner": self.runner, "running": self.running,
                 "replying": self.replying, "locked": False,
+                "awaiting_user_question": bool(self.permission_requests or self.pi_requests),
                 **({"subagent_executor_pref": self.fork_executor} if self.sid == "fork-recovery" and self.fork_rejected else {}),
                 "sdk_effort": getattr(self, "effort", ""), "sdk_max_thinking": getattr(self, "max_thinking", ""),
                 "schedule_armed": self.sid in ("sample", "working", "composer-review"),
@@ -334,6 +335,17 @@ class Handler(BaseHTTPRequestHandler):
                     self.server.instances[instance] = {sid: Chat(sid) for sid in ("permission-plan", "working")}
                 if instance.endswith("-000000000054"):
                     self.server.instances[instance] = {"permission-question": Chat("permission-question")}
+                if instance.endswith("-000000000130"):
+                    chat = Chat("permission-question")
+                    request = chat.permission_requests["fixture-question"]
+                    request["input"]["questions"].append({
+                        "header": "Include", "question": "Which sections do you need?", "multiSelect": True,
+                        "options": [{"label": "Summary"}, {"label": "Sources"}, {"label": "Notes"}]
+                    })
+                    chat.turns = [chat.turn("assistant", [{"type": "tool_use", "id": request["tool_use_id"],
+                                                          "name": request["tool"], "input": request["input"]}])]
+                    chat.second_question = True
+                    self.server.instances[instance] = {"permission-question": chat}
                 if instance.endswith("-000000000055"):
                     self.server.instances[instance] = {"latency-drop": Chat("latency-drop")}
                     self.server.instances[instance]["latency-drop"].ui_drop_timing = True
@@ -1094,6 +1106,8 @@ class Handler(BaseHTTPRequestHandler):
                 "permission-tool": {"tool_use_id": "fixture-permission", "behavior": "deny", "content": "The user denied this tool request."},
                 "permission-question": {"tool_use_id": "fixture-question", "behavior": "deny", "content": "Output: Details"},
             }[chat.sid]
+            if getattr(chat, "second_question", False):
+                expected["content"] += "\nInclude: Summary, Sources"
             if fields != expected:
                 return self.reply(400, {"detail": "Wrong fixture response"})
             with chat.condition:

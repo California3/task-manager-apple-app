@@ -981,7 +981,7 @@ final class BridgeHost {
             clientCredentials[id] = credentials
             var availability = BridgeAvailability(route: profile.bridgeIdentity, bridgeID: device,
                 enabled: true, lastSeen: Date(), supported: supported,
-                hostName: Host.current().localizedName.map { String($0.prefix(128)) })
+                hostName: Host.current().localizedName.map { String($0.prefix(128)) }, interactionVersion: 1)
             // Publish the first healthy heartbeat immediately so queue work
             // never waits for a slow browse endpoint on cold start.
             if published[id] == nil {
@@ -1001,7 +1001,7 @@ final class BridgeHost {
             if purging.contains(profile.resolvedServerUUID) { availability.sealedReadSnapshot = nil }
             availability = BridgeAvailability(route: profile.bridgeIdentity, bridgeID: device,
                 enabled: true, lastSeen: Date(), supported: supported, hostName: availability.hostName,
-                sealedReadSnapshot: availability.sealedReadSnapshot)
+                sealedReadSnapshot: availability.sealedReadSnapshot, interactionVersion: 1)
             try await store.publish(availability)
             guard profiles.bridgeAccountIdentity == identity else { return }
             guard !Task.isCancelled, isEnabled(profile), profiles.credentials(for: profile) == credentials else {

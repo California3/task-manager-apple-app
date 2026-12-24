@@ -35,7 +35,7 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil, inspectKeyboard: Bool = false, proxyKind: String? = nil) throws -> XCUIApplication {
+    private func openChat(_ sid: String = "sample", login: Bool = false, landscape: Bool = false, fixture: String = UUID().uuidString, attachmentFixture: Bool = false, duoBook: Bool = false, needsLive: Bool = true, includeSyntheticToken: Bool = true, fixturePort: UInt16? = nil, inspectKeyboard: Bool = false, proxyKind: String? = nil, bridgedCards: Bool = false, bridgeOutage: Bool = false, recoverableOutage: Bool = false) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("The HTTPS peer runs on the simulator host.")
         #else
@@ -56,6 +56,9 @@ final class WorkspaceFlowTests: XCTestCase {
             app.launchEnvironment["TM_UI_FIXTURE_PROXY_KIND"] = proxyKind
             app.launchEnvironment["TM_UI_FIXTURE_PROXY_PORT"] = proxyPort
         }
+        if bridgedCards { app.launchEnvironment["TM_UI_BRIDGE_INTERACTIONS"] = "1" }
+        if bridgeOutage { app.launchEnvironment["TM_UI_BRIDGE_OUTAGE"] = "1" }
+        if recoverableOutage { app.launchEnvironment["TM_UI_BRIDGE_OUTAGE"] = "recoverable" }
         if attachmentFixture { app.launchEnvironment["TM_UI_ATTACHMENT_FIXTURE"] = "1" }
         if sid == "scroll-stress" { app.launchEnvironment["TM_UI_TRANSCRIPT_EXTENT"] = "1" }
         if inspectKeyboard { app.launchEnvironment["TM_UI_KEYBOARD_GEOMETRY"] = "1" }
@@ -3012,6 +3015,156 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Response received by fixture."].firstMatch.waitForExistence(timeout: 8))
         XCTAssertFalse(send.isHittable)
         XCTAssertFalse(app.buttons["chat-recover-viewport"].exists, "Submitting a question must retain the chat viewport.")
+    }
+
+    @MainActor
+    func testBridgedAskUserQuestionVerifiesTwoQuestionsBeforeSending() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000130"
+        let app = try openChat("permission-question", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false, bridgedCards: true)
+        let first = app.buttons.containing(NSPredicate(format: "label BEGINSWITH %@", "Details")).firstMatch
+        let next = app.buttons.matching(NSPredicate(format: "label == %@", "Summary")).firstMatch
+        let another = app.buttons["Sources"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 25), app.debugDescription)
+        first.tap()
+        next.tap()
+        another.tap()
+        let submit = app.buttons["Submit answer"].firstMatch
+        XCTAssertTrue(submit.isEnabled)
+        submit.tap()
+        XCTAssertTrue(app.staticTexts["Response received by fixture."].firstMatch.waitForExistence(timeout: 30))
+        XCTAssertFalse(submit.isHittable)
+        capture("Bridged agent question after verified answer")
+    }
+
+    @MainActor
+    func testBridgedPlanAndToolPermissionRequireConfirmedLiveRequest() throws {
+        let app = try openChat("permission-plan", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+            fixture: String(UUID().uuidString.prefix(23)) + "-000000000053", needsLive: false, bridgedCards: true)
+        let approve = app.buttons["Approve with review"].firstMatch
+        XCTAssertTrue(approve.waitForExistence(timeout: 25))
+        XCTAssertEqual(app.buttons.matching(identifier: "Approve with review").count, 1,
+                       "The historical plan must never be actionable via Bridge.")
+        approve.tap()
+        XCTAssertTrue(app.buttons["Confirm: Approve with review"].waitForExistence(timeout: 5))
+        app.buttons["Confirm: Approve with review"].tap()
+        XCTAssertTrue(app.staticTexts["Response received by fixture."].firstMatch.waitForExistence(timeout: 30))
+        XCTAssertFalse(approve.isHittable)
+        app.terminate()
+        let toolApp = try openChat("permission-tool", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+            needsLive: false, bridgedCards: true)
+        let deny = toolApp.buttons["Deny"].firstMatch
+        XCTAssertTrue(deny.waitForExistence(timeout: 25))
+        deny.tap()
+        toolApp.buttons["Confirm: Deny"].tap()
+        XCTAssertTrue(toolApp.staticTexts["Response received by fixture."].firstMatch.waitForExistence(timeout: 30))
+    }
+
+    @MainActor
+    func testBridgedPiQuestionSelectThenConfirm() throws {
+        let app = try openChat("pi-question", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               needsLive: false, bridgedCards: true)
+        let csv = app.buttons["CSV"].firstMatch
+        XCTAssertTrue(csv.waitForExistence(timeout: 25))
+        csv.tap()
+        app.buttons["Submit answer"].firstMatch.tap()
+        let no = app.buttons["No"].firstMatch
+        XCTAssertTrue(no.waitForExistence(timeout: 30))
+        no.tap()
+        XCTAssertTrue(app.staticTexts["Pi fixture accepted CSV and No."].firstMatch.waitForExistence(timeout: 30))
+    }
+
+    @MainActor
+    func testInitialBridgeOutageShowsOneUnobstructedRetry() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000057"
+        let app = try openChat("working", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false, bridgeOutage: true)
+        let retry = app.buttons["chat-retry-history"].firstMatch
+        XCTAssertTrue(retry.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(retry.isHittable)
+        let composer = app.textViews["chat-composer"].firstMatch
+        XCTAssertLessThan(retry.frame.maxY, composer.frame.minY)
+        XCTAssertFalse(app.buttons["chat-stream-reconnect"].exists)
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Neither the configured server route")).count, 1)
+        retry.tap()
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        XCTAssertTrue(retry.isHittable)
+        capture("Single unobstructed Bridge outage retry")
+    }
+
+    @MainActor
+    func testRecoverableOutageRetryRechecksConfiguredRouteInPlace() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000057"
+        let app = try openChat("working", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false, recoverableOutage: true)
+        let retry = app.buttons["chat-retry-history"].firstMatch
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        retry.tap()
+        let live = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
+        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(app.buttons["chat-stream-reconnect"].exists)
+        XCTAssertTrue(app.scrollViews["chat-history"].exists)
+    }
+
+    @MainActor
+    func testForegroundAfterOutageReopensSameSessionAutomatically() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000057"
+        let app = try openChat("working", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false, recoverableOutage: true)
+        let retry = app.buttons["chat-retry-history"].firstMatch
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state == .runningBackgroundSuspended)
+        RunLoop.current.run(until: Date.now.addingTimeInterval(0.7))
+        app.activate()
+        let live = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
+        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertFalse(retry.exists)
+        XCTAssertFalse(app.buttons["chat-stream-reconnect"].exists)
+    }
+
+    @MainActor
+    func testReloadMessagesRecreatesFailedSessionAndPreservesDraft() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000057"
+        let app = try openChat("working", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false, recoverableOutage: true)
+        let retry = app.buttons["chat-retry-history"].firstMatch
+        XCTAssertTrue(retry.waitForExistence(timeout: 15))
+        let editor = app.textViews["chat-composer"]
+        editor.tap()
+        editor.typeText("Keep this local draft")
+        waitForValue("Keep this local draft", in: editor)
+        let actions = app.buttons["Conversation actions"].firstMatch
+        XCTAssertTrue(actions.waitForExistence(timeout: 8))
+        actions.tap()
+        let reload = app.buttons["chat-reload-messages"]
+        XCTAssertTrue(reload.waitForExistence(timeout: 8))
+        reload.tap()
+        let live = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Live channel ready")).firstMatch
+        XCTAssertTrue(live.waitForExistence(timeout: 20), app.debugDescription)
+        XCTAssertFalse(retry.exists)
+        waitForValue("Keep this local draft", in: editor)
+    }
+
+    @MainActor
+    func testLongChatFirstVisibleTailDoesNotJumpAfterSkeleton() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000056"
+        let app = try openChat("scroll-stress", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false)
+        let tail = chatRows(app, containing: "Scroll sample 100").firstMatch
+        let mode = app.buttons["composer-mode"]
+        waitUntil("The long chat must reveal its actual final row after layout.") {
+            tail.exists && tail.isHittable && mode.exists &&
+                !app.descendants(matching: .any).matching(identifier: "chat-initial-progress").firstMatch.exists
+        }
+        let initial = tail.frame
+        XCTAssertLessThan(initial.maxY, mode.frame.minY, "The newest row must be above the floating capsules on first display.")
+        RunLoop.current.run(until: Date.now.addingTimeInterval(0.8))
+        XCTAssertEqual(tail.frame.minY, initial.minY, accuracy: 3,
+                       "The initial tail must not jump after the skeleton disappears.")
+        XCTAssertLessThan(tail.frame.maxY, mode.frame.minY)
+        capture("Long chat first visible tail settled above composer")
     }
 
     @MainActor

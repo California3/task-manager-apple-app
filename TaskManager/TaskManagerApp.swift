@@ -1,6 +1,18 @@
 import SwiftUI
 import UIKit
 
+#if DEBUG && targetEnvironment(simulator)
+private actor RecoverableChatOutageFixture {
+    private var healthy = false
+    func mode() -> String { healthy ? "connected" : "offline" }
+    func canRead(_ segments: [String]) -> Bool {
+        healthy || !(segments.starts(with: ["api", "claudes", "working"]) ||
+            segments.starts(with: ["api", "claudes", "runners"]))
+    }
+    func recover() -> Bool { healthy = true; return true }
+}
+#endif
+
 @main
 struct TaskManagerApp: App {
     var body: some Scene {
@@ -196,7 +208,31 @@ private struct AppWindow: View {
                         return
                     }
                 }
-                api = TaskManagerAPI(baseURL: url, token: "simulator-only")
+                let fixtureClient = TaskManagerAPI(baseURL: url, token: "simulator-only")
+                if launchEnvironment["TM_UI_BRIDGE_OUTAGE"] == "recoverable" {
+                    let fixture = RecoverableChatOutageFixture()
+                    api = fixtureClient.withResourceRouter({ call in
+                        guard await fixture.canRead(call.segments) else { throw BridgeRoutingError.unavailable }
+                        return try await fixtureClient.directResourceResponse(call)
+                    }, mode: { await fixture.mode() }, probeNormalRoute: { await fixture.recover() }, cacheID: UUID())
+                } else if launchEnvironment["TM_UI_BRIDGE_OUTAGE"] == "1" {
+                    api = fixtureClient.withResourceRouter({ call in
+                        if call.segments.starts(with: ["api", "claudes", "working"]) ||
+                            call.segments.starts(with: ["api", "claudes", "runners"]) {
+                            throw BridgeRoutingError.unavailable
+                        }
+                        return try await fixtureClient.directResourceResponse(call)
+                    }, mode: { "offline" }, probeNormalRoute: { false }, cacheID: UUID())
+                } else if launchEnvironment["TM_UI_BRIDGE_INTERACTIONS"] == "1" {
+                    // Simulator-only routing fixture: the device cannot open
+                    // SSE; the separate host client supplies bounded replay
+                    // and revalidates each explicit decision before POST.
+                    api = fixtureClient.withResourceRouter({ call in
+                        try await fixtureClient.directResourceResponse(call)
+                    }, mode: { "bridged" }, probeNormalRoute: { false }, cacheID: UUID())
+                } else {
+                    api = fixtureClient
+                }
                 return
             }
             #endif

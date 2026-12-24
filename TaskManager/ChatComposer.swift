@@ -11,6 +11,7 @@ struct ChatComposer: View {
     @Binding var attachments: [DraftChatAttachment]
     @Binding var focused: Bool
     @Binding var mode: ComposerMode
+    @Binding var toolError: String?
     let canChooseMode: Bool
     let supportsContextUsage: Bool
     let showsInlineSessionTools: Bool
@@ -49,7 +50,6 @@ struct ChatComposer: View {
     @State private var uploadURL: URL?
     @State private var canInterrupt = false
     @State private var requestedStop = false
-    @State private var toolError: String?
     @State private var dismissed: SlashTrigger?
     @State private var options: [SlashOption] = []
     @State private var displayed: SlashTrigger?
@@ -198,7 +198,6 @@ struct ChatComposer: View {
             if trigger != nil, displayed == trigger, let lookupError {
                 WorkspaceStatusNotice(lookupError, icon: "exclamationmark.circle", actionTitle: "Retry") { retry += 1 }
             }
-            if let toolError { WorkspaceStatusNotice(toolError, icon: "exclamationmark.circle") }
             if uploadingAttachment {
                 ProgressView("Attaching file")
                     .padding(12)
@@ -332,7 +331,7 @@ struct ChatComposer: View {
                 let descriptor = try await api.controls(for: runner)
                 try Task.checkCancellation()
                 canInterrupt = descriptor.supports("interrupt")
-            } catch { if !Task.isCancelled { canInterrupt = false; toolError = error.localizedDescription } }
+            } catch { if !Task.isCancelled { canInterrupt = false } }
         }
         .task(id: ContextMeterPoll(source: contextSource, bump: contextBump)) {
             await pollContext(contextSource, debounce: contextBump > 0)

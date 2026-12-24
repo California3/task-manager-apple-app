@@ -3,7 +3,7 @@ import CloudKit
 import CryptoKit
 
 enum BridgeClientIssue: LocalizedError {
-    case noBridge, keyPending, resultPending(UUID), resultUncertain(UUID), invalidResponse, expired
+    case noBridge, keyPending, resultPending(UUID), resultUncertain(UUID), invalidResponse, expired, interactionUpgradeRequired
     var errorDescription: String? {
         switch self {
         case .noBridge: "No enabled iCloud Bridge is currently available for this server."
@@ -12,6 +12,7 @@ enum BridgeClientIssue: LocalizedError {
         case .resultUncertain: "The server may have received this request. Check its outcome before retrying."
         case .invalidResponse: "The Bridge returned an invalid response."
         case .expired: "This Bridge request expired before being executed."
+        case .interactionUpgradeRequired: "Update Task Manager Bridge on the Mac to answer live interactive cards through iCloud."
         }
     }
 }
@@ -280,12 +281,16 @@ actor BridgeClient: BridgeClientTransport {
         let discovered = try await availability(for: route)
         // A host heartbeat can be published while lookup is in flight.
         let now = Date()
-        let candidates = discovered.filter { $0.available(at: now, for: operation) }
+        let available = discovered.filter { $0.available(at: now, for: operation) }
+        let candidates = available.filter { !payload.requiresInteractionSupport || ($0.interactionVersion ?? 0) >= 1 }
             .sorted { lhs, rhs in
                 if lhs.lastSeen != rhs.lastSeen { return lhs.lastSeen > rhs.lastSeen }
                 return lhs.bridgeID.uuidString < rhs.bridgeID.uuidString
             }
-        guard let chosen = candidates.first else { throw BridgeClientIssue.noBridge }
+        guard let chosen = candidates.first else {
+            if payload.requiresInteractionSupport && !available.isEmpty { throw BridgeClientIssue.interactionUpgradeRequired }
+            throw BridgeClientIssue.noBridge
+        }
         guard try BridgeSharedKeychain.bridgeKey(chosen.bridgeID) != nil else { throw BridgeClientIssue.keyPending }
         return .init(request: BridgeRequestEnvelope(route: route, bridgeID: chosen.bridgeID,
                          created: now, operation: operation, payload: payload))

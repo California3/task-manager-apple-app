@@ -9,6 +9,72 @@ import Security
 import Network
 #endif
 
+/// A transient replay of currently pending server events. No transcript-only
+/// tool may be treated as a live request, and this value is never persisted
+/// in the ordinary Bridge presentation cache.
+struct BridgeInteractionFrames: Codable, Sendable {
+    let frames: [Data]
+    var permissions: [ChatPermissionRequest] {
+        frames.compactMap { try? JSONDecoder().decode(ChatPermissionRequest.self, from: $0) }
+    }
+    var questions: [RunnerQuestion] {
+        frames.compactMap { try? JSONDecoder().decode(RunnerQuestion.self, from: $0) }
+    }
+}
+
+struct BridgeInteractionSelection: Codable, Sendable {
+    let runner: String
+    let kind: String
+    let id: String
+    var tool: String? = nil
+    var behavior: String? = nil
+    var mode: String? = nil
+    var content: String? = nil
+    var value: String? = nil
+    var confirmed: Bool? = nil
+    var cancelled: Bool? = nil
+}
+
+#if canImport(Darwin)
+private actor BridgeInteractionCollector {
+    private var events: [String: Data] = [:]
+    func accept(_ line: String) {
+        guard line.hasPrefix("data:"), line.utf8.count <= 96 * 1024 else { return }
+        let data = Data(line.dropFirst(5).utf8)
+        guard let frame = try? JSONDecoder().decode(ChatFrame.self, from: data) else { return }
+        switch frame.type {
+        case "sdk_permission_request":
+            if let request = try? JSONDecoder().decode(ChatPermissionRequest.self, from: data),
+               !request.id.isEmpty, !request.tool.isEmpty, events.count < 16 {
+                events["permission:" + request.id] = data
+            }
+        case "runner_ui_request":
+            if let question = try? JSONDecoder().decode(RunnerQuestion.self, from: data),
+               !question.id.isEmpty, events.count < 16 {
+                events["runner:" + question.id] = data
+            }
+        case "jsonl":
+            for result in (frame.events ?? []).flatMap(\.toolResults) {
+                events["permission:" + result.callID] = nil
+            }
+        case "exit", "sdk_turn_done": events.removeAll()
+        case "sdk_busy":
+            if frame.busy == false { events.removeAll() }
+        default: break
+        }
+    }
+    func snapshot() -> BridgeInteractionFrames {
+        var bytes = 0
+        let frames = events.sorted { $0.key < $1.key }.compactMap { pair -> Data? in
+            guard bytes + pair.value.count <= 128 * 1024 else { return nil }
+            bytes += pair.value.count
+            return pair.value
+        }
+        return .init(frames: frames)
+    }
+}
+#endif
+
 struct WorkItem: Identifiable {
     enum Kind: String, CaseIterable, Identifiable {
         case tasks, todos
@@ -346,6 +412,13 @@ struct TaskManagerAPI {
     func currentRouteMode() async -> String { await routeMode?() ?? "connected" }
     func bridgeMetrics() async -> BridgeClientMetrics? { await bridgeMetricsProvider?() }
     func clearLocalBridgeCache() async { await bridgeCacheClearer?() }
+    /// Explicit Retry uses the same authenticated configured path as the
+    /// regular recovery probe, even for a deferred Bridge-only presentation.
+    /// It does not send a mutation or expose a raw transport.
+    func retryNormalRoute() async {
+        guard !Task.isCancelled, let normalRouteProbe else { return }
+        _ = await normalRouteProbe()
+    }
     func normalRouteAvailable() async -> Bool {
         // A deferred value has no authenticated raw/web transport. The root
         // replaces it with materializedNormalRoute() before opening WebViews.
@@ -1752,6 +1825,77 @@ struct TaskManagerAPI {
     }
     #endif
 
+    /// Synthetic, strictly bounded bridge-only operation. The host handles
+    /// this locally via the configured authenticated connection; it is not a
+    /// new service endpoint and never reads a cached transcript as authority.
+    func bridgePendingInteractions(in sid: String, runner: String) async throws -> BridgeInteractionFrames {
+        guard ["sdk", "codex", "pi"].contains(runner) else { throw Failure.invalidResponse }
+        return try await request(["api","claudes",sid,"bridge-interactions"],
+                                 query: [.init(name: "runner", value: runner)], timeout: 15)
+    }
+
+    func answerBridgeInteraction(in sid: String, selection: BridgeInteractionSelection) async throws {
+        struct Reply: Decodable { let ok: Bool }
+        let reply: Reply = try await request(["api","claudes",sid,"bridge-interactions"],
+            method: "POST", body: try JSONEncoder().encode(selection), timeout: 20)
+        guard reply.ok else { throw ChatPermissionIssue.noLongerConfirmed }
+    }
+
+#if canImport(Darwin)
+    private func directPendingInteractions(in sid: String, runner: String) async throws -> BridgeInteractionFrames {
+        let state = try await sessionState(sid, runner: runner, timeout: 4)
+        // The service's stream can implicitly start a runner. Never attach
+        // to a known stopped or locked session merely to inspect a card.
+        guard state.running, !state.locked else { throw ChatPermissionIssue.noLongerConfirmed }
+        let collector = BridgeInteractionCollector()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                let lines = try await liveLines(sid)
+                for try await line in lines {
+                    try Task.checkCancellation()
+                    await collector.accept(line)
+                }
+            }
+            group.addTask { try await Task.sleep(for: .seconds(3)) }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+        let current = try await sessionState(sid, runner: runner, timeout: 4)
+        guard current.running, !current.locked else { throw ChatPermissionIssue.noLongerConfirmed }
+        return await collector.snapshot()
+    }
+
+    private func verifiedInteractiveAnswer(in sid: String, selection: BridgeInteractionSelection) async throws {
+        guard ["sdk", "codex", "pi"].contains(selection.runner), !selection.id.isEmpty,
+              selection.id.utf8.count <= 256 else { throw ChatPermissionIssue.noLongerConfirmed }
+        // Re-verify the exact live request at execution time, not at the
+        // moment a phone read its last CloudKit snapshot. It may have already
+        // been answered on another device. Never automatically retry.
+        let live = try await directPendingInteractions(in: sid, runner: selection.runner)
+        if selection.kind == "permission", selection.runner != "pi",
+           let request = live.permissions.first(where: { $0.id == selection.id && $0.tool == selection.tool }),
+           let behavior = selection.behavior, ["allow","deny"].contains(behavior),
+           selection.value == nil, selection.confirmed == nil, selection.cancelled == nil {
+            guard request.tool != "AskUserQuestion" || behavior == "deny",
+                  selection.mode == nil || (request.tool == "ExitPlanMode" && behavior == "allow" && selection.mode == "default"),
+                  behavior == "deny" ? selection.content != nil : selection.content == nil
+            else { throw ChatPermissionIssue.noLongerConfirmed }
+            try await answerChatPermission(in: sid, toolUseID: request.id, allow: behavior == "allow",
+                                           mode: selection.mode, content: selection.content)
+        } else if selection.kind == "runner", selection.runner == "pi",
+                  selection.tool == nil, selection.behavior == nil, selection.mode == nil, selection.content == nil,
+                  let question = live.questions.first(where: { $0.id == selection.id }) {
+            let choice: RunnerQuestion.Choice
+            if let value = selection.value, selection.confirmed == nil, selection.cancelled == nil { choice = .value(value) }
+            else if let confirmed = selection.confirmed, selection.value == nil, selection.cancelled == nil { choice = .confirmed(confirmed) }
+            else if selection.cancelled == true, selection.value == nil, selection.confirmed == nil { choice = .cancelled }
+            else { throw ChatPermissionIssue.noLongerConfirmed }
+            guard question.accepts(choice) else { throw ChatPermissionIssue.noLongerConfirmed }
+            try await answerRunnerQuestion(in: sid, request: question, choice: choice)
+        } else { throw ChatPermissionIssue.noLongerConfirmed }
+    }
+#endif
+
     func answerChatPermission(in sid: String, toolUseID: String, allow: Bool,
                               mode: String? = nil, content: String? = nil) async throws {
         struct Reply: Decodable { let ok: Bool }
@@ -1838,6 +1982,33 @@ struct TaskManagerAPI {
         let (segments, query, method, body, contentType, headers, rawText, timeout, includeToken) =
             (call.segments, call.query, call.method, call.body, call.contentType, call.headers,
              call.rawText, call.timeout, call.includeToken)
+        #if canImport(Darwin)
+        if segments.count == 4, segments[0...1] == ["api", "claudes"], segments[3] == "bridge-interactions" {
+            guard includeToken, headers.isEmpty, !rawText,
+                  contentType == nil || contentType == "application/json" else { throw Failure.invalidURL }
+            let sid = segments[2]
+            if (method ?? "GET") == "GET", body == nil, query.count == 1,
+               query[0].name == "runner", let runner = query[0].value,
+               ["sdk", "codex", "pi"].contains(runner) {
+                do {
+                    let value = try await directPendingInteractions(in: sid, runner: runner)
+                    return (200, try JSONEncoder().encode(value), [:])
+                } catch ChatPermissionIssue.noLongerConfirmed {
+                    return (409, Data(), [:])
+                }
+            }
+            if method == "POST", query.isEmpty, let body, body.count <= 128 * 1024 {
+                let selection = try JSONDecoder().decode(BridgeInteractionSelection.self, from: body)
+                do {
+                    try await verifiedInteractiveAnswer(in: sid, selection: selection)
+                    return (200, Data(#"{"ok":true}"#.utf8), [:])
+                } catch ChatPermissionIssue.noLongerConfirmed {
+                    return (409, Data(), [:])
+                }
+            }
+            throw Failure.invalidURL
+        }
+        #endif
         guard var request = makeRequest(segments, query: query, body: body) else { throw Failure.invalidURL }
         if !includeToken { request.setValue(nil, forHTTPHeaderField: "Authorization") }
         request.timeoutInterval = timeout

@@ -176,6 +176,8 @@ struct ChatPermissionDecisionCard: View {
     let call: ChatToolCall
     let pending: Bool
     let result: ChatToolResult?
+    var waitingStatus: String? = nil
+    var retryPending: (() -> Void)? = nil
     let submit: (Bool, String?, String?) async throws -> Void
     @State private var proposed: Decision?
     @State private var note = ""
@@ -224,6 +226,11 @@ struct ChatPermissionDecisionCard: View {
                         VStack(alignment: .leading) { choices }
                     }
                     .disabled(busy)
+                }
+            } else if result == nil, let waitingStatus {
+                HStack {
+                    Text(verbatim: waitingStatus).font(.footnote).foregroundStyle(.secondary)
+                    if let retryPending { Button("Retry", action: retryPending).buttonStyle(.bordered) }
                 }
             } else if result == nil {
                 Text("No response required here.").font(.footnote).foregroundStyle(.secondary)

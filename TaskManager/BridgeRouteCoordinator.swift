@@ -575,9 +575,11 @@ actor BridgeRouteCoordinator {
     func checkNormalRoute() async -> Bool {
         do {
             try await configuredClient().checkConnection()
+            guard !Task.isCancelled else { return false }
             recordDirect(.connected); invalidateReads(rejectEarlierSnapshots: false)
             return true
         } catch {
+            guard !Task.isCancelled else { return false }
             if BridgeFailureClassifier.classify(error) == .networkUnavailable {
                 if mode == .connected { mode = .offline }
                 directProbeAfter = Date().addingTimeInterval(outageCooldown)
@@ -970,6 +972,7 @@ actor BridgeRouteCoordinator {
         try Task.checkCancellation()
         let handle: BridgePendingHandle
         do { handle = try await cloud.prepare(route: route, operation: operation, payload: payload) }
+        catch BridgeClientIssue.interactionUpgradeRequired { throw BridgeClientIssue.interactionUpgradeRequired }
         catch { recordBridge(.offline, epoch: bridgeEpoch); throw error }
         // Re-check both just before creating a request. An account switch or
         // changed server opt-in between discovery and send is not permission.
@@ -1021,7 +1024,11 @@ actor BridgeRouteCoordinator {
             recordBridge(.bridged, epoch: bridgeEpoch)
             return (status, response, [:])
         case .failed:
-            recordBridge(.offline, epoch: bridgeEpoch)
+            if payload.requiresInteractionSupport && reply.httpStatus == 409 {
+                recordBridge(.bridged, epoch: bridgeEpoch)
+            } else {
+                recordBridge(.offline, epoch: bridgeEpoch)
+            }
             try? await cloud.acknowledge(handle)
             if let status = reply.httpStatus, !(200..<300).contains(status) {
                 return (status, Data(), [:])

@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 /// Shared wire contract. A bridge receives a typed operation, never a URL,
 /// arbitrary method, credentials, or caller-supplied authorization headers.
@@ -58,6 +59,8 @@ struct BridgeAvailability: Codable, Equatable, Sendable {
     var hostName: String? = nil
     // Optional, encrypted list snapshot; older clients ignore this field.
     var sealedReadSnapshot: Data? = nil
+    // Optional for compatibility with earlier Apple clients and Mac hosts.
+    var interactionVersion: Int? = nil
 
     func available(at now: Date, for operation: BridgeOperation, maxAge: TimeInterval = 120) -> Bool {
         enabled && route.valid && supported.contains(operation) &&
@@ -74,6 +77,10 @@ struct BridgePayload: Codable, Equatable, Sendable {
     var nativeMutation: BridgeNativeMutation? = nil
     var download: BridgeAttachmentRequest? = nil
     var mail: BridgeMailMessageRequest? = nil
+
+    var requiresInteractionSupport: Bool {
+        nativeRead?.resource == .interactions || nativeMutation?.resource == .interactionAnswer
+    }
 
     func valid(for operation: BridgeOperation) -> Bool {
         let validSession = sessionID.map { id in
@@ -113,7 +120,7 @@ struct BridgePayload: Codable, Equatable, Sendable {
 /// Reviewed native GET endpoints. IDs occupy only predefined positions;
 /// a caller cannot send an arbitrary URL, header, path or HTTP method.
 enum BridgeReadResource: String, Codable, CaseIterable, Sendable {
-    case sessions, session, groups, runners, runner, messages, messageSearch
+    case sessions, session, groups, runners, runner, messages, messageSearch, interactions
     case queue, pins, timeline, reports, report, subagents, nativeTasks, costs, context, artifacts
     case tasks, task, taskLogs, taskFeedback, todos, todo, todoQuestions
     case wikiPages, wikiSearch, wikiPage, wikiInputs, wikiInput
@@ -124,6 +131,7 @@ enum BridgeReadResource: String, Codable, CaseIterable, Sendable {
         switch self {
         case .sessions: ["api", "claudes"]
         case .session: ["api", "claudes", "{}"]
+        case .interactions: ["api", "claudes", "{}", "bridge-interactions"]
         case .groups: ["api", "claudes", "groups"]
         case .runners: ["api", "claudes", "runners"]
         case .runner: ["api", "claudes", "runners", "{}"]
@@ -170,6 +178,7 @@ enum BridgeReadResource: String, Codable, CaseIterable, Sendable {
     var queryKeys: Set<String> {
         switch self {
         case .sessions: ["light"]
+        case .interactions: ["runner"]
         case .messages: ["limit", "before", "max_field_bytes"]
         case .messageSearch: ["q", "limit"]
         case .subagents: ["include_done", "limit"]
@@ -408,6 +417,10 @@ struct BridgeNativeRead: Codable, Equatable, Sendable {
                   !id.contains(where: { $0.isWhitespace || $0.isNewline || "/\\%?#".contains($0) })
               }),
               query.count <= 8, Set(query.map(\.name)).count == query.count else { return false }
+        if resource == .interactions {
+            return query.count == 1 && query[0].name == "runner" &&
+                ["sdk", "codex", "pi"].contains(query[0].value)
+        }
         return query.allSatisfy { item in
             guard resource.queryKeys.contains(item.name), item.value.utf8.count <= 1024,
                   !item.value.contains(where: { $0.isNewline || $0.asciiValue == 0 }) else { return false }
@@ -457,7 +470,7 @@ struct BridgeNativeRead: Codable, Equatable, Sendable {
 enum BridgeMutationResource: String, Codable, CaseIterable, Sendable {
     case enqueue, popQueue, clearQueue, renameSession, starSession, createGroup, moveGroup,
          createTaskTodo, editTodo, doneTodo, todoQuestion, cancelTodo, resumeTodo,
-         tidyTodo, archiveTask, feedbackTask, saveWikiPage, wikiInput, retryWikiInput
+         tidyTodo, archiveTask, feedbackTask, saveWikiPage, wikiInput, retryWikiInput, interactionAnswer
 
     var method: String {
         switch self {
@@ -470,6 +483,7 @@ enum BridgeMutationResource: String, Codable, CaseIterable, Sendable {
     var template: [String] {
         switch self {
         case .enqueue, .clearQueue: ["api", "claudes", "{}", "queue"]
+        case .interactionAnswer: ["api", "claudes", "{}", "bridge-interactions"]
         case .popQueue: ["api", "claudes", "{}", "queue", "last"]
         case .renameSession: ["api", "claudes", "{}"]
         case .starSession: ["api", "claudes", "{}", "star"]
@@ -493,6 +507,7 @@ enum BridgeMutationResource: String, Codable, CaseIterable, Sendable {
     var bodyKeys: Set<String> {
         switch self {
         case .enqueue: ["message"]
+        case .interactionAnswer: ["runner", "kind", "id", "tool", "behavior", "mode", "content", "value", "confirmed", "cancelled"]
         case .renameSession: ["title"]
         case .starSession: ["starred"]
         case .createGroup: ["name"]
@@ -541,6 +556,26 @@ struct BridgeNativeMutation: Codable, Equatable, Sendable {
             return false
         }
         switch resource {
+        case .interactionAnswer:
+            guard let runner = fields["runner"] as? String, ["sdk","codex","pi"].contains(runner),
+                  let kind = fields["kind"] as? String, let id = fields["id"] as? String,
+                  !id.isEmpty, id.utf8.count <= 256, !id.contains(where: { $0.isNewline || $0.asciiValue == 0 }) else { return false }
+            if kind == "permission" {
+                guard runner != "pi", let tool = fields["tool"] as? String, !tool.isEmpty, tool.utf8.count <= 256,
+                      let behavior = fields["behavior"] as? String, ["allow","deny"].contains(behavior),
+                      Set(fields.keys).isSubset(of: ["runner","kind","id","tool","behavior","mode","content"]) else { return false }
+                if tool == "AskUserQuestion" && behavior != "deny" { return false }
+                if let mode = fields["mode"] { guard tool == "ExitPlanMode", behavior == "allow", mode as? String == "default" else { return false } }
+                return behavior == "deny" ? fields["content"] is String : fields["content"] == nil
+            }
+            guard kind == "runner", runner == "pi",
+                  Set(fields.keys).isSubset(of: ["runner","kind","id","value","confirmed","cancelled"]) else { return false }
+            let choices = ["value","confirmed","cancelled"].filter { fields[$0] != nil }
+            guard choices.count == 1 else { return false }
+            if fields["value"] is String { return true }
+            if let confirmed = fields["confirmed"] as? NSNumber, CFGetTypeID(confirmed) == CFBooleanGetTypeID() { return true }
+            if let cancelled = fields["cancelled"] as? NSNumber, CFGetTypeID(cancelled) == CFBooleanGetTypeID(), cancelled.boolValue { return true }
+            return false
         case .feedbackTask: return ["pause","resume","retry","cancel","note"].contains(fields["action"] as? String ?? "")
         case .saveWikiPage: return ["create_only","upsert"].contains(fields["mode"] as? String ?? "") &&
             fields["title"] is String && fields["content"] is String

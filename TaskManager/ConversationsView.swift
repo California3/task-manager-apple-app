@@ -135,6 +135,8 @@ struct ConversationsView: View {
     @State private var messageSearch: MessageSearch?
     @State private var messageSearchRetry = UUID()
     @State private var searchDestination: TaskManagerAPI.MessageSearchHit.ID?
+    @State private var conversationMounts: [String: UUID] = [:]
+    @State private var reloadProbeSession: String?
 
     private struct MessageSearch {
         let term: String
@@ -856,6 +858,18 @@ struct ConversationsView: View {
                     draftFiles: Binding(get: { draftFiles[sid] ?? [] }, set: { draftFiles[sid] = $0 }),
                     composerMode: Binding(get: { composerModes[sid] ?? .agent }, set: { composerModes[sid] = $0 }),
                     openFork: { branch in open(branch, select: selected == sid) },
+                    reloadConversation: {
+                        guard selected == sid else { return }
+                        readingAnchors[sid] = nil
+                        if searchDestination?.sessionID == sid { searchDestination = nil }
+                        reloadProbeSession = sid
+                        conversationMounts[sid] = UUID()
+                    },
+                    consumeReloadProbe: {
+                        guard reloadProbeSession == sid else { return false }
+                        reloadProbeSession = nil
+                        return true
+                    },
                     consumeNewSessionStart: {
                         guard newSessionStart == sid else { return false }
                         newSessionStart = nil
@@ -882,7 +896,7 @@ struct ConversationsView: View {
                         }
                     }
                 )
-                .id(sid)
+                .id(sid + "/" + (conversationMounts[sid]?.uuidString ?? "initial"))
             }
         } else if id != nil {
             ContentUnavailableView {
@@ -1693,6 +1707,8 @@ private struct TranscriptView: View {
     @Binding var draftFiles: [DraftChatAttachment]
     @Binding var composerMode: ComposerMode
     let openFork: (Conversation) -> Void
+    let reloadConversation: () -> Void
+    let consumeReloadProbe: () -> Bool
     let consumeNewSessionStart: () -> Bool
     let onDetailSurface: (Bool) -> Void
     let onReplyState: (Bool) -> Void
@@ -1780,6 +1796,23 @@ private struct TranscriptView: View {
     @State private var chatPermissionStreamOwner: UUID?
     @State private var runnerQuestionStreamOwner: UUID?
     @State private var runnerQuestions: [RunnerQuestion] = []
+    @State private var bridgedPermissions: [ChatPermissionRequest] = []
+    @State private var bridgedRunnerQuestions: [RunnerQuestion] = []
+    @State private var bridgeInteractionError: String?
+    @State private var bridgeInteractionRefresh = UUID()
+    @State private var bridgeInteractionVerifiedAt: Date?
+
+    private var bridgeCardsConfirmed: Bool {
+        bridgePolling && bridgeRunningConfirmed && scenePhase == .active &&
+            bridgeInteractionVerifiedAt.map { Date().timeIntervalSince($0) < 45 } == true
+    }
+    private var visiblePermissions: [ChatPermissionRequest] {
+        bridgePolling ? bridgedPermissions : chatPermissions
+    }
+    private var visibleRunnerQuestions: [RunnerQuestion] {
+        bridgePolling ? bridgedRunnerQuestions : runnerQuestions
+    }
+
     @State private var sendingRunnerQuestions: Set<String> = []
     @State private var answeredRunnerQuestions: Set<String> = []
     @State private var unconfirmedRunnerQuestions: Set<String> = []
@@ -1790,6 +1823,7 @@ private struct TranscriptView: View {
     @State private var compactPending = false
     @State private var reconnecting = false
     @State private var actionError: String?
+    @State private var composerActionError: String?
     @State private var floatingFooterHeight: CGFloat = 0
     @State private var generation = 0
     @State private var liveConfirmed = false
@@ -1813,11 +1847,11 @@ private struct TranscriptView: View {
     private var paused: Bool { !(liveConfirmed || normalRunningConfirmed || bridgeRunningConfirmed) && (conversation.running != true || serverStopped) }
 
     private var hasLiveAwaitingInput: Bool {
-        guard liveConfirmed, !serverStopped, conversation.locked != true else { return false }
-        let permission = chatPermissionStreamOwner != nil && chatPermissions.contains {
+        guard !serverStopped, conversation.locked != true else { return false }
+        let permission = (bridgeCardsConfirmed || (liveConfirmed && chatPermissionStreamOwner != nil)) && visiblePermissions.contains {
             !submittedChatPermissions.contains($0.id) && history.toolResults[$0.id] == nil
         }
-        let question = runnerQuestionStreamOwner != nil && runnerQuestions.contains {
+        let question = (bridgeCardsConfirmed || (liveConfirmed && runnerQuestionStreamOwner != nil)) && visibleRunnerQuestions.contains {
             !answeredRunnerQuestions.contains($0.id) && !unconfirmedRunnerQuestions.contains($0.id)
         }
         return permission || question
@@ -1856,6 +1890,9 @@ private struct TranscriptView: View {
     @State private var transcriptViewportID = UUID()
     @State private var transcriptReloadRequest: UUID?
     @State private var initialProgressVisible = false
+    @State private var initialTranscriptPresented = false
+    @State private var retryConfiguredRoute = false
+    @State private var explicitResumeRequested = false
     @State private var initialHistoryError: String?
     @State private var initialLifecycleSettled = false
 
@@ -1952,15 +1989,39 @@ private struct TranscriptView: View {
         TailLayoutPass(viewport: TailViewport(request: tailRequest, revision: viewportRevision,
                                               keyboardFocused: composerFocused),
                        canAnchor: scenePhase == .active && historyIdle && navigation.tracksBottom && !historyTrackingPull
-                           && (!history.turns.isEmpty || !livePreview.isEmpty))
+                           && !settlingInitialTail && (!history.turns.isEmpty || !livePreview.isEmpty))
     }
 
     private var hasTranscriptContent: Bool {
-        !history.turns.isEmpty || !livePreview.isEmpty || !chatPermissions.isEmpty || !runnerQuestions.isEmpty
+        !history.turns.isEmpty || !livePreview.isEmpty || !visiblePermissions.isEmpty || !visibleRunnerQuestions.isEmpty
     }
 
     private var waitingForInitialHistory: Bool {
         !history.loaded && !hasTranscriptContent && initialHistoryError == nil
+    }
+
+    // Hold the first latest-message presentation behind the existing
+    // skeleton until measured floating controls and terminal anchor agree.
+    // Subsequent scrolling, live messages and restored reading positions are
+    // not gated by this one-time first-frame operation.
+    private var settlingInitialTail: Bool {
+        !initialTranscriptPresented && history.loaded && hasTranscriptContent &&
+            navigation.target == nil && navigation.tracksBottom
+    }
+
+    private struct InitialTailPass: Equatable {
+        let settling: Bool
+        let loaded: Bool
+        let footer: CGFloat
+        let folded: Bool
+        let mode: Bool
+        let revision: Int
+    }
+
+    private var initialTailPass: InitialTailPass {
+        .init(settling: settlingInitialTail, loaded: history.loaded,
+              footer: floatingFooterHeight, folded: tabletopDivision != nil,
+              mode: canChooseMode, revision: viewportRevision)
     }
 
     private func returnToSessionActivity() {
@@ -1983,30 +2044,36 @@ private struct TranscriptView: View {
     }
 
     private var orphanedChatPermissions: [ChatPermissionRequest] {
-        guard !chatPermissions.isEmpty else { return [] }
+        guard !visiblePermissions.isEmpty else { return [] }
         let rendered = Set(history.turns.flatMap { event in
             event.assistantParts.compactMap { part -> String? in
                 if case .tool(let call) = part { return call.id }
                 return nil
             }
         })
-        return chatPermissions.filter { !rendered.contains($0.id) && history.toolResults[$0.id] == nil }
+        return visiblePermissions.filter { !rendered.contains($0.id) && history.toolResults[$0.id] == nil }
     }
 
     @ViewBuilder private func permissionOrTool(_ call: ChatToolCall) -> some View {
         let result = history.toolResults[call.id]
-        let request = chatPermissions.first { $0.id == call.id && $0.tool == call.name }
-        let pending = request != nil && result == nil && chatPermissionStreamOwner != nil &&
-            scenePhase == .active && liveConfirmed && !serverStopped &&
+        let request = visiblePermissions.first { $0.id == call.id && $0.tool == call.name }
+        let confirmed = bridgeCardsConfirmed || (chatPermissionStreamOwner != nil && liveConfirmed)
+        let pending = request != nil && result == nil && confirmed &&
+            scenePhase == .active && !serverStopped &&
             conversation.locked != true && !submittedChatPermissions.contains(call.id)
         let actual = request?.call ?? call
+        let checking = !pending && result == nil && conversation.awaitingUserQuestion == true &&
+            !submittedChatPermissions.contains(call.id)
+        let status = checking ? (bridgeInteractionError ?? "Confirming the session’s pending request…") : nil
         if call.name == "AskUserQuestion",
            let input = actual.input, let json = try? JSONEncoder().encode(input) {
-            AskUserQuestionCard(toolUseID: call.id, inputJSON: json, pending: pending, result: result?.text) { content in
+            AskUserQuestionCard(toolUseID: call.id, inputJSON: json, pending: pending, result: result?.text,
+                waitingStatus: status, retryPending: checking ? { bridgeInteractionRefresh = UUID(); if !bridgePolling { generation += 1 } } : nil) { content in
                 try await submitChatPermission(call, allow: false, content: content)
             }
-        } else if call.name == "ExitPlanMode" || request != nil {
-            ChatPermissionDecisionCard(call: actual, pending: pending, result: result) { allow, mode, content in
+        } else if call.name == "ExitPlanMode" || request != nil || submittedChatPermissions.contains(call.id) {
+            ChatPermissionDecisionCard(call: actual, pending: pending, result: result,
+                waitingStatus: status, retryPending: checking ? { bridgeInteractionRefresh = UUID(); if !bridgePolling { generation += 1 } } : nil) { allow, mode, content in
                 try await submitChatPermission(call, allow: allow, mode: mode, content: content)
             }
         } else {
@@ -2016,47 +2083,68 @@ private struct TranscriptView: View {
 
     @MainActor private func submitChatPermission(_ call: ChatToolCall, allow: Bool,
                                                mode: String? = nil, content: String? = nil) async throws {
-        guard scenePhase == .active, chatPermissionStreamOwner != nil, liveConfirmed,
+        let useBridge = bridgeCardsConfirmed
+        guard scenePhase == .active, useBridge || (chatPermissionStreamOwner != nil && liveConfirmed),
               !serverStopped, conversation.locked != true, history.toolResults[call.id] == nil,
-              chatPermissions.contains(where: { $0.id == call.id && $0.tool == call.name }),
+              visiblePermissions.contains(where: { $0.id == call.id && $0.tool == call.name }),
               !submittedChatPermissions.contains(call.id),
               sendingChatPermissions.insert(call.id).inserted else { throw ChatPermissionIssue.noLongerConfirmed }
         defer { sendingChatPermissions.remove(call.id) }
         do {
-            try await api.answerChatPermission(in: conversation.id, toolUseID: call.id,
-                                               allow: allow, mode: mode, content: content)
+            if useBridge, let runner = conversation.runner {
+                try await api.answerBridgeInteraction(in: conversation.id, selection: .init(runner: runner,
+                    kind: "permission", id: call.id, tool: call.name, behavior: allow ? "allow" : "deny",
+                    mode: mode, content: content))
+            } else {
+                try await api.answerChatPermission(in: conversation.id, toolUseID: call.id,
+                                                   allow: allow, mode: mode, content: content)
+            }
         } catch {
             if TaskManagerAPI.sendResultIsUncertain(error) {
                 // A reply could have been accepted before the connection failed. The
                 // server must emit this request again before another deliberate attempt.
                 chatPermissions.removeAll { $0.id == call.id }
+                bridgedPermissions.removeAll { $0.id == call.id }
+                bridgeInteractionRefresh = UUID()
                 throw ChatPermissionIssue.noLongerConfirmed
             }
             throw error
         }
         submittedChatPermissions.insert(call.id)
+        if useBridge { bridgeInteractionRefresh = UUID() }
         if navigation.tracksBottom { tailRequest += 1 }
         // Keep a pre-transcript card visible until its transcript record arrives.
     }
 
     @MainActor private func submitRunnerQuestion(_ question: RunnerQuestion, choice: RunnerQuestion.Choice) async throws {
-        guard conversation.runner == "pi", let owner = runnerQuestionStreamOwner, liveConfirmed,
+        let useBridge = bridgeCardsConfirmed
+        let owner = runnerQuestionStreamOwner
+        guard conversation.runner == "pi", useBridge || (owner != nil && liveConfirmed),
               !serverStopped, conversation.locked != true,
-              scenePhase == .active, runnerQuestions.contains(question),
+              scenePhase == .active, visibleRunnerQuestions.contains(question),
               !answeredRunnerQuestions.contains(question.id), !unconfirmedRunnerQuestions.contains(question.id),
               sendingRunnerQuestions.insert(question.id).inserted else { throw ChatPermissionIssue.noLongerConfirmed }
         defer { sendingRunnerQuestions.remove(question.id) }
         do {
-            try await api.answerRunnerQuestion(in: conversation.id, request: question, choice: choice)
+            if useBridge, let answer = question.answer(choice) {
+                try await api.answerBridgeInteraction(in: conversation.id, selection: .init(runner: "pi",
+                    kind: "runner", id: answer.id, value: answer.value, confirmed: answer.confirmed, cancelled: answer.cancelled))
+            } else {
+                try await api.answerRunnerQuestion(in: conversation.id, request: question, choice: choice)
+            }
         } catch {
             if TaskManagerAPI.sendResultIsUncertain(error) {
-                if runnerQuestionStreamOwner == owner { unconfirmedRunnerQuestions.insert(question.id) }
+                if useBridge || runnerQuestionStreamOwner == owner { unconfirmedRunnerQuestions.insert(question.id) }
+                bridgeInteractionRefresh = UUID()
                 throw ChatPermissionIssue.noLongerConfirmed
             }
             throw error
         }
         answeredRunnerQuestions.insert(question.id)
-        if runnerQuestionStreamOwner == owner { runnerQuestions.removeAll { $0.id == question.id } }
+        if useBridge {
+            bridgedRunnerQuestions.removeAll { $0.id == question.id }
+            bridgeInteractionRefresh = UUID()
+        } else if runnerQuestionStreamOwner == owner { runnerQuestions.removeAll { $0.id == question.id } }
         if navigation.tracksBottom { tailRequest += 1 }
     }
 
@@ -2210,9 +2298,9 @@ private struct TranscriptView: View {
             permissionOrTool(request.call)
                 .padding(.bottom, 8)
         }
-        ForEach(runnerQuestions) { question in
+        ForEach(visibleRunnerQuestions) { question in
             RunnerQuestionCard(request: question,
-                               isPending: runnerQuestionStreamOwner != nil && liveConfirmed
+                               isPending: (bridgeCardsConfirmed || (runnerQuestionStreamOwner != nil && liveConfirmed))
                                    && !serverStopped && scenePhase == .active
                                    && !unconfirmedRunnerQuestions.contains(question.id)) { choice in
                 try await submitRunnerQuestion(question, choice: choice)
@@ -2241,6 +2329,10 @@ private struct TranscriptView: View {
         let immersive = tabletopDivision == nil
         let glassOverlap = immersive ? floatingFooterHeight : 0
         let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
+        let initialFailure = initialHistoryError != nil && !history.loaded && !hasTranscriptContent
+        let routeUnavailable = BridgeRoutingError.unavailable.localizedDescription
+        let routeFailed = reconnecting || actionError == routeUnavailable || composerActionError == routeUnavailable
+        let separateActionError = [actionError, composerActionError].compactMap { $0 }.first { $0 != routeUnavailable }
         let layout: AnyLayout
         if let tabletopDivision {
             layout = AnyLayout(DuoTabletopChatLayout(division: tabletopDivision))
@@ -2250,6 +2342,9 @@ private struct TranscriptView: View {
         return layout {
             ScrollView {
                 transcriptStack(glassOverlap: glassOverlap)
+                .opacity(settlingInitialTail ? 0 : 1)
+                .accessibilityHidden(settlingInitialTail)
+                .allowsHitTesting(!settlingInitialTail)
                 .padding(.horizontal, wideWorkspace ? 22 : 16)
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
@@ -2371,7 +2466,7 @@ private struct TranscriptView: View {
                     .modifier(WorkspaceNoticeSurface(raised: true))
                     .padding(.horizontal, 16)
                     .accessibilityIdentifier("chat-viewport-recovery-notice")
-                } else if waitingForInitialHistory && initialProgressVisible {
+                } else if (waitingForInitialHistory && initialProgressVisible) || settlingInitialTail {
                     ChatHistorySkeleton(wide: wideWorkspace, bottomClearance: glassOverlap)
                 } else if history.loaded && !hasTranscriptContent, let target = navigation.target {
                     VStack(spacing: 10) {
@@ -2419,9 +2514,10 @@ private struct TranscriptView: View {
                     } description: {
                         Text(initialHistoryError)
                     } actions: {
-                        Button("Retry") { generation += 1 }
+                        Button("Retry", action: retryConversationConnection)
                             .accessibilityIdentifier("chat-retry-history")
                     }
+                    .padding(.bottom, glassOverlap)
                 }
             }
             .task(id: olderRequest) {
@@ -2439,7 +2535,7 @@ private struct TranscriptView: View {
                 // Transient notices do not participate in the composer or
                 // transcript layout. Keep the bottom reading anchor and
                 // glass controls exactly where they were before the notice.
-                if showsLookup || menuNotice != nil || actionError != nil || reconnecting || bridgePolling {
+                if !initialFailure && (showsLookup || menuNotice != nil || separateActionError != nil || routeFailed || bridgePolling) {
                     VStack(alignment: .leading, spacing: 6) {
                         if showsLookup, let target = navigation.target {
                             HStack(spacing: 8) {
@@ -2462,21 +2558,17 @@ private struct TranscriptView: View {
                             .padding(.horizontal, 12)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .modifier(WorkspaceNoticeSurface())
-                        }
-                        if let menuNotice {
-                            WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
-                        }
-                        if let actionError {
-                            WorkspaceStatusNotice(actionError, icon: "exclamationmark.circle")
-                        }
-                        if bridgePolling && !reconnecting {
-                            WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
-                                                  identifier: "chat-bridge-sync")
-                        }
-                        if reconnecting {
+                        } else if let separateActionError {
+                            WorkspaceStatusNotice(separateActionError, icon: "exclamationmark.circle")
+                        } else if routeFailed {
                             WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
                                                   identifier: "chat-stream-error", actionTitle: "Retry now",
-                                                  actionIdentifier: "chat-stream-reconnect") { generation += 1 }
+                                                  actionIdentifier: "chat-stream-reconnect", action: retryConversationConnection)
+                        } else if let menuNotice {
+                            WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
+                        } else if bridgePolling {
+                            WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
+                                                  identifier: "chat-bridge-sync")
                         }
                     }
                     .padding(.horizontal, wideWorkspace ? 22 : 14)
@@ -2541,6 +2633,27 @@ private struct TranscriptView: View {
             .onScrollGeometryChange(for: Viewport.self) { Viewport($0) } action: { _, _ in
                 if navigation.tracksBottom { viewportRevision += 1 }
             }
+            .task(id: initialTailPass) {
+                guard !initialTranscriptPresented, history.loaded else { return }
+                let pass = initialTailPass
+                guard pass.settling else {
+                    // Empty chats and explicit reading-position restores do
+                    // not wait for a new latest-message anchor.
+                    initialTranscriptPresented = true
+                    return
+                }
+                guard pass.folded || pass.footer > 0 else { return }
+                // One quiet layout interval accommodates measurements of the
+                // status rail, composer and keyboard. Keep the real rows
+                // mounted but invisible until the final anchor is placed.
+                do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+                guard !Task.isCancelled, pass == initialTailPass else { return }
+                scrollToTranscriptEnd(useTailRow: true)
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+                guard !Task.isCancelled, pass == initialTailPass else { return }
+                lastAnchoredViewport = tailLayoutPass.viewport
+                initialTranscriptPresented = true
+            }
             .task(id: tailLayoutPass) {
                 let pass = tailLayoutPass
                 guard pass.canAnchor, pass.viewport != lastAnchoredViewport else { return }
@@ -2589,6 +2702,7 @@ private struct TranscriptView: View {
                                 Button("Resume") {
                                     guard paused, !resuming else { return }
                                     resuming = true
+                                    explicitResumeRequested = true
                                     actionError = nil
                                     generation += 1
                                 }
@@ -2605,7 +2719,7 @@ private struct TranscriptView: View {
                     } else if supportsComposer {
                         ChatComposer(api: api, conversation: conversation, draft: $draft, selection: $draftSelection,
                                      attachments: $draftFiles, focused: $composerFocused,
-                                     mode: $composerMode, canChooseMode: canChooseMode,
+                                     mode: $composerMode, toolError: $composerActionError, canChooseMode: canChooseMode,
                                      supportsContextUsage: supportsContextUsage && canLoadAuxiliary && !showsSessionDetails
                                          && !showsWorkspaceFiles && detailPage == .chat && panel == nil
                                          && inlineArtifactReference == nil,
@@ -2652,6 +2766,9 @@ private struct TranscriptView: View {
                     // send receipt. Keep those per-message errors intact.
                     if actionError == BridgeRoutingError.unavailable.localizedDescription {
                         actionError = nil
+                    }
+                    if composerActionError == BridgeRoutingError.unavailable.localizedDescription {
+                        composerActionError = nil
                     }
                     if mode == "connected", bridgePolling {
                         bridgePolling = false
@@ -2972,7 +3089,65 @@ private struct TranscriptView: View {
                   event.userInfo?["isLatestHistory"] as? Bool == true else { return }
             Task { try? await refreshHistory() }
         }
-        .task(id: generation) { await connect() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                // A suspended SSE connection cannot be trusted after iOS
+                // resumes. Keep the transcript and draft, restart only the
+                // read/stream owner when the scene becomes active again.
+                retryConfiguredRoute = true
+            }
+        }
+        .task(id: [generation, scenePhase == .active ? 1 : 0]) {
+            guard scenePhase == .active else { return }
+            let reloadProbe = consumeReloadProbe()
+            let probe = retryConfiguredRoute || reloadProbe
+            retryConfiguredRoute = false
+            if probe, await api.currentRouteMode() != "connected" {
+                await api.retryNormalRoute()
+            }
+            guard !Task.isCancelled else { return }
+            await connect()
+        }
+        .task(id: "\(bridgePolling && bridgeRunningConfirmed && chatTabVisible && scenePhase == .active && conversation.awaitingUserQuestion == true)/\(bridgeInteractionRefresh)") {
+            bridgeInteractionVerifiedAt = nil
+            guard bridgePolling, bridgeRunningConfirmed, chatTabVisible, scenePhase == .active,
+                  conversation.awaitingUserQuestion == true,
+                  let runner = conversation.runner, ["sdk", "codex", "pi"].contains(runner) else {
+                bridgedPermissions.removeAll(); bridgedRunnerQuestions.removeAll()
+                bridgeInteractionError = nil
+                return
+            }
+            while !Task.isCancelled {
+                do {
+                    let snapshot = try await api.bridgePendingInteractions(in: conversation.id, runner: runner)
+                    guard !Task.isCancelled, bridgePolling, bridgeRunningConfirmed else { return }
+                    let stillPending = snapshot.permissions.filter { !submittedChatPermissions.contains($0.id) && history.toolResults[$0.id] == nil }
+                    bridgedPermissions = stillPending
+                    bridgedRunnerQuestions = snapshot.questions.filter { !answeredRunnerQuestions.contains($0.id) }
+                    bridgeInteractionVerifiedAt = Date()
+                    bridgeInteractionError = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    bridgeInteractionVerifiedAt = nil
+                    bridgeInteractionError = error.localizedDescription
+                }
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+            }
+        }
+        // A roster awaiting signal and no current permission replay can occur
+        // after a direct stream reconnect. Re-subscribing obtains authoritative
+        // pending events; don't unlock a historical tool based on its title.
+        .task(id: conversation.awaitingUserQuestion == true && chatTabVisible && scenePhase == .active && !bridgePolling) {
+            guard conversation.awaitingUserQuestion == true, chatTabVisible, scenePhase == .active, !bridgePolling else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                guard !Task.isCancelled, conversation.awaitingUserQuestion == true, !paused,
+                      !hasLiveAwaitingInput, liveConfirmed, !sending, !resuming,
+                      sendingChatPermissions.isEmpty, sendingRunnerQuestions.isEmpty else { continue }
+                if await api.currentRouteMode() == "connected" { generation += 1 }
+                do { try await Task.sleep(for: .seconds(22)) } catch { return }
+            }
+        }
         // Some runners are running before the server flushes SSE headers.
         // While a user-initiated start is pending, use independent, live
         // authenticated lifecycle reads to unlock sending as soon as safe.
@@ -3530,10 +3705,18 @@ private struct TranscriptView: View {
     private func conversationActions(hasSessionToolStrip: Bool) -> some View {
         Menu {
             Button("Reload messages", systemImage: "arrow.clockwise") {
-                resetTranscriptViewport()
-                transcriptReloadRequest = UUID()
+                // Discard the same transient state as leaving/re-entering
+                // the session, but do not navigate away or erase its draft.
+                // Never discard an unresolved local send or active mutation.
+                guard !sending, !queueMutating, !resuming,
+                      sendingChatPermissions.isEmpty, sendingRunnerQuestions.isEmpty,
+                      !history.turns.contains(where: \.isLocalEcho) else {
+                    retryConversationConnection()
+                    return
+                }
+                dismissComposerKeyboard()
+                reloadConversation()
             }
-                .disabled(transcriptReloadRequest != nil)
                 .accessibilityIdentifier("chat-reload-messages")
             if conversation.locked != true {
                 Button("Session Note", systemImage: "note.text") {
@@ -3792,6 +3975,12 @@ private struct TranscriptView: View {
     /// the conversation to see later replies; `Retry now` in the footer just
     /// skips the wait. Each successful (re)connect catches the history up so
     /// events that landed during the gap appear without duplicates.
+    private func retryConversationConnection() {
+        retryConfiguredRoute = true
+        bridgeInteractionRefresh = UUID()
+        generation += 1
+    }
+
     @MainActor private func connect() async {
         let requestedNewStart = consumeNewSessionStart()
         if requestedNewStart && supportsComposer {
@@ -3800,7 +3989,9 @@ private struct TranscriptView: View {
         }
         // Capture the explicit intent before an independent status read may
         // complete it. A retry/revisit must never start an ended session.
-        var canStart = resuming || (requestedNewStart && supportsComposer)
+        var canStart = explicitResumeRequested || (requestedNewStart && supportsComposer)
+        explicitResumeRequested = false
+        if resuming && !canStart { resuming = false }
         let permissionOwner = UUID()
         func resetPermissions() {
             if chatPermissionStreamOwner == permissionOwner {
@@ -3849,6 +4040,13 @@ private struct TranscriptView: View {
         while !Task.isCancelled {
             let explicit = canStart
             canStart = false
+            if attempt > 0 && !history.loaded && !explicit {
+                do { try await refreshHistory() }
+                catch {
+                    guard !Task.isCancelled else { return }
+                    initialHistoryError = error.localizedDescription
+                }
+            }
             do {
                 // The Web runner starts on stream open. A retry is not another
                 // Resume: read lifecycle state before opening any stream.

@@ -17,6 +17,13 @@ import Foundation
         precondition(match("POST", ["api","wiki","inputs"], #"{"kind":"link","title":"x","raw_content":"","source_meta":{"url":"https://u:p@example.test/"}}"#) == nil)
         precondition(match("POST", ["api","wiki","pages"], #"{"mode":"upsert","title":"x","content":"y"}"#) != nil)
         precondition(match("DELETE", ["api","claudes","sid","queue","last"])?.resource == .popQueue)
+        let path = ["api","claudes","sid","bridge-interactions"]
+        precondition(match("POST", path, #"{"runner":"sdk","kind":"permission","id":"q1","tool":"AskUserQuestion","behavior":"deny","content":"Choice A"}"#)?.resource == .interactionAnswer)
+        precondition(match("POST", path, #"{"runner":"sdk","kind":"permission","id":"q1","tool":"AskUserQuestion","behavior":"allow"}"#) == nil)
+        precondition(match("POST", path, #"{"runner":"sdk","kind":"permission","id":"q1","tool":"ExitPlanMode","behavior":"allow","mode":"bypassPermissions"}"#) == nil)
+        precondition(match("POST", path, #"{"runner":"pi","kind":"runner","id":"q1","confirmed":false}"#)?.resource == .interactionAnswer)
+        precondition(match("POST", path, #"{"runner":"pi","kind":"runner","id":"q1","confirmed":0}"#) == nil)
+        precondition(match("POST", path, #"{"runner":"pi","kind":"runner","id":"q1","value":"x","confirmed":true}"#) == nil)
         print("Bridge native mutation catalog checks passed")
     }
 }

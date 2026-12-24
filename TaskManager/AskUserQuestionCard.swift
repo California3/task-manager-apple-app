@@ -40,6 +40,8 @@ struct AskUserQuestionCard: View {
     let inputJSON: Data
     let pending: Bool
     var result: String? = nil
+    var waitingStatus: String? = nil
+    var retryPending: (() -> Void)? = nil
     let onSubmit: (String) async throws -> Void
     @State private var selected: [Int: Set<Int>] = [:]
     @State private var submitting = false
@@ -94,6 +96,11 @@ struct AskUserQuestionCard: View {
             if !pending || submitted {
                 if let result, !result.isEmpty {
                     Text(verbatim: result).font(.footnote).foregroundStyle(.secondary)
+                } else if !submitted, let waitingStatus {
+                    HStack {
+                        Text(verbatim: waitingStatus).font(.footnote).foregroundStyle(.secondary)
+                        if let retryPending { Button("Retry", action: retryPending).buttonStyle(.bordered) }
+                    }
                 } else if !submitted {
                     Text("No longer awaiting an answer").font(.footnote).foregroundStyle(.secondary)
                 }
