@@ -813,6 +813,16 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     private func chooseExtendedContext(in app: XCUIApplication) {
+        // Wide model pickers use the native inspector's segmented control;
+        // compact ones use the context menu. Exercise the visible UI.
+        let segments = app.segmentedControls["model-browser-context-segments"].firstMatch
+        if segments.exists {
+            let extended = segments.buttons["1M"].firstMatch
+            XCTAssertTrue(extended.waitForExistence(timeout: 8))
+            extended.tap()
+            waitUntil("The extended context is selected in the inspector.") { extended.isSelected }
+            return
+        }
         let context = app.buttons["model-browser-context"].firstMatch
         XCTAssertTrue(context.waitForExistence(timeout: 8))
         XCTAssertTrue(context.isEnabled)
@@ -3830,6 +3840,46 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["chat-group-beta"].tap()
         XCTAssertTrue(app.staticTexts["No conversations"].waitForExistence(timeout: 8))
         XCTAssertFalse(composer.isHittable)
+    }
+
+    @MainActor
+    func testChatStaysOpenWhenContextFailsAndRosterRowDisappears() throws {
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.dropLast(12)) + "000000000219"
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] ?? "18443"
+        }
+        XCUIDevice.shared.orientation = tablet ? .landscapeLeft : .portrait
+        app.launch()
+        let design = app.buttons["chat-group-alpha"]
+        let sample = app.buttons["chat-session-sample"]
+        let composer = app.textViews["chat-composer"]
+        XCTAssertTrue(design.waitForExistence(timeout: 12))
+        design.tap()
+        XCTAssertTrue(app.navigationBars["Design"].waitForExistence(timeout: 8))
+        XCTAssertTrue(sample.waitForExistence(timeout: 8))
+        sample.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 12))
+        XCTAssertTrue(chatRows(app, containing: "Ready for a message").firstMatch.waitForExistence(timeout: 12))
+        // The optional context request fails after its debounce; the roster
+        // poll then removes the row. Neither event may dismiss the transcript.
+        let lostChat = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == NO"), object: composer)
+        lostChat.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [lostChat], timeout: 17), .completed)
+        XCTAssertTrue(composer.isHittable)
+        XCTAssertTrue(chatRows(app, containing: "Ready for a message").firstMatch.exists)
+        if !tablet { goBack(in: app, destination: "Design") }
+        XCTAssertTrue(app.staticTexts["No conversations"].waitForExistence(timeout: 10),
+                      "The fixture must remove the original row from the group.")
+        if !tablet { goBack(in: app, destination: "Groups") }
+        app.buttons["chat-scope-all"].tap()
+        XCTAssertTrue(sample.waitForExistence(timeout: 10))
+        sample.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: 12))
+        XCTAssertTrue(chatRows(app, containing: "Ready for a message").firstMatch.waitForExistence(timeout: 12))
     }
 
     @MainActor

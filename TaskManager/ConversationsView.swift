@@ -178,6 +178,7 @@ struct ConversationsView: View {
     @State private var duoPartiallyOpen = false
     @State private var horizontalDivision: CGRect?
     @State private var bookShowsGroups = false
+    @State private var compactSessionPushNotBefore: TimeInterval = 0
     @State private var conversationWindowSize: CGSize = .zero
 
     private enum CompactRoute: Hashable {
@@ -470,6 +471,21 @@ struct ConversationsView: View {
         }
     }
 
+    private func chooseCompactScope(_ next: ConversationScope) {
+        guard chosenScope == nil, selected == nil else { return }
+        selectScope(next, resetSearch: true)
+        chosenScope = next
+        // Prevent a second tap on the departing Groups row from reaching a
+        // conversation before the Sessions animation completes.
+        compactSessionPushNotBefore = ProcessInfo.processInfo.systemUptime + 0.35
+    }
+
+    private func chooseCompactSession(_ id: String) {
+        guard chosenScope != nil, selected == nil,
+              ProcessInfo.processInfo.systemUptime >= compactSessionPushNotBefore else { return }
+        selected = id
+    }
+
     // Native navigation can publish its reset path while an adaptive layout
     // mounts. Keep that path local, and only propagate a pop once the current
     // destination has appeared. Real Back and swipe gestures still use the
@@ -482,9 +498,6 @@ struct ConversationsView: View {
         let detail: (String) -> Detail
         @State private var path: [CompactRoute]
         @State private var displayedRoute: CompactRoute?
-        // A rapid second tap during the native Groups → Sessions animation
-        // must not fall through to a conversation underneath the outgoing row.
-        @State private var conversationPushNotBefore: TimeInterval = 0
 
         init(routes: [CompactRoute], onNavigate: @escaping ([CompactRoute]) -> Void,
              @ViewBuilder root: @escaping () -> Root,
@@ -519,33 +532,16 @@ struct ConversationsView: View {
                 guard next != path else { return }
                 displayedRoute = nil
                 path = next
-                conversationPushNotBefore = 0
             }
         }
 
         private func acceptNativePath(_ proposed: [CompactRoute]) {
             guard proposed != path else { return }
-            if proposed.count < path.count {
-                // Only a real Back gesture from the displayed destination may
-                // remove levels (including the native back-menu pop to root).
-                guard displayedRoute == path.last, path.starts(with: proposed) else { return }
-            } else {
-                // A native link may emit a repeated/stale append while the
-                // parent route projection is being updated. Accept only one
-                // canonical next step; duplicate Groups levels otherwise
-                // survive because they project to identical parent state.
-                guard proposed.count == path.count + 1, proposed.starts(with: path),
-                      let next = proposed.last else { return }
-                switch next {
-                case .sessions:
-                    guard path.isEmpty else { return }
-                    conversationPushNotBefore = ProcessInfo.processInfo.systemUptime + 0.35
-                case .conversation:
-                    guard path.count == 1, case .sessions = path[0],
-                          displayedRoute == path.last,
-                          ProcessInfo.processInfo.systemUptime >= conversationPushNotBefore else { return }
-                }
-            }
+            // Pushes are explicit actions on the parent route, independent of
+            // row identity. SwiftUI can remove/recreate a List row when its
+            // polling status changes; that must not own the presented route.
+            guard routes == path, proposed.count < path.count,
+                  displayedRoute == path.last, path.starts(with: proposed) else { return }
             path = proposed
             onNavigate(proposed)
         }
@@ -644,9 +640,14 @@ struct ConversationsView: View {
     private func directoryRow(_ title: String, icon: String, value: ConversationScope, count: Int? = nil) -> some View {
         Group {
             if isCompactNavigation {
-                NavigationLink(value: CompactRoute.sessions(value)) {
-                    directoryRowLabel(title, icon: icon, count: count)
+                Button { chooseCompactScope(value) } label: {
+                    HStack {
+                        directoryRowLabel(title, icon: icon, count: count)
+                        compactDisclosure
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             } else if collapsesGroupsAfterPicking {
                 // A selected NavigationLink may not emit another selection
                 // change. This also closes the drawer when re-picking a group.
@@ -663,6 +664,13 @@ struct ConversationsView: View {
         }
         .accessibilityIdentifier(value.accessibilityID)
         .accessibilityValue(count.map { "\($0) conversations" } ?? "")
+    }
+
+    private var compactDisclosure: some View {
+        Image(systemName: "chevron.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.tertiary)
+            .accessibilityHidden(true)
     }
 
     private func directoryRowLabel(_ title: String, icon: String, count: Int?) -> some View {
@@ -876,6 +884,15 @@ struct ConversationsView: View {
                 )
                 .id(sid)
             }
+        } else if id != nil {
+            ContentUnavailableView {
+                Label("Conversation unavailable", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+            } description: {
+                Text("This conversation is not in the latest list. Stay here and retry when the server is reachable.")
+            } actions: {
+                Button("Retry") { Task { await reload() } }
+                    .accessibilityIdentifier("chat-missing-session-retry")
+            }
         } else {
             ContentUnavailableView("Select a conversation", systemImage: "bubble.left.and.bubble.right")
         }
@@ -901,7 +918,14 @@ struct ConversationsView: View {
         _ id: String, @ViewBuilder label: () -> Label
     ) -> some View {
         if isCompactNavigation {
-            NavigationLink(value: CompactRoute.conversation(id), label: label)
+            Button { chooseCompactSession(id) } label: {
+                HStack {
+                    label()
+                    compactDisclosure
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         } else if usesDuoBookLayout {
             Button { selected = id } label: {
                 label().contentShape(Rectangle())
@@ -1287,7 +1311,9 @@ struct ConversationsView: View {
             guard listRevision == revision else { return }
             if let updatedGroups {
                 groups = updatedGroups
-                if let id = scope.groupId, !groups.contains(where: { $0.id == id }) {
+                // Group metadata can briefly be absent on a partial/cache
+                // refresh. Never dismiss an open conversation as a side effect.
+                if selected == nil, let id = scope.groupId, !groups.contains(where: { $0.id == id }) {
                     selectScope(.all, resetSearch: false)
                     if chosenScope != nil { chosenScope = .all }
                 }

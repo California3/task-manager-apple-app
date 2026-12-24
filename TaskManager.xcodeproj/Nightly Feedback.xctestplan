@@ -25,6 +25,7 @@
       "parallelizable": false,
       "selectedTests": [
         "WorkspaceFlowTests/testPhoneComposerClearsBottomChrome()",
+        "WorkspaceFlowTests/testChatStaysOpenWhenContextFailsAndRosterRowDisappears()",
         "WorkspaceFlowTests/testPadComposerHasRestingBottomGutter()",
         "WorkspaceFlowTests/testInspectSessionActivity()"
       ]

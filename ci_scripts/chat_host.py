@@ -1048,6 +1048,10 @@ document.querySelector('#write').onclick=async()=>{
                          "cache_read_input_tokens": 18, "cache_creation_input_tokens": 2,
                          "cache_hit_pct": 22.5, "cost_usd": 0.12, "by_model": {"orbit": {"cost_usd": 0.12}}}
             elif action == "sdk/context-usage":
+                if instance.endswith("-000000000219") and chat.sid == "sample":
+                    # Optional context failure concurrently removes the Design row.
+                    chat.group_id = None
+                    return self.reply(503, {"detail": "Context temporarily unavailable"})
                 value = {"ok": True, "data": {"totalTokens": chat.used, "maxTokens": 1000}}
             elif action == "sdk/server-info":
                 value = {"ok": True, "data": {"commands": [{"name": "inspect", "aliases": ["peek"],
