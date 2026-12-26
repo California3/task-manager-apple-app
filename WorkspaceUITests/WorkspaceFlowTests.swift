@@ -1384,6 +1384,60 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNewAPINativeDashboardAndSections() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000132005"
+        let app = try openPluginTestWorkspace(fixture: fixture)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let plugins = app.buttons["more-module-plugins"]
+        if !plugins.isHittable { app.swipeUp() }
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
+        let launcher = app.descendants(matching: .any)["plugin-launch-new-api"].firstMatch
+        XCTAssertTrue(launcher.waitForExistence(timeout: 12)); launcher.tap()
+        XCTAssertTrue(app.buttons["new-api-unlock-open"].waitForExistence(timeout: 10))
+        app.buttons["new-api-unlock-open"].tap()
+        let password = app.secureTextFields["new-api-admin-key"].firstMatch
+        XCTAssertTrue(password.waitForExistence(timeout: 8)); password.tap(); password.typeText("fixture-admin")
+        let hideKeyboard = app.buttons["Hide keyboard"].firstMatch
+        if hideKeyboard.exists && hideKeyboard.isHittable { hideKeyboard.tap() }
+        let unlock = app.buttons["new-api-unlock-submit"]
+        XCTAssertTrue(unlock.isEnabled && unlock.isHittable)
+        unlock.tap()
+        let overview = app.descendants(matching: .any)["new-api-overview-metrics"].firstMatch
+        XCTAssertTrue(overview.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        capture("New API native dashboard")
+        func navigate(_ key: String, title: String) {
+            if !wide {
+                let menu = app.buttons["new-api-section-menu"].firstMatch
+                XCTAssertTrue(menu.waitForExistence(timeout: 5)); menu.tap()
+            }
+            let item = app.buttons["new-api-section-" + key].firstMatch
+            if item.exists { item.tap() }
+            else { app.buttons[title].firstMatch.tap() }
+        }
+        navigate("channels", title: "Channels")
+        let channel = app.descendants(matching: .any)["new-api-channel-fixture-channel"].firstMatch
+        XCTAssertTrue(channel.waitForExistence(timeout: 10))
+        capture("New API native channels")
+        channel.tap()
+        XCTAssertTrue(app.staticTexts["Configured keys"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["synthetic-must-not-display"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        navigate("tokens", title: "Tokens")
+        let token = app.descendants(matching: .any)["new-api-token-fixture-token"].firstMatch
+        XCTAssertTrue(token.waitForExistence(timeout: 10))
+        capture("New API native tokens")
+        navigate("pricing", title: "Model Pricing")
+        XCTAssertTrue(app.staticTexts["Fixture model"].waitForExistence(timeout: 10))
+        navigate("logs", title: "Logs")
+        XCTAssertTrue(app.staticTexts["Fixture log model"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        capture("New API native logs")
+    }
+
+    @MainActor
     func testSentinelNotificationOpensNativePlugin() throws {
         let wide = UIDevice.current.userInterfaceIdiom == .pad
         let fixture = String(UUID().uuidString.dropLast(12)) + "000000000262"

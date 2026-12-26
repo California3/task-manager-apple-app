@@ -64,6 +64,10 @@ import Foundation
         precondition(gateway.allowsSettingsToken(URL(string:"api/admin/providers",relativeTo:gateway.entry)!.absoluteURL,method:"GET"))
         precondition(!gateway.allowsSettingsToken(URL(string:"api/admin/bootstrap",relativeTo:gateway.entry)!.absoluteURL,method:"GET"))
         let newAPI = ScopedPluginRoute(base:base,title:"New API",pluginID:"new-api")!
+        precondition(newAPI.nativeDestination == .newAPI)
+        precondition(ScopedPluginRoute.recognize(URL(string:"http://localhost:7729/plugins/new-api/")!,base:base)?.nativeDestination == .newAPI)
+        precondition(ScopedPluginRoute.recognize(URL(string:base.absoluteString+"/plugins/new-api/api/admin/tokens")!,base:base)?.nativeDestination == nil)
+        precondition(ScopedPluginRoute.recognize(URL(string:"https://unrelated.invalid/plugins/new-api/")!,base:base) == nil)
         precondition(newAPI.allowsSettingsToken(URL(string:"api/admin/bootstrap",relativeTo:newAPI.entry)!.absoluteURL,method:"GET"))
         let codex = ScopedPluginRoute(base:base,title:"Codex CLI",pluginID:"codex-cli-runner")!
         precondition(codex.needsNativeTokenWithoutMarker(URL(string:"api/config",relativeTo:codex.entry)!.absoluteURL,method:"GET"))

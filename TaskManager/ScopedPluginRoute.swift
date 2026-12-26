@@ -6,6 +6,7 @@ import Foundation
 enum NativePluginDestination: Equatable {
     case notebook(noteID: String?)
     case sentinelProbe(probeID: String?)
+    case newAPI
 }
 
 /// A browser capability bound to one plugin or one known built-in UI.
@@ -73,6 +74,8 @@ struct ScopedPluginRoute: Identifiable {
             return .notebook(noteID: fragmentID("note"))
         case "sentinel-probe":
             return .sentinelProbe(probeID: fragmentID("probe"))
+        case "new-api":
+            return .newAPI
         default: return nil
         }
     }

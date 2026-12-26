@@ -218,6 +218,8 @@ struct WorkspacePluginPage: View {
             NotebookWorkspace(api: api, homeTarget: id.map { HomeNotebookTarget(noteID: $0, folderID: nil) }) { dismiss() }
         case .sentinelProbe(let id):
             SentinelProbeWorkspace(api: api, probeID: id) { dismiss() }
+        case .newAPI:
+            NewAPIWorkspace(api: api, route: route) { dismiss() }
         case nil:
             PluginWebPage(route: route, api: api)
         }

@@ -83,6 +83,25 @@ class NativeParityHandler(GalleryHandler):
 
     def do_GET(self):
         instance, kind, route = self.parts()
+        if instance.endswith("000000132005"):
+            if kind == "api" and route == "plugins":
+                return self.reply(200, {"plugins": [{"id":"new-api","label":"New API","configured":True,"running":True,"has_http":True}]})
+            if kind == "plugin" and route.startswith("new-api/api/admin/"):
+                if self.headers.get("X-Settings-Token") != "fixture-settings":
+                    return self.reply(401,{})
+                if self.headers.get("Authorization"):
+                    return self.reply(403,{})
+                section = route.removeprefix("new-api/api/admin/")
+                data = {
+                    "overview": {"hours":24,"totals":{"requests":41,"ok_requests":40,"total_tokens":9000,"cost_microusd":250000,"avg_latency_ms":91.5,"usage_missing":1},"top_models":[{"model":"Fixture model","requests":41,"total_tokens":9000,"cost_microusd":250000}],"top_channels":[{"channel_id":"fixture-channel","requests":41,"total_tokens":9000,"cost_microusd":250000}],"channels":1,"tokens":1,"pricing":1},
+                    "channels":{"channels":[{"id":"fixture-channel","name":"Fixture channel","type":"openai","status":"active","group":"fixture","models":["Fixture model"],"key_count":1,"response_time":91,"priority":0,"weight":1,"auth_type":"api_key","header_override":{"Authorization":"synthetic-must-not-display"}}]},
+                    "tokens":{"tokens":[{"id":"fixture-token","name":"Fixture token","status":"active","group":"fixture","unlimited_quota":True,"remain_quota_microusd":0,"spent_microusd":1000,"expired_time":-1,"rpm_limit":0,"tpm_limit":0,"max_concurrency":0,"model_limits":[],"key":"synthetic-must-not-display"}]},
+                    "pricing":{"pricing":[{"model_name":"Fixture model","quota_type":"tokens","model_ratio":1,"model_price":0.5,"completion_ratio":2,"cache_ratio":0.5}]},
+                    "logs":{"logs":[{"id":"fixture-log","created_at":time.time(),"model":"Fixture log model","channel_id":"fixture-channel","status":"ok","http_status":200,"latency_ms":91,"total_tokens":123,"cost_microusd":100}]}
+                }
+                return self.reply(200,data[section]) if section in data else self.reply(404,{})
+            if kind == "plugin" and route.startswith("new-api"):
+                return self.reply(405,{})
         worker_fixture = instance.endswith("000000125001")
         notebook_fixture = instance.endswith("000000125002")
         sentinel_fixture = instance.endswith("000000125003") or instance.endswith("000000000263")
@@ -133,6 +152,8 @@ class NativeParityHandler(GalleryHandler):
 
     def do_POST(self):
         instance, kind, route = self.parts()
+        if instance.endswith("000000132005") and kind == "api" and route == "settings/unlock":
+            return self.reply(200,{"token":"fixture-settings"}) if self.payload() == {"password":"fixture-admin"} else self.reply(401,{})
         if instance.endswith("000000125001") and route.startswith("claudes/sample/subagents/65/"):
             if self.headers.get("Authorization") != self.token:
                 return self.reply(403,{})
