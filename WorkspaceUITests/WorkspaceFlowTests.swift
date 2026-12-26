@@ -4153,6 +4153,64 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeBulkArchiveMixedResults() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Uses synthetic local task records.")
+        #else
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        XCUIDevice.shared.orientation = wide ? .landscapeLeft : .portrait
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18480"
+        app.launch()
+        let tab = wide ? app.buttons["workspace-side-tab-tasks"].firstMatch : app.tabBars.buttons["Tasks"].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 12))
+        tab.tap()
+        let select = app.buttons["tasks-bulk-select"].firstMatch
+        XCTAssertTrue(select.waitForExistence(timeout: 10))
+        select.tap()
+        let active = app.buttons["workspace-bulk-item-bulk-running"].firstMatch
+        XCTAssertTrue(active.waitForExistence(timeout: 8))
+        XCTAssertFalse(active.isEnabled)
+        for id in ["bulk-safe", "bulk-changed", "bulk-lost"] {
+            let row = app.buttons["workspace-bulk-item-" + id].firstMatch
+            XCTAssertTrue(row.waitForExistence(timeout: 8))
+            for _ in 0..<3 where !row.isHittable { app.swipeUp(velocity: .slow) }
+            row.tap()
+        }
+        let action = app.buttons["tasks-bulk-action"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        action.tap()
+        let confirm = app.buttons["tasks-bulk-confirm"].firstMatch
+        if confirm.waitForExistence(timeout: 4) {
+            confirm.tap()
+        } else {
+            let command = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "Archive", "tasks-bulk-action")).firstMatch
+            XCTAssertTrue(command.waitForExistence(timeout: 5), app.debugDescription)
+            command.tap()
+        }
+        let results = app.navigationBars["Archive Results"].firstMatch
+        XCTAssertTrue(results.waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["Archived"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["Record changed since selection. Review it again."].firstMatch.exists)
+        let check = app.buttons["tasks-bulk-check-bulk-lost"].firstMatch
+        for _ in 0..<4 where !check.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertTrue(check.isHittable, app.debugDescription)
+        check.tap()
+        XCTAssertTrue(app.staticTexts["Server status: archived."].firstMatch.waitForExistence(timeout: 6))
+        XCTAssertTrue(app.staticTexts["Status checked"].firstMatch.waitForExistence(timeout: 6), app.debugDescription)
+        capture("Native mixed archive results, exact record identifiers and verified current status")
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["workspace-item-bulk-changed"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["workspace-item-bulk-running"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["workspace-item-bulk-safe"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["workspace-item-bulk-lost"].firstMatch.exists)
+        #endif
+    }
+
+    @MainActor
     func testArchiveAndRestoreTaskThroughArchivedList() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Uses a local test fixture.")

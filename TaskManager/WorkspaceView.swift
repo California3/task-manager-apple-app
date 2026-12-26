@@ -7,6 +7,7 @@ struct WorkspaceView: View {
     let embedded: Bool
     private let homeTodoTarget: WorkItem.ID?
     let openSettings: () -> Void
+    let openLinkedSession: ((String) -> Void)?
     @Binding var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationOpenError = false
 
@@ -18,6 +19,15 @@ struct WorkspaceView: View {
     @State private var homeTodoAttempt = 0
     @State private var query = ""
     @State private var showsArchivedTasks = false
+    @State private var bulkSelecting = false
+    @State private var bulkSelection: [WorkItem] = []
+    @State private var bulkConfirming = false
+    @State private var bulkRunning = false
+    @State private var bulkResults: [TaskManagerAPI.BulkTaskArchiveResult] = []
+    @State private var bulkUncertain: Set<WorkItem.ID> = []
+    @State private var showsBulkResults = false
+    @State private var checkingBulkStatuses: Set<WorkItem.ID> = []
+    @State private var bulkCheckError: String?
     @State private var selection: WorkItem.ID?
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
     @State private var cache: [WorkItem.ID: WorkItem] = [:]
@@ -35,6 +45,7 @@ struct WorkspaceView: View {
     init(api: TaskManagerAPI?, kind: WorkItem.Kind? = nil, embedded: Bool = false,
          requestedEntity: Binding<WorkspaceNotificationNavigation?> = .constant(nil),
          homeTodoID: String? = nil,
+         openLinkedSession: ((String) -> Void)? = nil,
          openSettings: @escaping () -> Void) {
         self.api = api
         fixedKind = kind
@@ -44,6 +55,7 @@ struct WorkspaceView: View {
         homeTodoTarget = target
         _embeddedDetail = State(initialValue: target)
         self.openSettings = openSettings
+        self.openLinkedSession = openLinkedSession
         _requestedEntity = requestedEntity
         _kind = State(initialValue: kind ?? .tasks)
     }
@@ -200,6 +212,20 @@ struct WorkspaceView: View {
         .sheet(isPresented: $showingTodoSettings) {
             if let api { TodoConcurrencyView(api: api) }
         }
+        .confirmationDialog(showsArchivedTasks ? "Restore selected tasks?" : "Archive selected tasks?",
+                            isPresented: $bulkConfirming, titleVisibility: .visible) {
+            Button(showsArchivedTasks ? "Restore" : "Archive") {
+                let selected = bulkSelection
+                let target = !showsArchivedTasks
+                Task { await executeBulkArchive(selected, target: target) }
+            }
+            .accessibilityIdentifier("tasks-bulk-confirm")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Change \(bulkSelection.count) selected records? Only unchanged terminal records are eligible. The action changes archive visibility; it does not stop workers or delete records. Each result is checked separately.")
+        }
+        .sheet(isPresented: $showsBulkResults) { bulkResultsSheet }
+
     }
 
     private var nativeWorkspaceNavigation: some View {
@@ -265,6 +291,7 @@ struct WorkspaceView: View {
                 api: api,
                 initialLogs: api == nil ? demo.logs(for: id) : [],
                 embeddedInWidePane: embeddedInWidePane,
+                openLinkedSession: openLinkedSession,
                 markDone: { try await markDone(id) },
                 onTodoChanged: { updated in
                     cache[updated.id] = updated
@@ -321,13 +348,16 @@ struct WorkspaceView: View {
                 .padding()
                 .onChange(of: kind) { _, _ in
                     selection = nil
+                    clearBulkSelection()
                     preferredColumn = .sidebar
                     rows = []
                     listError = nil
                 }
             }
 
-            List(selection: embedded || splitTasks ? nil : $selection) {
+            if bulkSelecting { bulkSelectionBar }
+
+            List(selection: embedded || splitTasks || bulkSelecting ? nil : $selection) {
                 if bridgeCached { BridgeCachedListNotice().modifier(WorkDirectoryRowSurface(enabled: usesBottomSearch)) }
                 if listRequest.archivedOnly {
                     Label("Archived tasks", systemImage: "archivebox.fill")
@@ -398,8 +428,19 @@ struct WorkspaceView: View {
         .toolbarBackgroundVisibility(ownsBackground ? .hidden : .automatic, for: .navigationBar)
         .navigationTitle(kind.title)
         .modifier(WorkspaceNativeSearch(query: $query, enabled: !inlineSearch))
+        .onChange(of: query) { _, _ in
+            if bulkSelecting && !bulkRunning { bulkSelection.removeAll() }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                if kind == .tasks, api != nil, !bulkSelecting {
+                    Button("Select", systemImage: "checkmark.circle") {
+                        bulkSelection.removeAll()
+                        bulkSelecting = true
+                    }
+                    .disabled(bulkRunning)
+                    .accessibilityIdentifier("tasks-bulk-select")
+                }
                 if kind == .todos {
                     if api != nil {
                         Button("Todo Settings", systemImage: "gearshape") { showingTodoSettings = true }
@@ -410,15 +451,24 @@ struct WorkspaceView: View {
             }
             ToolbarItem(placement: .secondaryAction) {
                 if kind == .tasks, api != nil {
+                    if !bulkResults.isEmpty {
+                        Button("Last archive results", systemImage: "list.bullet.rectangle") {
+                            showsBulkResults = true
+                        }
+                        .disabled(bulkRunning)
+                        .accessibilityIdentifier("tasks-bulk-last-results")
+                    }
                     Button(showsArchivedTasks ? "Show main list" : "Show archived tasks",
                            systemImage: showsArchivedTasks ? "tray" : "archivebox") {
                         selection = nil
                         embeddedDetail = nil
+                        clearBulkSelection()
                         preferredColumn = .sidebar
                         rows = []
                         listError = nil
                         showsArchivedTasks.toggle()
                     }
+                    .disabled(bulkRunning)
                     .accessibilityIdentifier("tasks-toggle-archive")
                 }
                 if !embedded {
@@ -438,7 +488,35 @@ struct WorkspaceView: View {
     }
 
     @ViewBuilder private func workRow(_ item: WorkItem, splitEmbedded: Bool, splitTasks: Bool) -> some View {
-        if splitTasks {
+        if kind == .tasks && bulkSelecting {
+            let chosen = bulkSelection.contains { $0.id == item.id }
+            let eligible = TaskManagerAPI.mayBulkArchive(item, target: !showsArchivedTasks)
+                && !bulkUncertain.contains(item.id)
+            Button {
+                if let index = bulkSelection.firstIndex(where: { $0.id == item.id }) {
+                    bulkSelection.remove(at: index)
+                } else if eligible && bulkSelection.count < TaskManagerAPI.bulkTaskArchiveLimit {
+                    // Preserve the selected version rather than silently
+                    // accepting a changed row on subsequent list refresh.
+                    bulkSelection.append(item)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(chosen ? Color.accentColor : Color.secondary)
+                        .accessibilityHidden(true)
+                    WorkRow(item: item)
+                }
+                .contentShape(Rectangle())
+                .padding(.horizontal, splitTasks ? 8 : 0)
+            }
+            .buttonStyle(.plain)
+            .workspaceSplitDirectoryRow(splitTasks)
+            .disabled(bulkRunning || (!chosen && (!eligible || bulkSelection.count >= TaskManagerAPI.bulkTaskArchiveLimit)))
+            .accessibilityAddTraits(chosen ? .isSelected : [])
+            .accessibilityValue(chosen ? "Selected" : eligible ? "Not selected" : "Not eligible")
+            .accessibilityIdentifier("workspace-bulk-item-" + item.id.value)
+        } else if splitTasks {
             let active = selection == item.id
             // An explicit button leaves just our one capsule, instead of
             // stacking the system's grey List selection beneath it.
@@ -478,6 +556,144 @@ struct WorkspaceView: View {
                 WorkRow(item: item, selected: isWideWorkspace && selection == item.id)
             }
             .accessibilityIdentifier("workspace-item-" + item.id.value)
+        }
+    }
+
+    private var bulkSelectionBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Button("Cancel") { clearBulkSelection() }
+                    .disabled(bulkRunning)
+                Spacer()
+                Text("\(bulkSelection.count) selected")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityIdentifier("tasks-bulk-count")
+                Spacer()
+                if bulkRunning {
+                    ProgressView().accessibilityLabel("Updating selected tasks")
+                } else {
+                    Button(showsArchivedTasks ? "Restore" : "Archive") { bulkConfirming = true }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(bulkSelection.isEmpty)
+                        .accessibilityIdentifier("tasks-bulk-action")
+                }
+            }
+            Text("Select up to \(TaskManagerAPI.bulkTaskArchiveLimit) finished tasks. Running tasks cannot be selected.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !bulkUncertain.isEmpty {
+                Button("Review unconfirmed results") { showsBulkResults = true }
+                    .font(.caption.weight(.medium))
+                    .disabled(bulkRunning)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+    }
+
+    private func clearBulkSelection() {
+        guard !bulkRunning else { return }
+        bulkSelection.removeAll()
+        bulkSelecting = false
+    }
+
+    @MainActor private func executeBulkArchive(_ selected: [WorkItem], target: Bool) async {
+        guard let api, !selected.isEmpty, !bulkRunning else { return }
+        bulkRunning = true
+        defer { bulkRunning = false }
+        let outcomes = await api.bulkArchiveTasks(selected, archived: target)
+        // Keep prior unchecked writes visible until their exact server status
+        // is read directly; only new selections can send further requests.
+        let previousUncertain = bulkResults.filter { $0.outcome == .uncertain }
+        bulkResults = previousUncertain + outcomes
+        bulkUncertain.formUnion(outcomes.filter { $0.outcome == .uncertain }.map(\.id))
+        let confirmed = Set(outcomes.filter { $0.outcome == .confirmed }.map(\.id))
+        lastLoad = UUID()
+        for id in confirmed { cache[id] = nil }
+        rows.removeAll { confirmed.contains($0.id) }
+        if let selection, confirmed.contains(selection) {
+            self.selection = nil
+            preferredColumn = .sidebar
+        }
+        if let embeddedDetail, confirmed.contains(embeddedDetail) { self.embeddedDetail = nil }
+        bulkSelection.removeAll()
+        bulkSelecting = false
+        showsBulkResults = true
+        // A stale Bridge read is not evidence of the result. Keep the receipts
+        // and wait for normal routing to recover before explicitly refreshing.
+        if await api.currentRouteMode() == "connected" { await reload(listRequest) }
+    }
+
+    private var bulkResultsSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("Confirmed", value: String(bulkResults.filter { $0.outcome == .confirmed }.count))
+                    LabeledContent("Skipped", value: String(bulkResults.filter {
+                        if case .skipped = $0.outcome { return true }; return false
+                    }.count))
+                    LabeledContent("Unconfirmed", value: String(bulkResults.filter { $0.outcome == .uncertain }.count))
+                    let checkedCount = bulkResults.filter {
+                        if case .checked = $0.outcome { return true }; return false
+                    }.count
+                    if checkedCount > 0 {
+                        LabeledContent("Status checked", value: String(checkedCount))
+                    }
+                } footer: {
+                    Text("No records were deleted. Archive and restore only change visibility. There is no automatic repeat.")
+                }
+                if let bulkCheckError { Text(bulkCheckError).foregroundStyle(.red) }
+                Section("Selected records") {
+                    ForEach(bulkResults) { result in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(result.item.title).font(.body.weight(.medium))
+                                .accessibilityIdentifier("tasks-bulk-result-" + result.id.value)
+                            Text(result.id.value).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            switch result.outcome {
+                            case .confirmed:
+                                Label(result.target ? "Archived" : "Restored", systemImage: "checkmark.circle")
+                                    .foregroundStyle(.green)
+                            case .skipped(let reason):
+                                Label(reason, systemImage: "minus.circle").foregroundStyle(.secondary)
+                            case .uncertain:
+                                Label("Could not confirm the write", systemImage: "exclamationmark.triangle")
+                                    .foregroundStyle(.orange)
+                                Button(checkingBulkStatuses.contains(result.id) ? "Checking…" : "Check status") {
+                                    Task { await checkBulkStatus(result) }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(checkingBulkStatuses.contains(result.id))
+                                .accessibilityIdentifier("tasks-bulk-check-" + result.id.value)
+                            case .checked(let status):
+                                Label(status, systemImage: "info.circle").foregroundStyle(.secondary)
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+                }
+            }
+            .navigationTitle("Archive Results")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showsBulkResults = false }
+                }
+            }
+        }
+    }
+
+    @MainActor private func checkBulkStatus(_ result: TaskManagerAPI.BulkTaskArchiveResult) async {
+        guard let api, checkingBulkStatuses.insert(result.id).inserted else { return }
+        defer { checkingBulkStatuses.remove(result.id) }
+        bulkCheckError = nil
+        do {
+            let updated = try await api.checkBulkArchiveStatus(result)
+            if let index = bulkResults.firstIndex(where: { $0.id == result.id }) {
+                bulkResults[index] = updated
+            }
+            bulkUncertain.remove(result.id)
+            await reload(listRequest)
+        } catch {
+            bulkCheckError = "Could not read current status. No action was sent."
         }
     }
 
@@ -885,6 +1101,7 @@ struct WorkDetail: View {
     let initialLogs: [TaskLog]
     var parentSession: String? = nil
     var embeddedInWidePane = false
+    var openLinkedSession: ((String) -> Void)? = nil
     var markDone: (@MainActor () async throws -> WorkItem)? = nil
     var onTodoChanged: (@MainActor (WorkItem) async -> Void)? = nil
     var onTaskArchiveChanged: (@MainActor (WorkItem) async -> Void)? = nil
@@ -904,6 +1121,8 @@ struct WorkDetail: View {
     @State private var todoBeforeEdit = TodoDraft()
     @State private var todoToEdit = TodoDraft()
     @State private var discussionSummary: TaskManagerAPI.TodoDiscussionSummary?
+    @State private var showingTodoWorkspaceFiles = false
+    @State private var todoLinkConfirmation: TodoLinkConfirmation?
     @State private var requestedTodoAction: TaskManagerAPI.TodoLifecycleAction?
     @State private var todoActionNotice: String?
     @State private var todoActionNeedsRefresh = false
@@ -1102,6 +1321,12 @@ struct WorkDetail: View {
                 }
                 .modifier(WorkInspectorSectionSurface(enabled: ownsInspectorPalette))
             }
+            if item.id.kind == .todos, let api {
+                TodoWorkspaceExtras(api: api, item: item, usesInspectorPalette: ownsInspectorPalette,
+                                    openLinkedSession: openLinkedSession,
+                                    showWorkspaceFiles: { showingTodoWorkspaceFiles = true },
+                                    requestUnlink: { todoLinkConfirmation = $0 })
+            }
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { detailWidth = $0 }
         .modifier(TaskDetailSplitInset(enabled: embeddedInWidePane && item.id.kind == .tasks))
@@ -1114,6 +1339,25 @@ struct WorkDetail: View {
         }
         .task(id: summary.updated) { await load() }
         .refreshable { await load() }
+        .fullScreenCover(isPresented: $showingTodoWorkspaceFiles) {
+            if let api {
+                NavigationStack {
+                    TodoWorkspaceFilesScreen(api: api, id: item.id)
+                        .toolbar { ToolbarItem(placement: .cancellationAction) {
+                            Button("Close") { showingTodoWorkspaceFiles = false }
+                        } }
+                }
+            }
+        }
+        .alert("Unlink this session?", isPresented: Binding(
+            get: { todoLinkConfirmation != nil },
+            set: { if !$0 { todoLinkConfirmation = nil } }
+        ), presenting: todoLinkConfirmation) { confirmation in
+            Button("Cancel", role: .cancel) {}
+            Button("Unlink", role: .destructive, action: confirmation.confirm)
+        } message: { confirmation in
+            Text("Remove the link to \(confirmation.link.sid)? The todo, its workspace and the session will remain.")
+        }
         .fullScreenCover(item: $discussionSummary) { document in
             NavigationStack {
                 ScrollView {

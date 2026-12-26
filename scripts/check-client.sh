@@ -17,6 +17,9 @@ fi
 "$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   ClientTests/SessionRequests.swift -o "$work/check-client"
 "$work/check-client"
+"$compiler" "${args[@]}" TaskManager/{Conversation,ChatToolRecord,ChatArtifactReference,SessionInsight,TaskTranscriptCard,SessionPins,SlashCompletion,ChatAttachment,TaskManagerAPI,NotebookMarkdownEdit,NativeGlobalFilesAPI,RunnerQuestionCard,PlainTextTransport,TodoWorkspaceExtras}.swift "${route_sources[@]}" ClientTests/TodoWorkspaceCheck.swift -o "$work/check-todo-workspace"
+"$work/check-todo-workspace"
+SWIFTC="$compiler" bash scripts/check-group-management.sh
 
 "$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" TaskManager/NotebookLiveProtocol.swift TaskManager/NotebookLiveSync.swift \
   ClientTests/NotebookLiveSyncCheck.swift -o "$work/check-notebook-live"

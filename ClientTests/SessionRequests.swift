@@ -89,6 +89,107 @@ struct SessionRequests {
         try check(TaskManagerAPI.isSynologyQuickConnectHost("fixture.quickconnect.cn") &&
                   !TaskManagerAPI.isSynologyQuickConnectHost("quickconnect.to.invalid"), "Exact official domain suffix")
         print("PASS QuickConnect portal is distinguished from an actual reachable API")
+        // Wiki input deletion is direct-only; no active work, mismatched
+        // terminal instance, failed receipt or stale presentation can trigger
+        // a repeated mutation. The output page itself is never mutated.
+        let inputID = "6afe1300-e86d-4c53-8a27-0fa6c86fc001"
+        let inputPath = "/work/api/wiki/inputs/" + inputID
+        let inputDecoder = JSONDecoder()
+        inputDecoder.dateDecodingStrategy = .secondsSince1970
+        inputDecoder.keyDecodingStrategy = .convertFromSnakeCase
+        func wikiInputWire(status: String = "done", finished: Int? = 1760000020,
+                           id: String = inputID) -> Data {
+            var data: [String: Any] = ["id": id, "title": "Safe input", "kind": "paste",
+                "status": status, "created_at": 1760000000,
+                "page": ["id":"result-page", "title":"Result", "deleted":false]]
+            if let finished { data["processed_at"] = finished }
+            return try! JSONSerialization.data(withJSONObject: data)
+        }
+        let finishedInput = try inputDecoder.decode(WikiInputSummary.self, from: wikiInputWire())
+        try check(finishedInput.canDelete, "Finished Wiki input is eligible")
+        for candidate in [
+            wikiInputWire(status: "pending", finished: nil),
+            wikiInputWire(status: "processing", finished: nil),
+            wikiInputWire(status: "done", finished: nil),
+            wikiInputWire(status: "unknown"),
+            wikiInputWire(id: "../other")
+        ] {
+            let item = try inputDecoder.decode(WikiInputSummary.self, from: candidate)
+            try check(!item.canDelete, "Active, incomplete and invalid inputs cannot be deleted")
+            do {
+                try await api.deleteWikiInput(item)
+                throw Check.failed("Deletion eligibility must fail without transport")
+            } catch TaskManagerAPI.WikiInputDeletionIssue.ineligible {}
+        }
+        let bridgeOnly = api.withResourceRouter({ _ in throw Check.failed("Must not reach Bridge") },
+                                               mode: { "bridged" }, probeNormalRoute: { false })
+        do {
+            try await bridgeOnly.deleteWikiInput(finishedInput)
+            throw Check.failed("Bridge cannot perform destructive Wiki management")
+        } catch TaskManagerAPI.WikiInputDeletionIssue.routeRequired {}
+        try check(Interceptor.pending.isEmpty, "No network request for local eligibility and route failures")
+
+        for changedWire in [wikiInputWire(status: "processing", finished: nil),
+                            wikiInputWire(finished: 1760000030)] {
+            Interceptor.pending.append { req in
+                try check(req.url?.path == inputPath && req.httpMethod == "GET", "Fresh direct input preflight")
+                return (200, changedWire)
+            }
+            do {
+                try await api.deleteWikiInput(finishedInput)
+                throw Check.failed("Do not delete a changed input")
+            } catch TaskManagerAPI.WikiInputDeletionIssue.changed {}
+            try check(Interceptor.pending.isEmpty, "Changed state must not write")
+        }
+
+        // When a router exists but the configured normal route is live, every
+        // operation must use the direct endpoint and exact authorization.
+        let directWiki = api.withResourceRouter({ _ in throw Check.failed("Wiki management must bypass router") },
+                                                mode: { "connected" }, probeNormalRoute: { true })
+        Interceptor.pending.append { req in
+            try check(req.url?.path == inputPath && req.httpMethod == "GET" &&
+                      req.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret,
+                      "Wiki deletion preflight keeps exact authenticated input identity")
+            return (200, wikiInputWire())
+        }
+        Interceptor.pending.append { req in
+            try check(req.url?.path == inputPath && req.httpMethod == "DELETE" &&
+                      req.url?.query == nil && req.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret,
+                      "Delete only the exact source input, never the result page")
+            return (200, try JSONEncoder().encode(["deleted":inputID]))
+        }
+        Interceptor.pending.append { req in
+            try check(req.url?.path == inputPath && req.httpMethod == "GET", "Read after verified receipt")
+            return (404, Data())
+        }
+        try await directWiki.deleteWikiInput(finishedInput)
+        try check(Interceptor.pending.isEmpty, "Exact deletion, no fallback")
+        // A 404 before writing means the input was already gone; no DELETE.
+        Interceptor.pending.append { req in
+            try check(req.httpMethod == "GET", "Absent input should not mutate")
+            return (404, Data())
+        }
+        try await directWiki.deleteWikiInput(finishedInput)
+        for failure in [200, 405, 500, -1] {
+            Interceptor.pending.append { _ in (200, wikiInputWire()) }
+            Interceptor.pending.append { req in
+                try check(req.httpMethod == "DELETE" && req.url?.path == inputPath, "Single attempted exact deletion")
+                if failure == -1 { throw URLError(.networkConnectionLost) }
+                return (failure, Data(#"{"deleted":"wrong-id"}"#.utf8))
+            }
+            do {
+                try await directWiki.deleteWikiInput(finishedInput)
+                throw Check.failed("Unknown or rejected receipt cannot count as success")
+            } catch TaskManagerAPI.WikiInputDeletionIssue.uncertain {}
+            try check(Interceptor.pending.isEmpty, "Uncertain write was not replayed")
+            Interceptor.pending.append { req in
+                try check(req.httpMethod == "GET" && req.url?.path == inputPath, "User-driven verification is read-only")
+                return failure == -1 ? (404, Data()) : (200, wikiInputWire())
+            }
+            let verified = try await directWiki.normalWikiInput(inputID)
+            try check((verified == nil) == (failure == -1), "Read-only outcome differentiates absence and still present")
+        }
+        print("PASS Wiki input terminal eligibility, direct-only preflight, exact receipt, absent input and no mutation replay")
         // Executor Lock is a gateway, not a forward proxy. Prove exact
         // credential scoping and no target request before successful unlock.
         let eid = "12345678-1234-4321-8765-123456789abc"
@@ -268,6 +369,88 @@ struct SessionRequests {
         }
         let confirmedRemoved = try await api.normalWorkRecord(uncertainJob.id)
         try check(confirmedRemoved == nil, "Read-only verification of confirmed absence")
+        // Bulk archive uses current direct per-ID preflights and a version
+        // from selection, never permanent DELETE or bridge fallback.
+        func bulkRow(_ id: String, status: String = "success", version: Double = 1797408000,
+                     archived: Bool = false) -> WorkItem {
+            .init(id: .init(kind: .tasks, value: id), title: "Fixture " + id, status: status,
+                  updated: Date(timeIntervalSince1970: version), category: "fixture", archived: archived)
+        }
+        func bulkJSON(_ id: String, status: String = "success", version: Double = 1797408000,
+                      archived: Bool = false) throws -> Data {
+            try JSONSerialization.data(withJSONObject: ["id": id, "name": "Fixture " + id,
+                "type": "fixture", "status": status, "updated_at": version, "archived": archived])
+        }
+        var bulkMode = "connected"
+        var bridgeCalls = 0
+        let bulkAPI = api.withResourceRouter({ _ in
+            bridgeCalls += 1
+            throw Check.failed("Bulk action must never use Bridge")
+        }, mode: { bulkMode }, probeNormalRoute: { bulkMode == "connected" })
+        func expectBulkRead(_ id: String, _ data: Data, after: (() -> Void)? = nil) {
+            Interceptor.pending.append { req in
+                try check(req.httpMethod == "GET" && req.url?.path == "/work/api/tasks/" + id,
+                          "Exact direct fresh bulk record")
+                after?()
+                return (200, data)
+            }
+        }
+        func expectBulkWrite(_ id: String, _ target: Bool, receipt: Data?) {
+            Interceptor.pending.append { req in
+                try check(req.httpMethod == "POST" && req.url?.path == "/work/api/tasks/" + id + "/archive"
+                    && URLComponents(url: req.url!, resolvingAgainstBaseURL: false)?.queryItems
+                    == [URLQueryItem(name: "archived", value: target ? "true" : "false")]
+                    && req.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret,
+                          "Exact authenticated archive only, never DELETE")
+                guard let receipt else { throw URLError(.networkConnectionLost) }
+                return (200, receipt)
+            }
+        }
+        try expectBulkRead("bulk-safe", bulkJSON("bulk-safe"))
+        try expectBulkWrite("bulk-safe", true, receipt: bulkJSON("bulk-safe", archived: true))
+        try expectBulkRead("bulk-safe", bulkJSON("bulk-safe", archived: true))
+        // Same title/status/type, only the exact fractional version changed.
+        try expectBulkRead("bulk-changed", bulkJSON("bulk-changed", version: 1797408000.125))
+        try expectBulkRead("bulk-active", bulkJSON("bulk-active", status: "running"))
+        try expectBulkRead("bulk-lost", bulkJSON("bulk-lost"))
+        expectBulkWrite("bulk-lost", true, receipt: nil)
+        // A new terminal record appears during preflight, then Bridge takes
+        // over. No POST on this row or any remaining row.
+        try expectBulkRead("bulk-route", bulkJSON("bulk-route")) { bulkMode = "bridged" }
+        let bulkSelection = ["bulk-safe", "bulk-changed", "bulk-active", "bulk-lost",
+                             "bulk-route", "bulk-unattempted"].map { bulkRow($0) }
+        let archiveResults = await bulkAPI.bulkArchiveTasks(bulkSelection, archived: true)
+        try check(archiveResults.map(\.id.value) == bulkSelection.map(\.id.value)
+                    && archiveResults[0].outcome == .confirmed
+                    && archiveResults[1].outcome == .skipped("Record changed since selection. Review it again.")
+                    && archiveResults[2].outcome == .skipped("Record changed since selection. Review it again.")
+                    && archiveResults[3].outcome == .uncertain
+                    && archiveResults[4].outcome == .skipped("Normal connection lost or operation cancelled. No action was sent.")
+                    && archiveResults[5].outcome == .skipped("Normal connection lost or operation cancelled. No action was sent.")
+                    && Interceptor.pending.isEmpty && bridgeCalls == 0,
+                  "Mixed outcomes retain exact ID; never replay lost writes or send on restored Bridge")
+        do {
+            _ = try await bulkAPI.checkBulkArchiveStatus(archiveResults[3])
+            try check(false, "Unconfirmed status cannot use Bridge")
+        } catch TaskManagerAPI.WorkDeletionIssue.routeRequired {}
+        bulkMode = "connected"
+        try expectBulkRead("bulk-lost", bulkJSON("bulk-lost", archived: true))
+        let checkedBulk = try await bulkAPI.checkBulkArchiveStatus(archiveResults[3])
+        try check(checkedBulk.outcome == .checked("Server status: archived."),
+                  "A read-only check reports current server status, not replayed or claimed success")
+        try expectBulkRead("bulk-safe", bulkJSON("bulk-safe", archived: true))
+        try expectBulkWrite("bulk-safe", false, receipt: bulkJSON("bulk-safe"))
+        try expectBulkRead("bulk-safe", bulkJSON("bulk-safe"))
+        let restoreResults = await bulkAPI.bulkArchiveTasks([bulkRow("bulk-safe", archived: true),
+                                                              bulkRow("bulk-safe", archived: true),
+                                                              bulkRow("active-now", status: "running", archived: true)],
+                                                             archived: false)
+        try check(restoreResults.count == 2 && restoreResults[0].outcome == .confirmed
+                    && restoreResults[1].outcome == .skipped("Only terminal records with a known archive status can be changed.")
+                    && Interceptor.pending.isEmpty && bridgeCalls == 0,
+                  "Restore uses exact IDs once; active archived records are skipped")
+        print("PASS terminal bulk archive and restore, version and route checks, mixed outcomes and no replay")
+
         let fixtureJob = WorkItem.ID(kind: .tasks, value: "job-working")
         Interceptor.pending.append { req in
             let body = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: Any]
@@ -1158,6 +1341,7 @@ extension SessionRequests {
         try check(ComposerMode.decode("[mode:plan]literal").mode == .agent, "Literal text is not treated as a tag")
         try check(ComposerMode.decode("[mode:] nope").mode == .agent, "Invalid mode is not rendered as a tag")
         print("PASS desktop composer mode wire format and visible message decoding")
+
 
         print("PASS URL acceptance, plaintext flag, optimistic echo, FIFO, replay, catch-up order, retry, late reconcile, preview settle and orphan rules")
     }

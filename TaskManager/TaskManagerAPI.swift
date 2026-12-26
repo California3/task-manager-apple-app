@@ -100,6 +100,8 @@ struct WorkItem: Identifiable {
     var plan: String?
     var priority: Int?
     var archived: Bool? = nil
+    var todoWorkspacePath: String? = nil
+    var todoModelOverrides: [String: String]? = nil
 
     var statusLabel: String {
         status.replacingOccurrences(of: "_", with: " ").capitalized
@@ -755,6 +757,132 @@ struct TaskManagerAPI {
             await clearLocalBridgeCache()
             throw WorkDeletionIssue.uncertain
         }
+    }
+
+    // v6.6.2 has no compare-and-delete or batch mutation endpoint. Bulk
+    // controls are restricted to reversible archive/restore of terminal
+    // records. Version checks narrow but cannot eliminate the server race.
+    struct BulkTaskArchiveResult: Identifiable {
+        enum Outcome: Equatable {
+            case confirmed, skipped(String), uncertain, checked(String)
+        }
+        let item: WorkItem
+        let target: Bool
+        var outcome: Outcome
+        var id: WorkItem.ID { item.id }
+    }
+
+    static let bulkTaskArchiveLimit = 25
+
+    static func mayBulkArchive(_ item: WorkItem, target: Bool) -> Bool {
+        // Match the server TERMINAL_STATUSES, not UI display group aliases.
+        item.id.kind == .tasks && ["success", "failed", "cancelled"].contains(item.status)
+            && item.archived == !target && item.updated.timeIntervalSince1970.isFinite
+            && item.updated.timeIntervalSince1970 > 0
+    }
+
+    private func bulkArchiveRoute() async -> TaskManagerAPI? {
+        guard !Task.isCancelled, await currentRouteMode() == "connected" else { return nil }
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable(),
+              await route.currentRouteMode() == "connected", !Task.isCancelled else { return nil }
+        return route
+    }
+
+    func bulkArchiveTasks(_ selection: [WorkItem], archived target: Bool) async -> [BulkTaskArchiveResult] {
+        var seen = Set<WorkItem.ID>()
+        var results: [BulkTaskArchiveResult] = []
+        var connectionLost = false
+        for expected in selection {
+            guard seen.insert(expected.id).inserted else { continue }
+            let outcome: BulkTaskArchiveResult.Outcome
+            if results.count >= Self.bulkTaskArchiveLimit {
+                outcome = .skipped("Selection limit reached. No action was sent.")
+            } else if connectionLost || Task.isCancelled {
+                outcome = .skipped("Normal connection lost or operation cancelled. No action was sent.")
+            } else if !Self.mayBulkArchive(expected, target: target) {
+                outcome = .skipped("Only terminal records with a known archive status can be changed.")
+            } else if let route = await bulkArchiveRoute() {
+                // Keep GET failures separate from writes that may have
+                // executed. No resourceRouter calls in this path.
+                let current: WorkItem?
+                do {
+                    current = try await route.readDirectWorkRecord(expected.id)
+                } catch {
+                    results.append(.init(item: expected, target: target,
+                        outcome: .skipped("Could not verify this record. No action was sent.")))
+                    if await currentRouteMode() != "connected" { connectionLost = true }
+                    continue
+                }
+                if let current {
+                    if !Self.mayBulkArchive(current, target: target)
+                        || current.updated != expected.updated
+                        || current.title != expected.title
+                        || current.status != expected.status
+                        || current.category != expected.category {
+                        outcome = .skipped("Record changed since selection. Review it again.")
+                    } else if await bulkRouteLost(route) {
+                        connectionLost = true
+                        outcome = .skipped("Normal connection lost or operation cancelled. No action was sent.")
+                    } else {
+                        do {
+                            // Direct call never falls back to iCloud Bridge.
+                            let response = try await route.directResourceResponse(.init(
+                                segments: ["api", "tasks", expected.id.value, "archive"],
+                                query: [URLQueryItem(name: "archived", value: target ? "true" : "false")],
+                                method: "POST", body: nil, contentType: nil, headers: [:],
+                                rawText: false, timeout: 15, includeToken: true))
+                            let receipt = try decode(ServerTask.self, from: response.data, status: response.status).item
+                            guard receipt.id == expected.id, receipt.archived == target,
+                                  receipt.updated == expected.updated,
+                                  receipt.title == expected.title, receipt.status == expected.status,
+                                  receipt.category == expected.category,
+                                  await route.currentRouteMode() == "connected",
+                                  let confirmed = try await route.readDirectWorkRecord(expected.id),
+                                  confirmed.archived == target, confirmed.updated == expected.updated,
+                                  confirmed.title == expected.title, confirmed.status == expected.status,
+                                  confirmed.category == expected.category else { throw Failure.invalidResponse }
+                            outcome = .confirmed
+                        } catch {
+                            // POST may already have executed. Never resend,
+                            // roll back automatically, or replay the batch.
+                            outcome = .uncertain
+                        }
+                        await clearLocalBridgeCache()
+                        if await currentRouteMode() != "connected" { connectionLost = true }
+                    }
+                } else {
+                    outcome = .skipped("Record no longer exists. No action was sent.")
+                }
+            } else {
+                connectionLost = true
+                outcome = .skipped("Normal connection unavailable. No action was sent.")
+            }
+            results.append(.init(item: expected, target: target, outcome: outcome))
+        }
+        return results
+    }
+
+    private func bulkRouteLost(_ route: TaskManagerAPI) async -> Bool {
+        guard await route.currentRouteMode() == "connected", await route.normalRouteAvailable(),
+              await route.currentRouteMode() == "connected", !Task.isCancelled else { return true }
+        return false
+    }
+
+    // Read-only check after an uncertain response. Current state alone does
+    // not prove that the earlier write was the one that changed it.
+    func checkBulkArchiveStatus(_ result: BulkTaskArchiveResult) async throws -> BulkTaskArchiveResult {
+        guard result.outcome == .uncertain, let route = await bulkArchiveRoute() else {
+            throw WorkDeletionIssue.routeRequired
+        }
+        var checked = result
+        if let record = try await route.readDirectWorkRecord(result.id) {
+            guard let archived = record.archived else { throw Failure.invalidResponse }
+            checked.outcome = .checked(archived ? "Server status: archived." : "Server status: not archived.")
+        } else {
+            checked.outcome = .checked("Record no longer exists.")
+        }
+        return checked
     }
 
     func setTaskArchived(_ id: WorkItem.ID, archived: Bool) async throws {
@@ -2293,6 +2421,8 @@ private struct ServerTodo: Decodable {
     let lastMessage: String?
     let planText: String?
     let planTruncated: Bool?
+    let workspaceDir: String?
+    let modelOverrides: [String: String]?
 
     var item: WorkItem {
         var plan = planText
@@ -2300,7 +2430,8 @@ private struct ServerTodo: Decodable {
             plan = text + "\n\n[Plan truncated by server]"
         }
         return WorkItem(id: .init(kind: .todos, value: id), title: title, status: status, updated: updatedAt,
-                        message: lastMessage, brief: body, plan: plan, priority: priority)
+                        message: lastMessage, brief: body, plan: plan, priority: priority,
+                        todoWorkspacePath: workspaceDir, todoModelOverrides: modelOverrides)
     }
 }
 
@@ -2403,6 +2534,22 @@ struct WikiInputSummary: Decodable, Identifiable {
     let page: OutputPage?
     // Do not retain source payloads, sender addresses, worker reasoning or server stack traces.
     var knownStatus: Status? { Status(rawValue: status) }
+
+    // The server DELETE is unconditional and does not stop a worker. Only
+    // finished, canonically identified processing instances are eligible.
+    var canDelete: Bool {
+        guard UUID(uuidString: id) != nil, let finished = processedAt,
+              finished >= createdAt else { return false }
+        return knownStatus == .done || knownStatus == .skipped || knownStatus == .failed
+    }
+
+    func matchesDeletionSnapshot(_ other: Self) -> Bool {
+        id == other.id && status == other.status && kind == other.kind &&
+            title == other.title && createdAt == other.createdAt &&
+            processedAt == other.processedAt && page?.id == other.page?.id &&
+            page?.deleted == other.page?.deleted
+    }
+
     var displayTitle: String {
         guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
             return "Untitled input"
@@ -2475,6 +2622,75 @@ extension TaskManagerAPI {
         let result: WikiInputSummary = try await request(["api", "wiki", "inputs", id])
         guard result.id == id else { throw Failure.invalidResponse }
         return result
+    }
+
+    enum WikiInputDeletionIssue: LocalizedError {
+        case routeRequired, ineligible, changed, uncertain
+        var errorDescription: String? {
+            switch self {
+            case .routeRequired: "Connect to the server normally to delete inputs. iCloud Bridge does not support deletion."
+            case .ineligible: "Only finished inputs with a confirmed processing time can be deleted."
+            case .changed: "The input changed on the server. Check its latest status before deleting."
+            case .uncertain: "Couldn’t verify deletion. Check the server status before trying again."
+            }
+        }
+    }
+
+    private func wikiInputNormalRoute() async throws -> TaskManagerAPI {
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable() else {
+            throw WikiInputDeletionIssue.routeRequired
+        }
+        return route
+    }
+
+    private func readDirectWikiInput(_ id: String) async throws -> WikiInputSummary? {
+        guard UUID(uuidString: id) != nil else { throw Failure.invalidResponse }
+        let response = try await directResourceResponse(.init(
+            segments: ["api", "wiki", "inputs", id], query: [],
+            method: "GET", body: nil, contentType: nil, headers: [:],
+            rawText: false, timeout: 15, includeToken: true))
+        if response.status == 404 { return nil }
+        let current = try decode(WikiInputSummary.self, from: response.data, status: response.status)
+        guard current.id == id else { throw Failure.invalidResponse }
+        return current
+    }
+
+    // Explicit verification after a possibly submitted mutation never routes
+    // through Bridge snapshots or resends DELETE.
+    func normalWikiInput(_ id: String) async throws -> WikiInputSummary? {
+        try await wikiInputNormalRoute().readDirectWikiInput(id)
+    }
+
+    func deleteWikiInput(_ expected: WikiInputSummary) async throws {
+        guard expected.canDelete else { throw WikiInputDeletionIssue.ineligible }
+        let route = try await wikiInputNormalRoute()
+        guard let current = try await route.readDirectWikiInput(expected.id) else {
+            await clearLocalBridgeCache()
+            return
+        }
+        guard current.canDelete, current.matchesDeletionSnapshot(expected) else {
+            throw WikiInputDeletionIssue.changed
+        }
+        try Task.checkCancellation()
+        do {
+            struct Receipt: Decodable { let deleted: String }
+            // Do not use request() here: its router could enqueue a stale
+            // Bridge mutation or fall back after losing the response.
+            let response = try await route.directResourceResponse(.init(
+                segments: ["api", "wiki", "inputs", expected.id], query: [],
+                method: "DELETE", body: nil, contentType: nil, headers: [:],
+                rawText: false, timeout: 15, includeToken: true))
+            let receipt = try decode(Receipt.self, from: response.data, status: response.status)
+            guard receipt.deleted == expected.id,
+                  try await route.readDirectWikiInput(expected.id) == nil else {
+                throw Failure.invalidResponse
+            }
+            await clearLocalBridgeCache()
+        } catch {
+            await clearLocalBridgeCache()
+            throw WikiInputDeletionIssue.uncertain
+        }
     }
 
     func wikiPages(query text: String, tag: String?) async throws -> WikiPageIndex {

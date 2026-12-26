@@ -445,6 +445,9 @@ private struct WikiInputQueueScreen: View {
     @Environment(\.workspacePanePalette) private var palette
     @State private var filter: WikiInputSummary.Status?
     @State private var rows: [WikiInputSummary] = []
+    // IDs are generated UUIDs, never reused by the server. Don't resurrect
+    // a verified deleted input if a Bridge index arrives late.
+    @State private var removedIDs: Set<String> = []
     @State private var counts: [String: Int]?
     @State private var nextOffset = 0
     @State private var hasMore = false
@@ -468,7 +471,8 @@ private struct WikiInputQueueScreen: View {
                         if let selection {
                             WikiInputDetailScreen(api: api, id: selection.id, onResultSurface: { reading in
                                 if self.selection == selection { resultUsesReadingSurface = reading }
-                            }, onRetried: { await load(reset: true) })
+                            }, onRetried: { await load(reset: true) },
+                               onRemoved: { await removeInput($0) })
                         }
                         else {
                             WikiPanePlaceholder(title: "Select an input",
@@ -480,7 +484,8 @@ private struct WikiInputQueueScreen: View {
                 }
             } else {
                 index(isSplit: false).navigationDestination(item: $selection) { item in
-                    WikiInputDetailScreen(api: api, id: item.id, onRetried: { await load(reset: true) })
+                    WikiInputDetailScreen(api: api, id: item.id, onRetried: { await load(reset: true) },
+                                          onRemoved: { await removeInput($0) })
                 }
             }
         }
@@ -661,6 +666,13 @@ private struct WikiInputQueueScreen: View {
             .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
     }
 
+    @MainActor private func removeInput(_ item: WikiInputSummary) async {
+        removedIDs.insert(item.id)
+        rows.removeAll { $0.id == item.id }
+        if selection?.id == item.id { selection = nil }
+        await load(reset: true)
+    }
+
     @MainActor private func load(reset: Bool) async {
         guard reset || (!busy && hasMore) else { return }
         let token = UUID()
@@ -674,7 +686,7 @@ private struct WikiInputQueueScreen: View {
             let reply = try await api.wikiInputs(status: status, offset: offset)
             guard token == generation, filter == status, !Task.isCancelled else { return }
             var seen = Set(reset ? [] : rows.map(\.id))
-            let fresh = reply.rows.filter { seen.insert($0.id).inserted }
+            let fresh = reply.rows.filter { !removedIDs.contains($0.id) && seen.insert($0.id).inserted }
             rows = (reset ? [] : rows) + fresh
             counts = reply.counts
             nextOffset = offset + reply.rows.count
@@ -691,6 +703,12 @@ private struct WikiInputDetailScreen: View {
     let id: String
     var onResultSurface: (Bool) -> Void = { _ in }
     var onRetried: () async -> Void
+    var onRemoved: (WikiInputSummary) async -> Void
+    @State private var confirmsDelete = false
+    @State private var deleteCandidate: WikiInputSummary?
+    @State private var deleting = false
+    @State private var deletionCheckRequired = false
+    @State private var deleteNotice: String?
     @State private var confirmsRetry = false
     @State private var retrying = false
     @State private var retryNotice: String?
@@ -750,18 +768,48 @@ private struct WikiInputDetailScreen: View {
                             WorkspaceStatusNotice(retryNotice, icon: "info.circle")
                                 .accessibilityIdentifier("wiki-input-retry-notice")
                         }
+                        if let deleteNotice {
+                            WorkspaceStatusNotice(deleteNotice, icon: "info.circle",
+                                identifier: "wiki-input-delete-notice",
+                                actionTitle: deletionCheckRequired ? "Check server status" : nil,
+                                actionIdentifier: "wiki-input-verify-deletion",
+                                action: deletionCheckRequired ? { Task { await verifyDeletion() } } : nil)
+                        }
                         resultPage(input)
-                        if input.knownStatus == .failed && !unavailable {
+                        if (input.knownStatus == .failed || input.canDelete) && !unavailable {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text("Actions").font(.subheadline.weight(.semibold))
                                     .accessibilityAddTraits(.isHeader)
-                                Button { confirmsRetry = true } label: {
-                                    WikiActionTile("Retry input", subtitle: "Put this input back in the processing queue",
-                                                   icon: "arrow.clockwise", chevron: false)
+                                if input.knownStatus == .failed {
+                                    Button { confirmsRetry = true } label: {
+                                        WikiActionTile("Retry input", subtitle: "Put this input back in the processing queue",
+                                                       icon: "arrow.clockwise", chevron: false)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(retrying || retryMayHaveSent || deleting || deletionCheckRequired)
+                                    .accessibilityIdentifier("wiki-input-retry")
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(retrying || retryMayHaveSent)
-                                .accessibilityIdentifier("wiki-input-retry")
+                                if input.canDelete {
+                                    Button(role: .destructive) {
+                                        deleteCandidate = input
+                                        confirmsDelete = true
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            WikiTileIcon(symbol: "trash", tint: .red)
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text("Delete input").font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.red)
+                                                Text("Remove the source record; keep resulting pages.")
+                                                    .font(.caption).foregroundStyle(.secondary)
+                                            }
+                                            Spacer(minLength: 0)
+                                        }
+                                        .modifier(WikiTileSurface())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(loading || retrying || retryMayHaveSent || deleting || deletionCheckRequired)
+                                    .accessibilityIdentifier("wiki-input-delete")
+                                }
                             }
                         }
                     }
@@ -770,7 +818,10 @@ private struct WikiInputDetailScreen: View {
                     .frame(maxWidth: .infinity)
                 }
                 .background(palette.grouped.ignoresSafeArea(.container, edges: [.top, .bottom]))
-                .refreshable { if !retrying { await load() } }
+                .refreshable {
+                    if deletionCheckRequired { await verifyDeletion() }
+                    else if !retrying && !deleting { await load() }
+                }
             } else if unavailable {
                 ContentUnavailableView {
                     Label("Couldn’t open input", systemImage: "tray")
@@ -787,16 +838,25 @@ private struct WikiInputDetailScreen: View {
         } message: {
             Text("The server will process the original input again. This may create or update Wiki pages.")
         }
+        .alert("Delete this input?", isPresented: $confirmsDelete, presenting: deleteCandidate) { candidate in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete input", role: .destructive) { Task { await deleteInput(candidate) } }
+        } message: { candidate in
+            Text("This permanently removes the input record and its original source. Any resulting Wiki page and its revisions remain. Delete only if no one is retrying the input.\n\n" + candidate.displayTitle)
+        }
         .navigationTitle("Input details")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             Button("Refresh status", systemImage: "arrow.clockwise") {
                 Task {
-                    await load()
-                    if !unavailable { retryMayHaveSent = false }
+                    if deletionCheckRequired { await verifyDeletion() }
+                    else {
+                        await load()
+                        if !unavailable { retryMayHaveSent = false }
+                    }
                 }
             }
-            .disabled(loading || retrying)
+            .disabled(loading || retrying || deleting)
         }
         .navigationDestination(item: $presentedResult) { page in
             WikiPageScreen(api: api, id: page.id, onSave: {})
@@ -843,8 +903,50 @@ private struct WikiInputDetailScreen: View {
         }
     }
 
+    @MainActor private func deleteInput(_ expected: WikiInputSummary) async {
+        guard !deleting, !deletionCheckRequired, !retrying, !retryMayHaveSent, !loading,
+              let current = input, current.matchesDeletionSnapshot(expected), expected.canDelete else { return }
+        deleting = true
+        deleteNotice = nil
+        defer { deleting = false }
+        do {
+            try await api.deleteWikiInput(expected)
+            await onRemoved(expected)
+        } catch TaskManagerAPI.WikiInputDeletionIssue.routeRequired {
+            deleteNotice = "Connect to the server normally before deleting. Nothing was sent."
+        } catch TaskManagerAPI.WikiInputDeletionIssue.changed {
+            deleteNotice = "The input changed on the server. Nothing was sent. Check its status before deleting."
+            deletionCheckRequired = true
+        } catch TaskManagerAPI.WikiInputDeletionIssue.uncertain {
+            deleteNotice = "Couldn’t verify deletion. Check the server status before trying again."
+            deletionCheckRequired = true
+        } catch {
+            deleteNotice = "Couldn’t verify the latest input before deletion. Nothing was sent."
+            deletionCheckRequired = true
+        }
+    }
+
+    @MainActor private func verifyDeletion() async {
+        guard deletionCheckRequired, !loading, !retrying, !deleting, let expected = input else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            if let current = try await api.normalWikiInput(id) {
+                input = current
+                unavailable = false
+                deletionCheckRequired = false
+                deleteNotice = "The input is still on the server. Review its current status before taking another action."
+            } else {
+                await api.clearLocalBridgeCache()
+                await onRemoved(expected)
+            }
+        } catch {
+            deleteNotice = "Couldn’t check the server status. Connect normally and check again."
+        }
+    }
+
     @MainActor private func retryInput() async {
-        guard !retrying, !retryMayHaveSent, !loading, let original = input,
+        guard !retrying, !retryMayHaveSent, !loading, !deleting, !deletionCheckRequired, let original = input,
               original.knownStatus == .failed else { return }
         retrying = true
         retryNotice = nil
@@ -874,7 +976,7 @@ private struct WikiInputDetailScreen: View {
     }
 
     @MainActor private func load() async {
-        guard !loading else { return }
+        guard !loading, !deleting, !deletionCheckRequired else { return }
         loading = true
         defer { loading = false }
         do {

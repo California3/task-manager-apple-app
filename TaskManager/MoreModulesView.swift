@@ -176,7 +176,9 @@ struct MoreModulesView: View {
 
     private func destination(_ module: Module) -> AnyView {
         switch module {
-        case .todos: return AnyView(WorkspaceView(api: api, kind: .todos, embedded: true, openSettings: openSettings))
+        case .todos: return AnyView(WorkspaceView(api: api, kind: .todos, embedded: true,
+                                                  openLinkedSession: { openNotificationEntity(.session($0, event: nil)) },
+                                                  openSettings: openSettings))
         case .files: return AnyView(NativeGlobalFilesView(api: api))
         case .skills: return AnyView(NativeSkillsView(api: api))
         case .metrics: return AnyView(NativeMetricsView(api: api))

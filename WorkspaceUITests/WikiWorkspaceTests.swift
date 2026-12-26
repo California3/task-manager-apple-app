@@ -137,7 +137,106 @@ final class WikiWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    private func openWikiInputFixture(_ instance: String) throws -> XCUIApplication {
+    func testWikiDeletesOnlyFinishedInputPreservingPage() throws {
+        let app = try openWikiInputFixture("00000000-0000-4000-8000-000000132701", port: "18479")
+        let target = app.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc001"].firstMatch
+        let bystander = app.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc002"].firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 8), app.debugDescription)
+        target.tap()
+        let delete = app.buttons["wiki-input-delete"].firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 8), app.debugDescription)
+        let output = app.buttons["wiki-input-result-page"].firstMatch
+        XCTAssertTrue(output.exists)
+        if !delete.isHittable { app.swipeUp() }
+        delete.tap()
+        let confirm = app.alerts["Delete this input?"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.buttons["Cancel"].tap()
+        XCTAssertTrue(delete.exists)
+        delete.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.buttons["Delete input"].tap()
+        XCTAssertTrue(bystander.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(target.waitForNonExistence(timeout: 8))
+        bystander.tap()
+        XCTAssertTrue(output.waitForExistence(timeout: 8), app.debugDescription)
+        output.tap()
+        XCTAssertTrue(app.staticTexts["Synthetic evidence"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testWikiInputDeleteDetectsChangedStatusAndProtectsActiveWork() throws {
+        let app = try openWikiInputFixture("00000000-0000-4000-8000-000000132702", port: "18479")
+        let target = app.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc001"].firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        target.tap()
+        let delete = app.buttons["wiki-input-delete"].firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 6))
+        if !delete.isHittable { app.swipeUp() }
+        delete.tap()
+        app.alerts["Delete this input?"].buttons["Delete input"].tap()
+        XCTAssertTrue(app.staticTexts["wiki-input-delete-notice"].firstMatch.waitForExistence(timeout: 8))
+        let verify = app.buttons["wiki-input-verify-deletion"].firstMatch
+        XCTAssertTrue(verify.waitForExistence(timeout: 6))
+        if !verify.isHittable { app.swipeUp() }
+        verify.tap()
+        XCTAssertTrue(delete.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Processing"].firstMatch.exists)
+    }
+
+    @MainActor
+    func testWikiInputUnknownDeletionUsesReadOnlyVerification() throws {
+        let app = try openWikiInputFixture("00000000-0000-4000-8000-000000132703", port: "18479")
+        let target = app.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc001"].firstMatch
+        let bystander = app.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc002"].firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        target.tap()
+        let delete = app.buttons["wiki-input-delete"].firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 6))
+        if !delete.isHittable { app.swipeUp() }
+        delete.tap()
+        app.alerts["Delete this input?"].buttons["Delete input"].tap()
+        let verify = app.buttons["wiki-input-verify-deletion"].firstMatch
+        XCTAssertTrue(verify.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(delete.isEnabled)
+        if !verify.isHittable { app.swipeUp() }
+        verify.tap()
+        XCTAssertTrue(bystander.waitForExistence(timeout: 8))
+        XCTAssertTrue(target.waitForNonExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testWikiInputDeleteRejectedAndAlreadyActive() throws {
+        let app = try openWikiInputFixture("00000000-0000-4000-8000-000000132705", port: "18479")
+        let target = app.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc001"].firstMatch
+        XCTAssertTrue(target.waitForExistence(timeout: 8))
+        target.tap()
+        let delete = app.buttons["wiki-input-delete"].firstMatch
+        XCTAssertTrue(delete.waitForExistence(timeout: 6))
+        if !delete.isHittable { app.swipeUp() }
+        delete.tap()
+        app.alerts["Delete this input?"].buttons["Delete input"].tap()
+        let verify = app.buttons["wiki-input-verify-deletion"].firstMatch
+        XCTAssertTrue(verify.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(delete.isEnabled)
+        if !verify.isHittable { app.swipeUp() }
+        verify.tap()
+        XCTAssertTrue(app.staticTexts["wiki-input-delete-notice"].firstMatch.waitForExistence(timeout: 8))
+        let predicate = NSPredicate(format: "enabled == true")
+        expectation(for: predicate, evaluatedWith: delete)
+        waitForExpectations(timeout: 8)
+
+        app.terminate()
+        let activeApp = try openWikiInputFixture("00000000-0000-4000-8000-000000132704", port: "18479")
+        let active = activeApp.buttons["wiki-input-6afe1300-e86d-4c53-8a27-0fa6c86fc001"].firstMatch
+        XCTAssertTrue(active.waitForExistence(timeout: 8))
+        active.tap()
+        XCTAssertTrue(activeApp.staticTexts["Processing"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(activeApp.buttons["wiki-input-delete"].firstMatch.exists)
+    }
+
+    @MainActor
+    private func openWikiInputFixture(_ instance: String, port: String = "18446") throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires the local Wiki fixture")
         #else
@@ -145,7 +244,7 @@ final class WikiWorkspaceTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_FIXTURE"] = instance
-        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18446"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port
         app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         app.launch()
         let wiki = app.buttons["Wiki"].firstMatch

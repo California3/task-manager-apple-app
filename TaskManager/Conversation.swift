@@ -61,9 +61,20 @@ enum ConversationListStatus: String, CaseIterable, Identifiable {
     var title: String { rawValue.capitalized }
 }
 
-struct ConversationGroup: Decodable, Identifiable {
+struct ConversationGroup: Decodable, Identifiable, Equatable {
     let id: String
     let name: String
+    let sortOrder: Int?
+    let createdAt: Double?
+    let updatedAt: Double?
+
+    // Old servers/cached indexes may not carry a revision. They remain
+    // readable but cannot establish a safe group-management precondition.
+    var hasManagementIdentity: Bool {
+        !id.isEmpty && id.utf8.count <= 128 && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        } && sortOrder != nil && createdAt?.isFinite == true && updatedAt?.isFinite == true
+    }
 }
 
 struct NewConversationOptions: Encodable {

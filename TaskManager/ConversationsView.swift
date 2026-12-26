@@ -59,6 +59,7 @@ struct ConversationsView: View {
     @State private var addingGroup = false
     @State private var groupToRename: ConversationGroup?
     @State private var renamingGroup = false
+    @State private var groupManagement: ChatGroupManagementIntent?
     @Environment(\.horizontalSizeClass) private var navigationWidth
     @State private var groupSearch = ""
     @State private var lastSelection: [ConversationScope: String] = [:]
@@ -382,6 +383,9 @@ struct ConversationsView: View {
                 try await renameGroup(original, to: name)
             }
         }
+        .fullScreenCover(item: $groupManagement) { intent in
+            ChatGroupManagementEditor(api: api, intent: intent, apply: applyGroupManagement)
+        }
         .sheet(item: $editor) { mode in
             ConversationEditor(mode: mode) { title in
                 switch mode {
@@ -600,10 +604,16 @@ struct ConversationsView: View {
                 if term.isEmpty {
                     directoryRow("Ungrouped", icon: "tray", value: .unclassified,
                                  count: sessions.filter { $0.groupId == nil }.count)
+                        .contextMenu { moveGroupConversationsAction(nil) }
                 }
                 ForEach(visibleGroups) { group in
                     directoryRow(group.name, icon: "folder", value: .group(group.id), count: counts[group.id, default: 0])
-                        .contextMenu { renameGroupAction(group) }
+                        .contextMenu {
+                            renameGroupAction(group)
+                            moveGroupConversationsAction(group)
+                            Divider()
+                            deleteGroupAction(group)
+                        }
                 }
                 if !term.isEmpty && visibleGroups.isEmpty {
                     Text("No matching groups").foregroundStyle(.secondary)
@@ -738,6 +748,12 @@ struct ConversationsView: View {
             Menu {
                 if let id = scope.groupId, let group = groups.first(where: { $0.id == id }) {
                     renameGroupAction(group)
+                    moveGroupConversationsAction(group)
+                    deleteGroupAction(group)
+                    Divider()
+                } else if scope == .unclassified {
+                    moveGroupConversationsAction(nil)
+                    Divider()
                 }
                 Toggle("Starred only", isOn: $starredOnly)
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
@@ -1165,6 +1181,52 @@ struct ConversationsView: View {
         }
         .accessibilityIdentifier("chat-group-rename")
         .disabled(renamingGroup)
+    }
+
+    private func moveGroupConversationsAction(_ group: ConversationGroup?) -> some View {
+        Button("Move conversations…", systemImage: "folder") {
+            groupManagement = .init(source: group, deleting: false)
+        }
+        .accessibilityIdentifier("chat-group-move-batch")
+        .disabled(renamingGroup || changingGroup || groupManagement != nil)
+    }
+
+    private func deleteGroupAction(_ group: ConversationGroup) -> some View {
+        Button("Delete group…", systemImage: "trash", role: .destructive) {
+            groupManagement = .init(source: group, deleting: true)
+        }
+        .accessibilityIdentifier("chat-group-delete")
+        .disabled(renamingGroup || changingGroup || groupManagement != nil)
+    }
+
+    @MainActor private func applyGroupManagement(_ result: ConversationGroupManagementResult) {
+        // The editor returns a verified fresh direct roster even if only
+        // part of an attempted change can be reconciled. Invalidate in-flight
+        // polling before using it, and never discard drafts or chat position.
+        rosterPollID = UUID()
+        listRevision = UUID()
+        groups = result.roster.groups
+        applyRoster(result.roster.sessions)
+        lastSelection = lastSelection.filter { entry in
+            entry.key.groupId.map { id in groups.contains { $0.id == id } } ?? true
+        }
+        if let id = scope.groupId, !groups.contains(where: { $0.id == id }) {
+            // A removed group no longer has a valid compact destination.
+            // Return directly to Groups rather than replacing that stack
+            // destination with All just before the user can navigate back.
+            scope = .all
+            if isCompactNavigation && selected == nil {
+                chosenScope = nil
+            } else if chosenScope != nil {
+                chosenScope = .all
+            }
+        } else if let selected, let current = sessions.first(where: { $0.id == selected }), !scope.includes(current) {
+            // A wide split can be reading a session that just moved. Keep
+            // the existing detail and follow its new group rather than pop.
+            scope = current.groupId.map(ConversationScope.group) ?? .unclassified
+            if chosenScope != nil { chosenScope = scope }
+        }
+        error = nil
     }
 
     static fileprivate func normalizedGroupName(_ name: String) -> String {

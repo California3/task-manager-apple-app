@@ -359,7 +359,8 @@ struct HomeDashboardView: View {
                 case .file(let id):
                     NativeGlobalFilesView(api: api, homeFileID: id)
                 case .todo(let id):
-                    WorkspaceView(api: api, kind: .todos, embedded: true, homeTodoID: id, openSettings: openSettings)
+                    WorkspaceView(api: api, kind: .todos, embedded: true, homeTodoID: id,
+                                  openLinkedSession: { open(.entity(.session($0, event: nil))) }, openSettings: openSettings)
                 }
             }
             .navigationTitle("Home")
