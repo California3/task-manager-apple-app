@@ -21,6 +21,7 @@ struct TodoWorkspaceExtras: View {
     @State private var actionNotice: String?
     @State private var uncertain = false
     @State private var unlinking = false
+    @State private var showingLimits = false
 
     var body: some View {
         Section {
@@ -88,6 +89,19 @@ struct TodoWorkspaceExtras: View {
         }
         .listRowBackground(usesInspectorPalette ? palette.card : nil)
 
+
+        Section {
+            Button("Execution limits", systemImage: "gauge.with.dots.needle.67percent") {
+                showingLimits = true
+            }
+            .accessibilityIdentifier("todo-execution-limits")
+            .fullScreenCover(isPresented: $showingLimits) {
+                NavigationStack {
+                    TodoExecutionLimitsScreen(api: api, id: item.id)
+                }
+            }
+        } header: { Label("Execution", systemImage: "gauge.with.dots.needle.67percent") }
+        .listRowBackground(usesInspectorPalette ? palette.card : nil)
 
         if let overrides = item.todoModelOverrides, !overrides.isEmpty {
             Section {
@@ -235,5 +249,134 @@ private struct TodoWorkspaceFileScreen: View {
             error = nil
         } catch is CancellationError {
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+private struct TodoExecutionLimitsScreen: View {
+    let api: TaskManagerAPI
+    let id: WorkItem.ID
+    @Environment(\.dismiss) private var dismiss
+    @State private var current: TodoExecutionLimits?
+    @State private var budget = ""
+    @State private var iterations = ""
+    @State private var loading = false
+    @State private var saving = false
+    @State private var error: String?
+    @State private var confirmation = false
+    private enum Input { case budget, iterations }
+    @FocusState private var focused: Input?
+
+    private var parsedBudget: Double? {
+        Double(budget.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    private var parsedIterations: Int? {
+        Int(iterations.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    private var canSave: Bool {
+        guard let current, let budget = parsedBudget, let iterations = parsedIterations else { return false }
+        return !loading && !saving && error == nil && current.accepts(budget: budget, iterations: iterations) &&
+               (budget != current.budgetUsd || iterations != current.iterCap)
+    }
+
+    var body: some View {
+        Form {
+            if let current {
+                Section("Current usage") {
+                    LabeledContent("Todo", value: current.title)
+                    LabeledContent("Spent", value: current.spentUsd.formatted(.currency(code: "USD")))
+                    LabeledContent("Iterations", value: "\(current.iterCount) / \(current.iterCap)")
+                        .accessibilityIdentifier("todo-current-iterations")
+                }
+                Section {
+                    LabeledContent("Budget (USD)") {
+                        TextField("USD", text: $budget)
+                            .keyboardType(.decimalPad)
+                            .focused($focused, equals: .budget)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityIdentifier("todo-budget-input")
+                    }
+                    LabeledContent("Iteration limit") {
+                        HStack {
+                            TextField("Iterations", text: $iterations)
+                                .keyboardType(.numberPad)
+                                .focused($focused, equals: .iterations)
+                                .multilineTextAlignment(.trailing)
+                                .accessibilityIdentifier("todo-iteration-input")
+                            Stepper("Adjust iteration limit", onIncrement: {
+                                if let value = parsedIterations, value < Int.max { iterations = String(value + 1) }
+                            }, onDecrement: {
+                                if let value = parsedIterations, value > 1 { iterations = String(value - 1) }
+                            })
+                            .labelsHidden()
+                            .accessibilityIdentifier("todo-iteration-stepper")
+                        }
+                    }
+                    if !current.editable {
+                        Text("Completed or cancelled todos are read-only.").foregroundStyle(.secondary)
+                    }
+                } header: { Text("Limits") } footer: {
+                    Text("Changes apply to future worker steps. Saving does not resume or stop a todo. Limits cannot be below current usage. The server does not offer an atomic version check.")
+                }
+                .disabled(!current.editable || error != nil)
+            } else if loading {
+                ProgressView("Loading execution limits…")
+            }
+            if let error {
+                Section {
+                    Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+                        .accessibilityIdentifier("todo-limits-error")
+                    Button("Reload", systemImage: "arrow.clockwise") { Task { await load() } }
+                }
+            }
+        }
+        .disabled(loading || saving)
+        .navigationTitle("Execution limits")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(saving) }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") {
+                    focused = nil
+                    confirmation = true
+                }.disabled(!canSave)
+                    .accessibilityIdentifier("todo-limits-save")
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("Done") { focused = nil }
+            }
+        }
+        .alert("Change execution limits?", isPresented: $confirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Apply") { Task { await save() } }
+        } message: {
+            Text("Set the budget to USD \(budget) and the iteration limit to \(iterations). This may change future model usage.")
+        }
+        .interactiveDismissDisabled(saving)
+        .task { await load() }
+    }
+
+    @MainActor private func apply(_ value: TodoExecutionLimits) {
+        current = value
+        budget = String(value.budgetUsd)
+        iterations = String(value.iterCap)
+        error = nil
+    }
+
+    @MainActor private func load() async {
+        guard !loading, !saving else { return }
+        loading = true
+        defer { loading = false }
+        do { apply(try await api.todoExecutionLimits(id)) }
+        catch is CancellationError { }
+        catch { self.error = "Couldn’t load execution limits. A normal server connection is required." }
+    }
+
+    @MainActor private func save() async {
+        guard canSave, let original = current, let budget = parsedBudget, let iterations = parsedIterations else { return }
+        saving = true
+        defer { saving = false }
+        do { apply(try await api.updateTodoExecutionLimits(id, expected: original, budget: budget, iterations: iterations)) }
+        catch { self.error = error.localizedDescription }
     }
 }

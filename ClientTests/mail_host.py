@@ -16,6 +16,16 @@ class MailHandler(Handler):
                   "from": "archive@example.invalid", "datetime_received": time.time() - 900,
                   "is_read": True, "has_attachments": False, "body_preview": "Notes from the archive."}
 
+    ai_tools = [dict(id="fixture-summary", name="Summarize report", icon="✨", model="light", runner="",
+                     prompt="Summarize the supplied text only.", enabled=True, budget_usd="0.05",
+                     timeout_secs=120, position=0, created_at=100, updated_at=100),
+                dict(id="fixture-receipt", name="Unconfirmed receipt", icon="✨", model="light", runner="",
+                     prompt="Summarize the supplied text only.", enabled=True, budget_usd="0.05",
+                     timeout_secs=120, position=1, created_at=100, updated_at=100),
+                dict(id="fixture-disabled", name="Disabled AI", icon="✨", model="light", runner="",
+                     prompt="Do not invoke.", enabled=False, budget_usd="0.05", timeout_secs=120,
+                     position=2, created_at=100, updated_at=100)]
+
     def do_GET(self):
         parsed = urlsplit(self.path)
         if parsed.path == "/tracking-probe":
@@ -26,6 +36,8 @@ class MailHandler(Handler):
         if self.headers.get("Authorization") != "Bearer simulator-only":
             return self.reply(401, {})
         resource = parsed.path.split("/api/mails/", 1)[1]
+        if resource == "ai-tools":
+            return self.reply(200, {"tools": self.ai_tools})
         if resource == "accounts":
             accounts = [] if self.server.empty_accounts else [self.server.account, self.archive_account]
             return self.reply(200, {"accounts": [r for r in accounts + list(self.server.new_accounts.values()) if r["id"] not in self.server.removed_accounts]})
@@ -131,6 +143,24 @@ class MailHandler(Handler):
 
     def do_POST(self):
         resource = urlsplit(self.path).path.split("/api/mails/", 1)[-1]
+        if resource.startswith("ai-tools/") and resource.endswith("/run"):
+            if self.headers.get("Authorization") != "Bearer simulator-only":
+                return self.reply(401, {})
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            expected = dict(subject=self.row["subject"], from_name=self.row["from_name"], from_addr=self.row["from"],
+                            to=["fixture@example.invalid"], cc=[], attachments=["fixture.txt"],
+                            body="Synthetic message body. Flattened fallback must not replace the table.")
+            if payload != expected:
+                print("FAIL: Unexpected AI input scope", sorted(payload), flush=True)
+                return self.reply(422, {})
+            tool_id = resource.split("/")[1]
+            tool = next((t for t in self.ai_tools if t["id"] == tool_id and t["enabled"]), None)
+            if not tool:
+                return self.reply(400, {})
+            print("Mail fixture AI dispatch", tool_id, flush=True)
+            return self.reply(200, dict(result="Fixture AI summary: report ready for review.",
+                            tool={"id": tool_id if tool_id != "fixture-receipt" else "wrong-id", "name": tool["name"]},
+                            model="fixture-model", elapsed_ms=700, truncated=False))
         if resource in ("accounts/archive/test", "webhook-endpoints/fixture-endpoint/test", "rule-webhooks/fixture-binding/test"):
             if self.headers.get("Authorization") != "Bearer simulator-only":
                 return self.reply(401, {})

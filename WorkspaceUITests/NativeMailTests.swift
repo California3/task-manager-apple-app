@@ -567,6 +567,64 @@ final class NativeMailTests: XCTestCase {
         checkRenderedTable(in: app)
     }
 
+    @MainActor private func openAIMessage(_ orientation: UIDeviceOrientation) throws -> XCUIApplication {
+        let app = try openMail(orientation: orientation, loopbackHTTP: true)
+        let message: XCUIElement
+        if orientation == .portrait {
+            let inbox = app.buttons["mail-mailbox-fixture:inbox"].firstMatch
+            XCTAssertTrue(inbox.waitForExistence(timeout: 8))
+            inbox.tap()
+            message = app.buttons["mail-message-41:6"].firstMatch
+        } else {
+            message = app.buttons["mail-message-fixture:41:6"].firstMatch
+        }
+        XCTAssertTrue(message.waitForExistence(timeout: 8), app.debugDescription)
+        message.tap()
+        XCTAssertTrue(app.staticTexts["mail-message-subject"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["mail-ai-tools-menu"].firstMatch.waitForExistence(timeout: 8), app.debugDescription)
+        return app
+    }
+
+    @MainActor private func exerciseAIRun(_ orientation: UIDeviceOrientation) throws {
+        let app = try openAIMessage(orientation)
+        let menu = app.buttons["mail-ai-tools-menu"].firstMatch
+        menu.tap()
+        XCTAssertFalse(app.buttons["mail-ai-tool-fixture-disabled"].exists)
+        app.buttons["mail-ai-tool-fixture-summary"].firstMatch.tap()
+        let alert = app.alerts["Run AI tool?"].firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 4))
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Fixture weekly report")).firstMatch.exists)
+        alert.buttons["Cancel"].tap()
+        XCTAssertFalse(app.staticTexts["mail-ai-result"].exists)
+        menu.tap()
+        app.buttons["mail-ai-tool-fixture-summary"].firstMatch.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 4))
+        alert.buttons["Run AI tool"].tap()
+        let result = app.staticTexts["mail-ai-result"].firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(result.label, "Fixture AI summary: report ready for review.")
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Mail AI tool result"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        menu.tap()
+        app.buttons["mail-ai-tool-fixture-receipt"].firstMatch.tap()
+        XCTAssertTrue(alert.waitForExistence(timeout: 4))
+        alert.buttons["Run AI tool"].tap()
+        let issue = app.descendants(matching: .any)["mail-ai-issue"].firstMatch
+        XCTAssertTrue(issue.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(result.exists)
+        XCTAssertFalse(menu.isEnabled)
+    }
+
+    @MainActor func testPortraitMailAIToolExplicitRunAndWrongReceipt() throws {
+        try exerciseAIRun(.portrait)
+    }
+
+    @MainActor func testLandscapeMailAIToolExplicitRunAndWrongReceipt() throws {
+        try exerciseAIRun(.landscapeLeft)
+    }
+
     @MainActor func testLandscapeMailDrawerSearchAndReader() throws {
         let app = try openMail(orientation: .landscapeLeft)
         let message = app.buttons["mail-message-fixture:41:6"].firstMatch

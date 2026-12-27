@@ -35,7 +35,7 @@ struct TodoWorkspaceDocument: Decodable {
 }
 
 enum TodoWorkspaceIssue: LocalizedError {
-    case routeRequired, changed, uncertain, invalidFile
+    case routeRequired, changed, uncertain, invalidFile, limitsChanged, limitsUncertain, invalidLimits
 
     var errorDescription: String? {
         switch self {
@@ -43,6 +43,9 @@ enum TodoWorkspaceIssue: LocalizedError {
         case .changed: "The session link changed. Refresh and review before unlinking."
         case .uncertain: "The server did not confirm the unlink. Refresh to check the current link before trying again."
         case .invalidFile: "The server returned an invalid workspace file."
+        case .limitsChanged: "Execution limits or the todo changed. Reload and review before saving."
+        case .limitsUncertain: "The server did not confirm the limits. Reload to check the current values before trying again."
+        case .invalidLimits: "Enter a positive budget and iteration limit no lower than the amount already used."
         }
     }
 }
@@ -57,9 +60,9 @@ extension TaskManagerAPI {
     }
 
     private func todoWorkspaceResponse<T: Decodable>(_ path: [String], query: [URLQueryItem] = [],
-                                                       method: String = "GET", cap: Int) async throws -> T {
+                                                       method: String = "GET", body: Data? = nil, cap: Int) async throws -> T {
         let response = try await directResourceResponse(.init(
-            segments: path, query: query, method: method, body: nil, contentType: nil,
+            segments: path, query: query, method: method, body: body, contentType: body == nil ? nil : "application/json",
             headers: [:], rawText: false, timeout: 15, includeToken: true))
         guard (200..<300).contains(response.status) else { throw Failure.http(response.status) }
         guard response.data.count <= cap else { throw Failure.invalidResponse }
@@ -136,5 +139,80 @@ extension TaskManagerAPI {
             ["api", "todos", id.value, "file"], query: [.init(name: "path", value: path)], cap: 4 * 1024 * 1024)
         guard document.path == path, document.size >= 0 else { throw TodoWorkspaceIssue.invalidFile }
         return document
+    }
+}
+
+struct TodoExecutionLimits: Decodable, Equatable {
+    let id: String
+    let title: String
+    let status: String
+    let updatedAt: Date
+    let budgetUsd: Double
+    let spentUsd: Double
+    let iterCap: Int
+    let iterCount: Int
+
+    var editable: Bool { ["pending", "running", "waiting_user", "failed"].contains(status) }
+
+    var valid: Bool {
+        budgetUsd.isFinite && budgetUsd > 0 && spentUsd.isFinite && spentUsd >= 0 &&
+        iterCap > 0 && iterCount >= 0
+    }
+
+    func accepts(budget: Double, iterations: Int) -> Bool {
+        editable && budget.isFinite && budget > 0 && budget >= spentUsd &&
+        iterations > 0 && iterations >= iterCount
+    }
+}
+
+extension TaskManagerAPI {
+    private func directTodoExecutionLimits(_ id: WorkItem.ID) async throws -> TodoExecutionLimits {
+        guard id.kind == .todos else { throw Failure.invalidURL }
+        let row: TodoExecutionLimits = try await todoWorkspaceResponse(["api", "todos", id.value], cap: 4 * 1024 * 1024)
+        guard row.id == id.value, row.valid else { throw Failure.invalidResponse }
+        return row
+    }
+
+    func todoExecutionLimits(_ id: WorkItem.ID) async throws -> TodoExecutionLimits {
+        try await todoWorkspaceDirectRoute().directTodoExecutionLimits(id)
+    }
+
+    func updateTodoExecutionLimits(_ id: WorkItem.ID, expected: TodoExecutionLimits,
+                                   budget: Double, iterations: Int) async throws -> TodoExecutionLimits {
+        guard expected.id == id.value, expected.accepts(budget: budget, iterations: iterations),
+              budget != expected.budgetUsd || iterations != expected.iterCap else {
+            throw TodoWorkspaceIssue.invalidLimits
+        }
+        let route = try await todoWorkspaceDirectRoute()
+        let latest = try await route.directTodoExecutionLimits(id)
+        // This API has no CAS. Refuse a known stale snapshot; send only changed
+        // fields through the verified normal route. Do not claim atomic locking.
+        guard latest == expected, latest.accepts(budget: budget, iterations: iterations) else {
+            throw TodoWorkspaceIssue.limitsChanged
+        }
+        guard await route.normalRouteAvailable() else { throw TodoWorkspaceIssue.routeRequired }
+        try Task.checkCancellation()
+        struct Patch: Encodable {
+            let budgetUsd: Double?
+            let iterCap: Int?
+        }
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let patch = try encoder.encode(Patch(
+            budgetUsd: budget == latest.budgetUsd ? nil : budget,
+            iterCap: iterations == latest.iterCap ? nil : iterations))
+        do {
+            let receipt: TodoExecutionLimits = try await route.todoWorkspaceResponse(
+                ["api", "todos", id.value], method: "PATCH", body: patch, cap: 4 * 1024 * 1024)
+            guard receipt.id == id.value, receipt.valid, receipt.budgetUsd == budget,
+                  receipt.iterCap == iterations else { throw Failure.invalidResponse }
+            let actual = try await route.directTodoExecutionLimits(id)
+            guard actual.budgetUsd == budget, actual.iterCap == iterations else { throw Failure.invalidResponse }
+            await clearLocalBridgeCache()
+            return actual
+        } catch {
+            await clearLocalBridgeCache()
+            throw TodoWorkspaceIssue.limitsUncertain
+        }
     }
 }

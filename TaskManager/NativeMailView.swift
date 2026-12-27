@@ -1,12 +1,13 @@
 import SwiftUI
 import UIKit
 
-private struct MailAccount: Decodable, Identifiable {
+private struct MailAccount: Decodable, Identifiable, Equatable {
     let id: String
     let name: String
     let email: String
     let protocolName: String?
-    enum CodingKeys: String, CodingKey { case id, name, email; case protocolName = "protocol" }
+    let updatedAt: Double?
+    enum CodingKeys: String, CodingKey { case id, name, email, updatedAt; case protocolName = "protocol" }
     var title: String { name.isEmpty ? email : name }
 }
 
@@ -187,6 +188,87 @@ private struct MailItem: Decodable, Identifiable {
     }
 }
 
+/// Existing, server-configured text-only mail tools. No chat, delivery, webhook,
+/// attachment bytes, or AI Tool management is implicitly triggered here.
+private struct MailAITool: Decodable, Identifiable, Equatable {
+    let id: String
+    let name: String
+    let model: String
+    let runner: String?
+    let prompt: String
+    let enabled: Bool
+    let budgetUsd: String
+    let timeoutSecs: Int
+    let updatedAt: Double
+
+    var isRunnable: Bool {
+        !id.isEmpty && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && enabled
+            && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && updatedAt.isFinite && (1...600).contains(timeoutSecs)
+            && Double(budgetUsd).map { $0.isFinite && $0 > 0 } == true
+    }
+    var modelLabel: String { model.isEmpty ? "Server default" : model }
+}
+
+private struct MailAITools: Decodable { let tools: [MailAITool] }
+
+private struct MailAIInput: Encodable, Equatable, Sendable {
+    let subject: String
+    let from_name: String
+    let from_addr: String
+    let to: [String]
+    let cc: [String]
+    let attachments: [String]
+    let body: String
+
+    init?(_ message: MailItem) {
+        subject = message.subject ?? ""
+        from_name = message.senderName ?? ""
+        from_addr = message.sender ?? ""
+        to = message.to ?? []
+        cc = message.cc ?? []
+        attachments = (message.attachments ?? []).filter { $0.inline != true }.compactMap(\.name)
+        let plain = (message.bodyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plain.isEmpty {
+            body = plain
+        } else if let html = message.bodyHTML, html.utf8.count <= 250_000 {
+            var lines: [String] = []
+            for block in MailBodyDocument.render(text: nil, html: html) {
+                switch block {
+                case .text(let text): lines.append(text)
+                case .table(let table):
+                    guard !table.limited else { return nil }
+                    lines += table.rows.map { $0.map(\.text).joined(separator: " | ") }
+                }
+            }
+            body = lines.joined(separator: "\n")
+        } else { return nil }
+        guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              body.utf8.count <= 500_000 else { return nil }
+    }
+}
+
+private struct MailAIResult: Decodable {
+    struct Tool: Decodable { let id: String; let name: String }
+    let tool: Tool
+    let result: String
+    let model: String
+    let elapsedMs: Double
+    let truncated: Bool
+}
+
+private enum MailAIRunIssue: LocalizedError {
+    case routeRequired, changed, unavailable, uncertain
+    var errorDescription: String? {
+        switch self {
+        case .routeRequired: "Connect normally to run AI tools. iCloud Bridge is not supported for this action."
+        case .changed: "The message, account or AI tool changed. Reopen the message to review its current contents. Nothing was sent."
+        case .unavailable: "Couldn’t confirm the current message or AI tool. Nothing was sent."
+        case .uncertain: "The run may have started, but its result could not be verified. It was not retried."
+        }
+    }
+}
+
 private struct MailAccounts: Decodable { let accounts: [MailAccount] }
 private struct MailRules: Decodable { let rules: [MailRule] }
 private struct MailMessages: Decodable { let messages: [MailItem] }
@@ -194,6 +276,69 @@ private struct MailFetch: Encodable { let message_id: String; let changekey: Str
 private struct MailAttachmentFetch: Encodable { let message_id: String; let changekey: String?; let attachment_id: String }
 
 private extension TaskManagerAPI {
+    // All AI-tool reads and the single invocation stay on the configured normal
+    // route. Generic request routing could otherwise consult a Bridge snapshot.
+    private func mailAINormalRoute() async throws -> TaskManagerAPI {
+        guard await currentRouteMode() == "connected" else { throw MailAIRunIssue.routeRequired }
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable(),
+              await route.currentRouteMode() == "connected" else { throw MailAIRunIssue.routeRequired }
+        return route
+    }
+
+    private func mailAIDirect<Value: Decodable>(_ segments: [String], method: String = "GET",
+                                                 body: Data? = nil, timeout: TimeInterval = 15) async throws -> Value {
+        let response = try await directResourceResponse(.init(segments: segments, query: [], method: method,
+            body: body, contentType: nil, headers: [:], rawText: false, timeout: timeout, includeToken: true))
+        guard (200..<300).contains(response.status) else { throw Failure.http(response.status) }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode(Value.self, from: response.data)
+    }
+
+    func mailAIToolCatalog() async throws -> [MailAITool] {
+        let route = try await mailAINormalRoute()
+        let response: MailAITools = try await route.mailAIDirect(["api", "mails", "ai-tools"])
+        return response.tools.filter { tool in
+            tool.isRunnable && response.tools.filter { $0.id == tool.id }.count == 1
+        }
+    }
+
+    func runMailAITool(_ expectedTool: MailAITool, account: MailAccount,
+                       message: MailItem, expectedInput: MailAIInput) async throws -> MailAIResult {
+        let route = try await mailAINormalRoute()
+        // Read the exact selected account and message, not an inbox row or a
+        // cached/other-account message with the same opaque provider ID.
+        do {
+            let latestAccount: MailAccount = try await route.mailAIDirect(["api", "mails", "accounts", account.id])
+            guard latestAccount == account, account.updatedAt != nil else { throw MailAIRunIssue.changed }
+            let freshMessage: MailItem = try await route.mailAIDirect(["api", "mails", "accounts", account.id, "message"],
+                method: "POST", body: JSONEncoder().encode(MailFetch(message_id: message.id, changekey: message.changekey)))
+            guard freshMessage.id == message.id, freshMessage.changekey == message.changekey,
+                  MailAIInput(freshMessage) == expectedInput else { throw MailAIRunIssue.changed }
+            let catalog: MailAITools = try await route.mailAIDirect(["api", "mails", "ai-tools"])
+            guard catalog.tools.filter({ $0.id == expectedTool.id }) == [expectedTool], expectedTool.isRunnable else {
+                throw MailAIRunIssue.changed
+            }
+        } catch let issue as MailAIRunIssue { throw issue }
+        catch { throw MailAIRunIssue.unavailable }
+        // The server does not provide a compare-and-run API. Revalidate just
+        // before dispatch and do not ever submit through Bridge or auto-retry.
+        guard await route.currentRouteMode() == "connected", await route.normalRouteAvailable(),
+              await route.currentRouteMode() == "connected", !Task.isCancelled else { throw MailAIRunIssue.routeRequired }
+        let encoded = try JSONEncoder().encode(expectedInput)
+        guard encoded.count <= 1_000_000 else { throw MailAIRunIssue.unavailable }
+        do {
+            let result: MailAIResult = try await route.mailAIDirect(["api", "mails", "ai-tools", expectedTool.id, "run"],
+                method: "POST", body: encoded, timeout: TimeInterval(expectedTool.timeoutSecs + 15))
+            guard result.tool.id == expectedTool.id, result.tool.name == expectedTool.name,
+                  result.elapsedMs.isFinite, result.elapsedMs >= 0,
+                  !result.result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  result.result.utf8.count <= 1_000_000 else { throw MailAIRunIssue.uncertain }
+            return result
+        } catch { throw MailAIRunIssue.uncertain }
+    }
+
     func mailAccounts() async throws -> [MailAccount] {
         let response: MailAccounts = try await request(["api", "mails", "accounts"])
         return response.accounts
@@ -1465,6 +1610,14 @@ private struct MailMessageDetail: View {
     @State private var exportFolder: URL?
     @State private var showExportError = false
     @State private var phase = MailPhase.loading
+    @State private var aiTools: [MailAITool] = []
+    @State private var aiInput: MailAIInput?
+    @State private var selectedAITool: MailAITool?
+    @State private var aiConfirming = false
+    @State private var aiRunning = false
+    @State private var aiResult: MailAIResult?
+    @State private var aiIssue: MailAIRunIssue?
+    @State private var aiRunTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -1472,6 +1625,7 @@ private struct MailMessageDetail: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         messageHeader(detail)
+                        aiToolSection
                         if bodyBlocks.isEmpty {
                             Text("No readable text in this message.").foregroundStyle(.secondary)
                         } else {
@@ -1531,7 +1685,16 @@ private struct MailMessageDetail: View {
         .sheet(item: $export, onDismiss: clearExport) { file in
             MailExportPicker(url: file.url) { export = nil }
         }
-        .onDisappear { downloadTask?.cancel() }
+        .onDisappear {
+            downloadTask?.cancel()
+            aiRunTask?.cancel()
+        }
+        .alert("Run AI tool?", isPresented: $aiConfirming, presenting: selectedAITool) { tool in
+            Button("Cancel", role: .cancel) {}
+            Button("Run AI tool") { startAITool(tool) }
+        } message: { tool in
+            Text("Use \(tool.name) on “\(detail?.title ?? item.title)” in \(account.email)? The configured server AI provider receives the message text, sender, recipients and attachment names (not attachment files). Model: \(tool.modelLabel). Budget: USD \(tool.budgetUsd). Leaving this page may not cancel the server run.")
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if isDownloading {
                 ProgressView("Downloading attachment")
@@ -1542,6 +1705,84 @@ private struct MailMessageDetail: View {
         }
         .alert("Couldn’t download attachment", isPresented: $showExportError) {
             Button("OK", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder private var aiToolSection: some View {
+        if !aiTools.isEmpty, aiInput != nil {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("AI Tools", systemImage: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Menu {
+                        ForEach(aiTools) { tool in
+                            Button {
+                                selectedAITool = tool
+                                aiConfirming = true
+                            } label: {
+                                Label(tool.name, systemImage: "sparkles")
+                            }
+                            .accessibilityIdentifier("mail-ai-tool-" + tool.id)
+                        }
+                    } label: {
+                        Label("Choose tool", systemImage: "chevron.up.chevron.down")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .disabled(aiRunning || aiConfirming || aiIssue != nil)
+                    .accessibilityIdentifier("mail-ai-tools-menu")
+                }
+                if aiRunning {
+                    ProgressView("Running AI tool…")
+                        .accessibilityIdentifier("mail-ai-running")
+                }
+                if let aiIssue {
+                    Label(aiIssue.localizedDescription, systemImage: "exclamationmark.circle")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .accessibilityIdentifier("mail-ai-issue")
+                }
+                if let result = aiResult {
+                    Divider()
+                    Text(result.tool.name).font(.headline)
+                    HStack(spacing: 6) {
+                        Text(verbatim: result.model)
+                        Text("·")
+                        Text((result.elapsedMs / 1000).formatted(.number.precision(.fractionLength(1))) + "s")
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
+                    if result.truncated {
+                        Label("The server truncated the input body.", systemImage: "info.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    // Treat model output as inert selectable text, never as HTML
+                    // or as a link or action to execute.
+                    Text(verbatim: result.result).font(.body).textSelection(.enabled)
+                        .accessibilityIdentifier("mail-ai-result")
+                }
+            }
+            .padding(12)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
+        }
+    }
+
+    private func startAITool(_ tool: MailAITool) {
+        guard !aiRunning, aiIssue == nil, let detail, let input = aiInput,
+              aiTools.contains(tool), tool.isRunnable else { return }
+        aiRunning = true
+        aiResult = nil
+        aiRunTask = Task {
+            defer { aiRunning = false }
+            do {
+                let result = try await api.runMailAITool(tool, account: account, message: detail, expectedInput: input)
+                guard !Task.isCancelled else { return }
+                aiResult = result
+            } catch let issue as MailAIRunIssue {
+                guard !Task.isCancelled else { return }
+                aiIssue = issue
+            } catch {
+                guard !Task.isCancelled else { return }
+                aiIssue = .unavailable
+            }
         }
     }
 
@@ -1625,13 +1866,19 @@ private struct MailMessageDetail: View {
         phase = .loading
         do {
             let next = try await api.mailMessage(account: account.id, item: item)
-            let blocks = await Task.detached(priority: .userInitiated) {
-                MailBodyDocument.render(text: next.bodyText, html: next.bodyHTML)
+            let (blocks, input) = await Task.detached(priority: .userInitiated) {
+                (MailBodyDocument.render(text: next.bodyText, html: next.bodyHTML), MailAIInput(next))
             }.value
             guard !Task.isCancelled else { return }
             bodyBlocks = blocks
+            aiInput = input
             detail = next
             phase = .loaded
+            // Old servers and Bridge-only access keep the reader available.
+            // The AI catalog is supplemental and cannot delay the message.
+            if let catalog = try? await api.mailAIToolCatalog(), !Task.isCancelled {
+                aiTools = catalog
+            }
         } catch {
             if !Task.isCancelled { phase = .failed }
         }

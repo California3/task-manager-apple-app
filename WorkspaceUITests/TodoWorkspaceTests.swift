@@ -59,6 +59,51 @@ final class TodoWorkspaceTests: XCTestCase {
         XCTAssertEqual(result["unlinks"] as? Int, 0)
     }
 
+    @MainActor func testTodoExecutionLimitsRequireConfirmationAndVerifySparseUpdate() async throws {
+        let (app, fixture) = try openTodo()
+        let limits = app.buttons["todo-execution-limits"].firstMatch
+        reveal(limits, in: app)
+        limits.tap()
+        let field = app.textFields["todo-iteration-input"]
+        XCTAssertTrue(field.waitForExistence(timeout: 12))
+        let stepper = app.steppers["todo-iteration-stepper"].firstMatch
+        XCTAssertTrue(stepper.waitForExistence(timeout: 8), app.debugDescription)
+        let increment = stepper.buttons["todo-iteration-stepper-Increment"]
+        XCTAssertTrue(increment.exists, app.debugDescription)
+        increment.tap()
+        increment.tap()
+        XCTAssertEqual(field.value as? String, "12")
+        let save = app.buttons["todo-limits-save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 10))
+        XCTAssertTrue(save.isEnabled)
+        XCTAssertTrue(save.isHittable, app.debugDescription)
+        save.tap()
+        let cancel = app.alerts.buttons["Cancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 8))
+        cancel.tap()
+        let before = try await audit(fixture)
+        XCTAssertEqual(before["limit_writes"] as? Int, 0)
+        save.tap()
+        let apply = app.alerts.buttons["Apply"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 8))
+        apply.tap()
+        let usage = app.descendants(matching: .any)["todo-current-iterations"].firstMatch
+        XCTAssertTrue(usage.waitForExistence(timeout: 12))
+        let updated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            usage.label.contains("4 / 12") || (usage.value as? String)?.contains("4 / 12") == true
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 10), .completed, app.debugDescription)
+        XCTAssertFalse(save.isEnabled)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Todo execution limits"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let after = try await audit(fixture)
+        XCTAssertEqual(after["limit_writes"] as? Int, 1)
+        XCTAssertEqual((after["limits"] as? [String: Any])?["iter_cap"] as? Int, 12)
+        XCTAssertEqual((after["limits"] as? [String: Any])?["budget_usd"] as? Int, 5)
+    }
+
     @MainActor func testTodoWorkspaceFilePreviewAndConfirmedUnlink() async throws {
         let (app, fixture) = try openTodo()
         let files = app.buttons["todo-workspace-files"].firstMatch

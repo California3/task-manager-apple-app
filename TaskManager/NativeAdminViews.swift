@@ -17,7 +17,13 @@ private struct NativeExecutor: Decodable, Identifiable {
     let online: Bool?
     let clientVersion: String?
     let lastSeenAt: Double?
-    var isLocal: Bool { kind == "local" }
+    let createdAt: Double?
+    var isLocal: Bool { kind == "local" || id == "local" }
+    var isRegisteredRemote: Bool { kind == "remote" && !isLocal && createdAt.map { $0.isFinite && $0 > 0 } == true }
+    func sameRegistration(as other: Self) -> Bool {
+        isRegisteredRemote && other.isRegisteredRemote && id == other.id &&
+        createdAt == other.createdAt && name == other.name && hostname == other.hostname
+    }
     var title: String { name.flatMap { $0.isEmpty ? nil : $0 } ?? hostname ?? id }
     var status: String { isLocal ? "This host" : online == true ? "Online" : "Offline" }
 }
@@ -29,6 +35,7 @@ private struct ExecutorRun: Decodable {
     let createdAt: Double?
     let startedAt: Double?
     let exitCode: Int?
+    let executorId: String?
     let stdout: String?
     let stderr: String?
     var date: Double { startedAt ?? createdAt ?? 0 }
@@ -42,7 +49,213 @@ private struct ExecutorRecord: Identifiable {
     var id: String { (managed ? "managed-" : "legacy-") + run.id }
 }
 
+private struct ExecutorRegistration: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let token: String
+    let createdAt: Double
+}
+
+private struct ExecutorRunReceipt: Decodable {
+    let id: String
+    let status: String
+}
+
+private enum ExecutorManagementIssue: LocalizedError {
+    case routeRequired, changed, history, uncertain, invalid, offline
+    var errorDescription: String? {
+        switch self {
+        case .routeRequired: return "A working normal server connection is required. No action was sent."
+        case .changed: return "The executor changed. Refresh and review its current state. No action was sent."
+        case .history: return "The executor has recorded runs or its history could not be verified. Removal was not sent."
+        case .uncertain: return "The request may have reached the server. Check the inventory or run history; do not repeat it automatically."
+        case .invalid: return "The server returned an invalid or unsupported response."
+        case .offline: return "The executor is not online. No action was sent."
+        }
+    }
+}
+
+private struct ExecutorRemoteEntry: Decodable, Identifiable {
+    let name: String
+    let isDir: Bool
+    let isLink: Bool
+    let size: Int
+    let mtime: Double
+    let mode: Int
+    var id: String { name }
+    var valid: Bool { !name.isEmpty && name != "." && name != ".." &&
+        !name.contains("/") && !name.contains("\0") && size >= 0 && mtime.isFinite }
+    var regular: Bool { !isLink && !isDir && mode & 0o170000 == 0o100000 }
+    var canOpen: Bool { !isLink && (isDir && mode & 0o170000 == 0o040000 || regular) }
+}
+private struct ExecutorRemoteListing: Decodable {
+    let ok: Bool
+    let path: String
+    let parent: String
+    let entries: [ExecutorRemoteEntry]
+    let truncated: Bool
+}
+private struct ExecutorRemoteRead: Decodable {
+    let ok: Bool
+    let path: String
+    let size: Int
+    let mtime: Double
+    let offset: Int
+    let bytes: Int
+    let eof: Bool
+    let encoding: String
+    let content: String
+}
+private struct ExecutorRemoteStat: Decodable {
+    let ok: Bool
+    let exists: Bool
+    let path: String
+    let size: Int?
+    let mtime: Double?
+    let isLink: Bool?
+    let isFile: Bool?
+    let mode: Int?
+}
+private struct ExecutorRemotePreview: Identifiable {
+    let path: String
+    let text: String?
+    let truncated: Bool
+    var id: String { path }
+}
+
 private extension TaskManagerAPI {
+    func executorNormalRoute() async throws -> TaskManagerAPI {
+        guard !Task.isCancelled, await currentRouteMode() == "connected" else { throw ExecutorManagementIssue.routeRequired }
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.normalRouteAvailable(),
+              await route.currentRouteMode() == "connected", !Task.isCancelled else { throw ExecutorManagementIssue.routeRequired }
+        return route
+    }
+
+    func executorDirect<Value: Decodable>(_ segments: [String], token: String,
+        method: String = "GET", body: Data? = nil, query: [URLQueryItem] = [], status: Int = 200,
+        timeout: TimeInterval = 15) async throws -> Value {
+        let receipt = try await directResourceResponse(.init(segments: segments, query: query, method: method,
+            body: body, contentType: body == nil ? nil : "application/json", headers: executorHeaders(token),
+            rawText: false, timeout: timeout, includeToken: true))
+        guard receipt.status == status else { throw Failure.http(receipt.status) }
+        if receipt.status == 204, receipt.data.isEmpty, let value = NoContent() as? Value { return value }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        do { return try decoder.decode(Value.self, from: receipt.data) }
+        catch { throw Failure.invalidResponse }
+    }
+
+    func registerNativeExecutor(_ name: String, token: String) async throws -> ExecutorRegistration {
+        guard !name.isEmpty, name.count <= 100, name.lowercased() != "local" else { throw ExecutorManagementIssue.invalid }
+        let route = try await executorNormalRoute()
+        try Task.checkCancellation()
+        do {
+            let receipt: ExecutorRegistration = try await route.executorDirect(["api", "executors"], token: token,
+                method: "POST", body: JSONEncoder().encode(["name": name]), status: 201)
+            guard UUID(uuidString: receipt.id) != nil, receipt.name == name, receipt.createdAt.isFinite,
+                  receipt.createdAt > 0, !receipt.token.isEmpty, receipt.token.utf8.count <= 256,
+                  receipt.token.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                    (97...122).contains($0) || $0 == 45 || $0 == 95 }) else { throw Failure.invalidResponse }
+            return receipt
+        } catch { throw ExecutorManagementIssue.uncertain }
+    }
+
+    func removeNativeExecutor(_ expected: NativeExecutor, token: String) async throws {
+        let route = try await executorNormalRoute()
+        let segments = ["api", "executors", expected.id]
+        let current: NativeExecutor = try await route.executorDirect(segments, token: token)
+        guard current.sameRegistration(as: expected), current.online == false, expected.online == false else {
+            throw ExecutorManagementIssue.changed
+        }
+        // Backend DELETE can cascade command and run rows. Never remove an
+        // executor with history, or one whose history API is unavailable.
+        let runs: ExecutorRuns = try await route.executorDirect(segments + ["runs"], token: token,
+            query: [.init(name: "limit", value: "1")])
+        let commands: ExecutorCommands = try await route.executorDirect(segments + ["commands"], token: token,
+            query: [.init(name: "limit", value: "1")])
+        guard runs.runs.isEmpty, commands.commands.isEmpty else { throw ExecutorManagementIssue.history }
+        let final: NativeExecutor = try await route.executorDirect(segments, token: token)
+        guard final.sameRegistration(as: expected), final.online == false else { throw ExecutorManagementIssue.changed }
+        _ = try await route.executorNormalRoute()
+        try Task.checkCancellation()
+        do {
+            let _: NoContent = try await route.executorDirect(segments, token: token, method: "DELETE", status: 204)
+            let inventory: ExecutorList = try await route.executorDirect(["api", "executors"], token: token)
+            guard !inventory.executors.contains(where: { $0.id == expected.id }) else { throw Failure.invalidResponse }
+        } catch { throw ExecutorManagementIssue.uncertain }
+    }
+
+    func startNativeExecutorRun(_ expected: NativeExecutor, command: String, token: String) async throws -> ExecutorRecord {
+        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, command.utf8.count <= 4096 else {
+            throw ExecutorManagementIssue.invalid
+        }
+        let route = try await executorNormalRoute()
+        let segments = ["api", "executors", expected.id]
+        let current: NativeExecutor = try await route.executorDirect(segments, token: token)
+        guard current.sameRegistration(as: expected) else { throw ExecutorManagementIssue.changed }
+        guard current.online == true else { throw ExecutorManagementIssue.offline }
+        _ = try await route.executorNormalRoute()
+        try Task.checkCancellation()
+        struct Body: Encodable { let cmd: String; let mode = "bg"; let timeout = 300 }
+        do {
+            let receipt: ExecutorRunReceipt = try await route.executorDirect(segments + ["run"], token: token,
+                method: "POST", body: JSONEncoder().encode(Body(cmd: command)), status: 202, timeout: 60)
+            guard receipt.id.hasPrefix("exec_"), receipt.id.utf8.count == 37,
+                  receipt.id.dropFirst(5).allSatisfy({ $0.isHexDigit }) else { throw Failure.invalidResponse }
+            let run: ExecutorRun = try await route.executorDirect(["api", "exec_runs", receipt.id], token: token)
+            guard run.id == receipt.id, run.executorId == expected.id, run.cmd == command, run.status != nil else { throw Failure.invalidResponse }
+            return ExecutorRecord(run: run, managed: true)
+        } catch { throw ExecutorManagementIssue.uncertain }
+    }
+
+    func executorRemoteList(_ executor: NativeExecutor, path: String, token: String) async throws -> ExecutorRemoteListing {
+        let route = try await executorNormalRoute()
+        let current: NativeExecutor = try await route.executorDirect(["api", "executors", executor.id], token: token)
+        guard current.sameRegistration(as: executor) else { throw ExecutorManagementIssue.changed }
+        guard current.online == true else { throw ExecutorManagementIssue.offline }
+        struct Body: Encodable { let path: String; let limit = 500 }
+        let listing: ExecutorRemoteListing = try await route.executorDirect(["api", "executors", executor.id, "fs", "list"],
+            token: token, method: "POST", body: JSONEncoder().encode(Body(path: path)))
+        guard listing.ok, listing.path.hasPrefix("/"), !listing.path.contains("\0"), path.isEmpty || listing.path == path,
+              listing.parent.isEmpty || (listing.parent.hasPrefix("/") && listing.parent != listing.path &&
+                !listing.parent.contains("\0")), listing.entries.count <= 500, listing.entries.allSatisfy(\.valid),
+              Set(listing.entries.map(\.id)).count == listing.entries.count else { throw Failure.invalidResponse }
+        let expectedParent = listing.path == "/" ? "" : (listing.path as NSString).deletingLastPathComponent
+        guard listing.parent == expectedParent else { throw Failure.invalidResponse }
+        return listing
+    }
+
+    func executorRemotePreview(_ executor: NativeExecutor, path: String, entry: ExecutorRemoteEntry, token: String) async throws -> ExecutorRemotePreview {
+        let route = try await executorNormalRoute()
+        let current: NativeExecutor = try await route.executorDirect(["api", "executors", executor.id], token: token)
+        guard current.sameRegistration(as: executor) else { throw ExecutorManagementIssue.changed }
+        guard current.online == true else { throw ExecutorManagementIssue.offline }
+        let base = ["api", "executors", executor.id, "fs"]
+        let stat: ExecutorRemoteStat = try await route.executorDirect(base + ["stat"], token: token,
+            method: "POST", body: JSONEncoder().encode(["path": path]))
+        guard stat.ok, stat.exists, stat.path == path, stat.isLink == false, stat.isFile == true,
+              stat.size == entry.size, stat.mtime == entry.mtime, stat.mode == entry.mode else { throw ExecutorManagementIssue.changed }
+        struct Body: Encodable { let path: String; let offset = 0; let limit = 65_536; let encoding = "base64" }
+        let read: ExecutorRemoteRead = try await route.executorDirect(base + ["read"], token: token,
+            method: "POST", body: JSONEncoder().encode(Body(path: path)))
+        guard read.ok, read.path == path, read.offset == 0, read.encoding == "base64",
+              read.size == entry.size, read.mtime == entry.mtime, read.bytes >= 0, read.bytes <= 65_536,
+              read.content.utf8.count <= 87_384, let data = Data(base64Encoded: read.content),
+              data.count == read.bytes, data.count <= read.size, read.eof == (read.bytes == read.size) else { throw Failure.invalidResponse }
+        var preview: String?
+        if !data.contains(0) {
+            preview = String(data: data, encoding: .utf8)
+            // A byte boundary may bisect the final codepoint; do not replace arbitrary binary.
+            if preview == nil && !read.eof && !data.isEmpty {
+                for count in 1...min(3, data.count) {
+                    if let text = String(data: data.dropLast(count), encoding: .utf8) { preview = text; break }
+                }
+            }
+        }
+        return ExecutorRemotePreview(path: path, text: preview, truncated: !read.eof)
+    }
+
     func adminExecutorLock() async throws -> ExecutorLock { try await request(["api", "executors", "lock"]) }
     func unlockNativeExecutors(_ password: String) async throws -> ExecutorToken {
         try await request(["api", "executors", "unlock"], body: JSONEncoder().encode(["password": password]))
@@ -97,6 +310,13 @@ struct NativeExecutorsView: View {
     @State private var error: String?
     @State private var search = ""
     @State private var onlineOnly = false
+    @State private var registerPrompt = false
+    @State private var registrationName = ""
+    @State private var registrationReview = false
+    @FocusState private var registrationNameFocused: Bool
+    @State private var registration: ExecutorRegistration?
+    @State private var registering = false
+    @State private var registrationUncertain = false
 
     @State private var selection: String?
 
@@ -129,10 +349,123 @@ struct NativeExecutorsView: View {
         .navigationTitle("Executors")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
+        .fullScreenCover(isPresented: $registerPrompt, onDismiss: {
+            registration = nil
+            registrationName = ""
+            registrationReview = false
+        }) { registrationScreen }
+    }
+
+    private var registrationNameValid: Bool {
+        let name = registrationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !name.isEmpty && name.count <= 100 && name.lowercased() != "local"
+    }
+
+    private var registrationScreen: some View {
+        NavigationStack {
+            Form {
+                if let receipt = registration {
+                    Section("Executor") {
+                        LabeledContent("Name", value: receipt.name)
+                        Text(receipt.id).font(.footnote.monospaced()).textSelection(.enabled)
+                    }
+                    Section {
+                        Text(receipt.token).font(.footnote.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("executor-registration-token")
+                    } header: { Text("One-time token") } footer: {
+                        Text("Save the token securely before closing. It is not retained by this app.")
+                    }
+                } else if registrationReview {
+                    Section("Executor") {
+                        Text(registrationName.trimmingCharacters(in: .whitespacesAndNewlines))
+                            .accessibilityIdentifier("executor-registration-review-name")
+                    }
+                    Section {
+                        Text("Creates a new remote executor credential on this server. The token is shown only once. It does not start an executor.")
+                        if api.baseURL.scheme == "http" {
+                            Label("HTTP is not encrypted. Continue only on a trusted network.", systemImage: "exclamationmark.shield")
+                                .foregroundStyle(.orange)
+                        }
+                        if registering { ProgressView("Registering…") }
+                        if registrationUncertain {
+                            Text(ExecutorManagementIssue.uncertain.localizedDescription).foregroundStyle(.secondary)
+                        } else if let error { Text(error).foregroundStyle(.secondary) }
+                    }
+                } else {
+                    Section("Executor name") {
+                        TextField("Name", text: $registrationName)
+                            .focused($registrationNameFocused)
+                            .submitLabel(.done)
+                            .onSubmit { registrationNameFocused = false }
+                            .accessibilityIdentifier("executor-registration-name")
+                    }
+                }
+            }
+            .privacySensitive(registration != nil)
+            .navigationTitle(registration != nil ? "Executor registered" : registrationReview ? "Review registration" : "Register executor")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if registration != nil || registrationUncertain {
+                        Button("Done") {
+                            registration = nil
+                            registerPrompt = false
+                            Task { await load() }
+                        }
+                            .accessibilityIdentifier("executor-registration-done")
+                    } else {
+                        Button("Cancel") {
+                            registrationNameFocused = false
+                            if registrationReview { registrationReview = false } else { registerPrompt = false }
+                        }.disabled(registering)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if registration == nil && !registrationUncertain {
+                        if registrationReview {
+                            Button("Register") { Task { await registerExecutor() } }
+                                .disabled(registering || !registrationNameValid)
+                                .accessibilityIdentifier("executor-registration-confirm")
+                        } else {
+                            Button("Review") {
+                                registrationNameFocused = false
+                                registrationReview = true
+                            }.disabled(!registrationNameValid)
+                                .accessibilityIdentifier("executor-registration-review")
+                        }
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { registrationNameFocused = false }
+                        .accessibilityIdentifier("executor-registration-keyboard-done")
+                }
+            }
+            .interactiveDismissDisabled(registering)
+        }
+    }
+
+    @MainActor private func registerExecutor() async {
+        guard !registering, !registrationUncertain, !locked else { return }
+        let name = registrationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        registering = true
+        defer { registering = false }
+        do {
+            registration = try await api.registerNativeExecutor(name, token: token)
+            registrationName = ""
+        } catch ExecutorManagementIssue.uncertain {
+            registrationUncertain = true
+            error = ExecutorManagementIssue.uncertain.localizedDescription
+        } catch { self.error = error.localizedDescription }
     }
 
     private func detail(_ executor: NativeExecutor, embedded: Bool) -> some View {
-        NativeExecutorDetail(api: api, executor: executor, token: token, embedded: embedded, onUnauthorized: relock)
+        NativeExecutorDetail(api: api, executor: executor, token: token, embedded: embedded, onUnauthorized: relock,
+            onRemoved: {
+                selection = nil
+                executors.removeAll { $0.id == executor.id }
+                Task { await load() }
+            })
             .id(executor.id)
     }
 
@@ -181,6 +514,21 @@ struct NativeExecutorsView: View {
                 }
                 .adminPaletteRow(palette.card, enabled: isWideWorkspace)
             } else if showsExecutorInventory {
+                Section {
+                    Button("Register executor", systemImage: "plus") {
+                        registrationName = ""
+                        registrationReview = false
+                        error = nil
+                        registerPrompt = true
+                    }
+                    .accessibilityIdentifier("executor-register")
+                    .disabled(registering || registrationUncertain)
+                    .adminPaletteRow(split ? Color.clear : palette.card, enabled: split || isWideWorkspace)
+                    if registrationUncertain {
+                        Text("Registration result not confirmed. Refresh to inspect the current inventory; reopen Executors only after reconciling before attempting another registration.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 if !split {
                     Toggle("Online only", isOn: $onlineOnly)
                         .workspaceSplitDirectoryRow(split)
@@ -234,6 +582,7 @@ struct NativeExecutorsView: View {
         token = ""
         password = ""
         locked = true
+        registration = nil
         executors = []
     }
 
@@ -297,6 +646,18 @@ private struct NativeExecutorDetail: View {
     let token: String
     let embedded: Bool
     let onUnauthorized: () -> Void
+    let onRemoved: () -> Void
+    @State private var removing = false
+    @State private var removePrompt = false
+    @State private var removeUncertain = false
+    @State private var runPrompt = false
+    @State private var runConfirmation = false
+    @State private var command = ""
+    @FocusState private var commandFocused: Bool
+    @State private var runningCommand = false
+    @State private var runUncertain = false
+    @State private var browsingFiles = false
+    @State private var historyVerified = false
     @State private var showRun: ExecutorRecord?
     @State private var executor: NativeExecutor
     @State private var records: [ExecutorRecord] = []
@@ -305,11 +666,12 @@ private struct NativeExecutorDetail: View {
     @State private var proposedName = ""
     @State private var loading = true
 
-    init(api: TaskManagerAPI, executor: NativeExecutor, token: String, embedded: Bool, onUnauthorized: @escaping () -> Void) {
+    init(api: TaskManagerAPI, executor: NativeExecutor, token: String, embedded: Bool, onUnauthorized: @escaping () -> Void, onRemoved: @escaping () -> Void) {
         self.api = api
         self.token = token
         self.embedded = embedded
         self.onUnauthorized = onUnauthorized
+        self.onRemoved = onRemoved
         _executor = State(initialValue: executor)
     }
 
@@ -332,6 +694,29 @@ private struct NativeExecutorDetail: View {
                 }
             }
             .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
+            if executor.isRegisteredRemote {
+                Section("Remote actions") {
+                    if executor.online == true {
+                        Button("Browse remote files", systemImage: "folder") { browsingFiles = true }
+                            .accessibilityIdentifier("executor-browse-files")
+                        Button("Run command", systemImage: "terminal") { command = ""; runConfirmation = false; runPrompt = true }
+                            .disabled(runningCommand || runUncertain)
+                            .accessibilityIdentifier("executor-run-command")
+                        if runUncertain {
+                            Text("Run outcome uncertain. Refresh the history; do not resend the command.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    if executor.online == false {
+                        Button("Remove executor", systemImage: "trash", role: .destructive) { removePrompt = true }
+                            .disabled(removing || removeUncertain || !historyVerified || !records.isEmpty)
+                            .accessibilityIdentifier("executor-remove")
+                        Text("Only offline executors without recorded runs can be removed. Its credential is revoked.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
+            }
             Section("Run history") {
                 if loading && records.isEmpty { ProgressView() }
                 else if records.isEmpty { Text("No recorded runs").foregroundStyle(.secondary) }
@@ -365,6 +750,22 @@ private struct NativeExecutorDetail: View {
         }
         .refreshable { await load() }
         .task { await load() }
+        .sheet(isPresented: $browsingFiles) {
+            NavigationStack {
+                NativeExecutorFiles(api: api, executor: executor, token: token, onUnauthorized: {
+                    browsingFiles = false
+                    onUnauthorized()
+                })
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { browsingFiles = false } } }
+            }
+        }
+        .fullScreenCover(isPresented: $runPrompt) { runCommandSheet }
+        .alert("Remove " + executor.title + "?", isPresented: $removePrompt) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) { Task { await remove() } }
+        } message: {
+            Text("Revokes this offline executor’s credential. The server may delete associated audit records. This cannot be undone.")
+        }
         .alert("Rename executor", isPresented: $renaming) {
             TextField("Name", text: $proposedName)
             Button("Cancel", role: .cancel) {}
@@ -372,17 +773,105 @@ private struct NativeExecutorDetail: View {
         }
     }
 
+    private var runCommandSheet: some View {
+        NavigationStack {
+            Form {
+                Section("Remote executor") {
+                    LabeledContent("Name", value: executor.title)
+                    Text(executor.id).font(.footnote)
+                }
+                Section {
+                    if runConfirmation {
+                        Text(verbatim: command).font(.body.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("executor-command-review-text")
+                        if runningCommand { ProgressView("Submitting…") }
+                    } else {
+                        TextEditor(text: $command).font(.body.monospaced()).frame(minHeight: 120)
+                            .focused($commandFocused).autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .accessibilityIdentifier("executor-command-text")
+                    }
+                } header: { Text("Command") } footer: {
+                    Text("This executes this exact shell command on the selected remote host, with a 5-minute timeout. Review the command and host before continuing.")
+                }
+            }
+            .navigationTitle(runConfirmation ? "Review remote run" : "Run command")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        commandFocused = false
+                        if runConfirmation { runConfirmation = false } else { runPrompt = false; command = "" }
+                    }.disabled(runningCommand)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if runConfirmation {
+                        Button("Run", role: .destructive) {
+                            let exact = command
+                            Task { await submitRun(exact) }
+                        }.disabled(runningCommand)
+                            .accessibilityIdentifier("executor-command-confirm")
+                    } else {
+                        Button("Review") {
+                            commandFocused = false
+                            runConfirmation = true
+                        }
+                        .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || command.utf8.count > 4096)
+                        .accessibilityIdentifier("executor-command-review")
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Done") { commandFocused = false }
+                        .accessibilityIdentifier("executor-command-keyboard-done")
+                }
+            }
+            .interactiveDismissDisabled(runningCommand)
+        }
+    }
+
+    @MainActor private func remove() async {
+        guard !removing, !removeUncertain, historyVerified, records.isEmpty else { return }
+        removing = true
+        defer { removing = false }
+        do {
+            try await api.removeNativeExecutor(executor, token: token)
+            onRemoved()
+        } catch ExecutorManagementIssue.uncertain {
+            removeUncertain = true
+            error = ExecutorManagementIssue.uncertain.localizedDescription
+        } catch { display(error) }
+    }
+
+    @MainActor private func submitRun(_ exact: String) async {
+        guard !runningCommand, !runUncertain else { return }
+        runningCommand = true
+        defer { runningCommand = false; command = ""; runPrompt = false }
+        do {
+            let record = try await api.startNativeExecutorRun(executor, command: exact, token: token)
+            records.insert(record, at: 0)
+            error = nil
+        } catch ExecutorManagementIssue.uncertain {
+            runUncertain = true
+            error = ExecutorManagementIssue.uncertain.localizedDescription
+        } catch { display(error) }
+    }
+
     @MainActor private func load() async {
         defer { loading = false }
+        historyVerified = false
         do {
             let id = executor.id
-            executor = try await api.nativeExecutor(id, token: token)
+            let current = try await api.nativeExecutor(id, token: token)
+            guard current.id == id else { throw TaskManagerAPI.Failure.invalidResponse }
+            executor = current
             async let managed = api.nativeManagedRuns(id, token: token)
             async let legacy = api.nativeLegacyRuns(id, token: token)
             var merged: [ExecutorRecord] = []
+            var hasManagedAPI = true
             do { merged += try await managed.runs.map { ExecutorRecord(run: $0, managed: true) } }
-            catch TaskManagerAPI.Failure.http(404) { /* Older servers only expose legacy commands. */ }
+            catch TaskManagerAPI.Failure.http(404) { hasManagedAPI = false /* Older servers only expose legacy commands. */ }
             merged += try await legacy.commands.map { ExecutorRecord(run: $0, managed: false) }
+            historyVerified = hasManagedAPI
             records = merged.sorted { $0.run.date > $1.run.date }
             error = nil
         } catch { display(error) }
@@ -401,6 +890,106 @@ private struct NativeExecutorDetail: View {
             onUnauthorized()
             self.error = "Executors access expired. Go back to unlock."
         } else { self.error = error.localizedDescription }
+    }
+}
+
+private struct NativeExecutorFiles: View {
+    let api: TaskManagerAPI
+    let executor: NativeExecutor
+    let token: String
+    let onUnauthorized: () -> Void
+    @State private var listing: ExecutorRemoteListing?
+    @State private var preview: ExecutorRemotePreview?
+    @State private var loading = false
+    @State private var error: String?
+    var body: some View {
+        List {
+            Section {
+                LabeledContent("Executor", value: executor.title)
+                if let listing {
+                    Text(listing.path).font(.footnote.monospaced()).textSelection(.enabled)
+                    if !listing.parent.isEmpty {
+                        Button("Parent folder", systemImage: "arrow.up.left") { Task { await load(listing.parent) } }
+                            .disabled(loading).accessibilityIdentifier("executor-files-parent")
+                    }
+                }
+            } footer: { Text("Read-only remote file browser. Symbolic links and special files cannot be opened.") }
+            if let listing {
+                Section("Files") {
+                    if listing.entries.isEmpty { Text("Empty folder").foregroundStyle(.secondary) }
+                    ForEach(listing.entries) { entry in
+                        Button {
+                            let path = (listing.path as NSString).appendingPathComponent(entry.name)
+                            Task {
+                                if entry.isDir { await load(path) }
+                                else { await read(path, entry: entry) }
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: entry.isLink ? "link" : entry.isDir ? "folder" : "doc")
+                                VStack(alignment: .leading) {
+                                    Text(entry.name).foregroundStyle(.primary)
+                                    if entry.regular {
+                                        Text(ByteCountFormatter.string(fromByteCount: Int64(entry.size), countStyle: .file))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                                if entry.canOpen { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+                            }
+                        }
+                        .disabled(loading || !entry.canOpen)
+                        .accessibilityIdentifier("executor-file-" + entry.name)
+                    }
+                    if listing.truncated { Text("First 500 entries shown.").font(.footnote).foregroundStyle(.secondary) }
+                }
+            }
+            if loading { ProgressView() }
+            if let error { Text(error).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Remote files")
+        .task { await load("") }
+        .refreshable { await load(listing?.path ?? "") }
+        .sheet(item: $preview) { value in
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(value.path).font(.footnote.monospaced()).foregroundStyle(.secondary)
+                        if let text = value.text {
+                            if value.truncated { Text("First 64 KiB shown").font(.caption).foregroundStyle(.secondary) }
+                            Text(verbatim: text.isEmpty ? "Empty file" : text).font(.body.monospaced())
+                                .textSelection(.enabled).accessibilityIdentifier("executor-file-preview")
+                        } else { Text("This file is not supported for text preview.").foregroundStyle(.secondary) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding()
+                }
+                .navigationTitle("File preview")
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { preview = nil } } }
+            }
+        }
+    }
+
+    @MainActor private func load(_ path: String) async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            listing = try await api.executorRemoteList(executor, path: path, token: token)
+            error = nil
+        } catch { display(error) }
+    }
+
+    @MainActor private func read(_ path: String, entry: ExecutorRemoteEntry) async {
+        guard !loading, entry.regular else { return }
+        loading = true
+        defer { loading = false }
+        do { preview = try await api.executorRemotePreview(executor, path: path, entry: entry, token: token); error = nil }
+        catch { display(error) }
+    }
+
+    private func display(_ error: Error) {
+        guard !Task.isCancelled else { return }
+        if case TaskManagerAPI.Failure.http(401) = error { onUnauthorized() }
+        else { self.error = error.localizedDescription }
     }
 }
 

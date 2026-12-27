@@ -1,5 +1,6 @@
 """Loopback fixture for native Executors and Plugins. Never use with real data."""
 import argparse
+import base64
 import json
 import ssl
 import threading
@@ -65,6 +66,8 @@ class AdminHandler(Handler):
         if p[0] in ("executors", "exec_runs"):
             if self.headers.get("X-Tab-Token") != "test-tab-only":
                 return self.reply(401, {})
+            if getattr(self.server, "executor_management_fixture", False):
+                return self.executor_management(p)
             if self.command != "GET":
                 return self.reply(405, {})
             if p == ["executors"]:
@@ -164,6 +167,114 @@ class AdminHandler(Handler):
             return self.reply(409, {})  # UI fixture uses read-only masked config.
         return self.reply(404, {})
 
+    def executor_management(self, p):
+        # Synthetic data; never dispatch an actual command or read a host file.
+        if self.headers.get("Authorization") != "Bearer simulator-only":
+            return self.reply(401, {})
+        instance = urlsplit(self.path).path.partition("/api/")[0]
+        if self.command == "POST":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            except (ValueError, TypeError):
+                return self.reply(400, {})
+        else:
+            body = {}
+        with self.server.store_lock:
+            states = self.server.__dict__.setdefault("executor_management_states", {})
+            if instance not in states:
+                states[instance] = dict(executors={
+                    "fixture-executor": dict(id="fixture-executor", name="Fixture executor", kind="remote",
+                        online=True, hostname="fixture-host", created_at=1797000000),
+                    "fixture-offline": dict(id="fixture-offline", name="Fixture unused offline", kind="remote",
+                        online=False, hostname="fixture-offline-host", created_at=1797000001),
+                    "fixture-history": dict(id="fixture-history", name="Fixture offline with history", kind="remote",
+                        online=False, hostname="fixture-history-host", created_at=1797000002),
+                }, runs={}, requests=[], preflights={})
+            state = states[instance]
+            if p == ["executors"] and self.command == "GET":
+                return self.reply(200, dict(executors=list(state["executors"].values())))
+            if p == ["executors"] and self.command == "POST":
+                if body != {"name": "Fixture registration"} or "register" in state["requests"]:
+                    return self.reply(422, {})
+                state["requests"].append("register")
+                record = dict(id="11111111-1111-4111-8111-111111111111", name="Fixture registration",
+                    kind="remote", online=False, created_at=1797000003)
+                state["executors"][record["id"]] = record
+                print("Executor register confirmed exactly once", flush=True)
+                return self.reply(201, dict(id=record["id"], name=record["name"], created_at=record["created_at"],
+                                           token="synthetic-executor-one-time-token"))
+            if p[0] == "exec_runs" and len(p) == 2 and self.command == "GET":
+                run = state["runs"].get(p[1])
+                return self.reply(200, run) if run else self.reply(404, {})
+            if p[0] != "executors" or len(p) < 2:
+                return self.reply(404, {})
+            eid = p[1]
+            row = state["executors"].get(eid)
+            if not row:
+                return self.reply(404, {})
+            if len(p) == 2 and self.command == "GET":
+                state["preflights"][eid] = state["preflights"].get(eid, 0) + 1
+                return self.reply(200, row)
+            if len(p) == 2 and self.command == "DELETE":
+                if eid != "fixture-offline" or state["preflights"].get(eid, 0) < 3 or "remove" in state["requests"]:
+                    return self.reply(422, {})
+                if not all(key in state["requests"] for key in ("runs check", "commands check")):
+                    return self.reply(409, {})
+                state["requests"].append("remove")
+                del state["executors"][eid]
+                print("Executor removal confirmed exact offline target and history preflight", flush=True)
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if len(p) == 3 and p[2] in ("runs", "commands") and self.command == "GET":
+                if eid == "fixture-offline" and parse_qs(urlsplit(self.path).query).get("limit") == ["1"]:
+                    state["requests"].append(p[2] + " check")
+                runs = list(state["runs"].values()) if eid == "fixture-executor" and p[2] == "runs" else []
+                if eid == "fixture-history" and p[2] == "runs":
+                    runs = [dict(id="history", cmd="Synthetic archived run", status="done")]
+                return self.reply(200, {p[2]: runs})
+            if p == ["executors", "fixture-executor", "run"] and self.command == "POST":
+                if body != dict(cmd="printf synthetic", mode="bg", timeout=300) or "run" in state["requests"]:
+                    return self.reply(422, {})
+                if state["preflights"].get(eid,0) < 2:
+                    return self.reply(409, {})
+                state["requests"].append("run")
+                rid = "exec_" + "1" * 32
+                state["runs"][rid] = dict(id=rid, executor_id=eid, cmd=body["cmd"], status="queued")
+                print("Executor managed run route/payload confirmed exactly once (no actual execution)", flush=True)
+                return self.reply(202, dict(id=rid, status="queued"))
+            if eid == "fixture-executor" and len(p) == 4 and p[2] == "fs" and self.command == "POST":
+                payload = b"Verified synthetic remote text."
+                meta = dict(size=len(payload), mtime=1797000004)
+                def entry(name, **extra):
+                    return dict(name=name, is_dir=False, is_link=False, size=0, mtime=0, mode=0) | extra
+                if p[3] == "list" and body == dict(path="", limit=500):
+                    return self.reply(200, dict(ok=True, path="/fixture", parent="/", truncated=False,
+                        entries=[entry("docs", is_dir=True, mode=0o40755),
+                                 entry("secret-link", is_link=True, mode=0o120777)]))
+                if p[3] == "list" and body == dict(path="/fixture/docs", limit=500):
+                    return self.reply(200, dict(ok=True, path="/fixture/docs", parent="/fixture", truncated=False,
+                        entries=[entry("remote.txt", **meta, mode=0o100644)]))
+                if p[3] == "list" and body == dict(path="/fixture", limit=500):
+                    return self.reply(200, dict(ok=True, path="/fixture", parent="/", truncated=False,
+                        entries=[entry("docs", is_dir=True, mode=0o40755)]))
+                if p[3] == "stat" and body == dict(path="/fixture/docs/remote.txt"):
+                    state["requests"].append("stat")
+                    return self.reply(200, dict(ok=True, exists=True, path=body["path"], is_file=True,
+                                                is_link=False, mode=0o100644, **meta))
+                if p[3] == "read" and body == dict(path="/fixture/docs/remote.txt", offset=0, limit=65536, encoding="base64"):
+                    if "stat" not in state["requests"]:
+                        return self.reply(409, {})
+                    print("Executor bounded synthetic file preview verified", flush=True)
+                    return self.reply(200, dict(ok=True, path=body["path"], offset=0, bytes=len(payload),
+                        eof=True, encoding="base64", content=base64.b64encode(payload).decode(), **meta))
+            return self.reply(404, {})
+
+    def do_DELETE(self):
+        if self.admin() is False:
+            self.reply(404, {})
+
     def do_GET(self):
         if self.admin() is False:
             super().do_GET()
@@ -187,6 +298,7 @@ if __name__ == "__main__":
     parser.add_argument("key", nargs="?")
     parser.add_argument("--http", action="store_true")
     parser.add_argument("--live-executor", action="store_true")
+    parser.add_argument("--executor-management", action="store_true")
     parser.add_argument("--notification-sources", action="store_true")
     parser.add_argument("--port", type=int, default=18521)
     args = parser.parse_args()
@@ -195,6 +307,7 @@ if __name__ == "__main__":
     server.store_lock = threading.Lock()
     server.plugin_running = False
     server.live_executor = args.live_executor
+    server.executor_management_fixture = args.executor_management
     server.executor_log_calls = 0
     server.notification_source_fixture = args.notification_sources
     server.notification_source_reads = 0

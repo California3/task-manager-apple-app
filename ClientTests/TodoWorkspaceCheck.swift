@@ -26,7 +26,7 @@ private enum TestError: Error { case unexpectedRequest, didNotReject }
                                status: Int = 200, json: String) {
         TodoFixture.pending.append { request in
             precondition(request.httpMethod == method)
-            precondition(request.url?.path == "/scope/api/todos/fixture/" + path)
+            precondition(request.url?.path == "/scope/api/todos/fixture" + (path.isEmpty ? "" : "/" + path))
             precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic")
             precondition(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == query)
             return (status, Data(json.utf8))
@@ -104,6 +104,39 @@ private enum TestError: Error { case unexpectedRequest, didNotReject }
             throw TestError.didNotReject
         } catch TodoWorkspaceIssue.invalidFile { }
         precondition(TodoFixture.pending.isEmpty)
-        print("PASS Todo links: identity, fresh unlink, strict receipts and no automatic replay; workspace files: exact path and traversal guards")
+        let originalLimits = #"{"id":"fixture","title":"Budget test","status":"waiting_user","updated_at":1760000000,"budget_usd":5,"spent_usd":2,"iter_cap":10,"iter_count":4}"#
+        let changedLimits = originalLimits.replacingOccurrences(of: #""budget_usd":5"#, with: #""budget_usd":6"#)
+        let nextLimits = originalLimits.replacingOccurrences(of: #""iter_cap":10"#, with: #""iter_cap":12"#)
+        expect("GET", path: "", json: originalLimits)
+        let limits = try await api.todoExecutionLimits(id)
+        precondition(limits.spentUsd == 2 && limits.iterCount == 4)
+        do {
+            _ = try await api.updateTodoExecutionLimits(id, expected: limits, budget: 1, iterations: 12)
+            throw TestError.didNotReject
+        } catch TodoWorkspaceIssue.invalidLimits {}
+        expect("GET", path: "", json: changedLimits)
+        do {
+            _ = try await api.updateTodoExecutionLimits(id, expected: limits, budget: 5, iterations: 12)
+            throw TestError.didNotReject
+        } catch TodoWorkspaceIssue.limitsChanged {}
+        expect("GET", path: "", json: originalLimits)
+        expect("PATCH", path: "", json: nextLimits)
+        expect("GET", path: "", json: nextLimits)
+        let savedLimits = try await api.updateTodoExecutionLimits(id, expected: limits, budget: 5, iterations: 12)
+        precondition(savedLimits.iterCap == 12 && savedLimits.budgetUsd == 5)
+        expect("GET", path: "", json: originalLimits)
+        expect("PATCH", path: "", status: 503, json: "{}")
+        do {
+            _ = try await api.updateTodoExecutionLimits(id, expected: limits, budget: 5, iterations: 12)
+            throw TestError.didNotReject
+        } catch TodoWorkspaceIssue.limitsUncertain {}
+        probes = 0
+        expect("GET", path: "", json: originalLimits)
+        do {
+            _ = try await switching.updateTodoExecutionLimits(id, expected: limits, budget: 5, iterations: 12)
+            throw TestError.didNotReject
+        } catch TodoWorkspaceIssue.routeRequired {}
+        precondition(probes == 2 && TodoFixture.pending.isEmpty)
+        print("PASS Todo links and workspace guard; execution limits: current usage, stale preflight, strict readback, unknown receipt and route transition")
     }
 }

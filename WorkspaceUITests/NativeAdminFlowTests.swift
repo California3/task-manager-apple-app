@@ -1,14 +1,14 @@
 import XCTest
 
 final class NativeAdminFlowTests: XCTestCase {
-    @MainActor private func openMore(_ module: String, landscape: Bool = false, plaintext: Bool = false) throws -> XCUIApplication {
+    @MainActor private func openMore(_ module: String, landscape: Bool = false, plaintext: Bool = false, fixturePort: String? = nil) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Uses a loopback fixture on the simulator host.")
         #else
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
-        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = plaintext ? "18523" : "18521"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = fixturePort ?? (plaintext ? "18523" : "18521")
         if plaintext { app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1" }
         XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
         app.launch()
@@ -211,6 +211,128 @@ final class NativeAdminFlowTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [stopped], timeout: 8), .completed)
         XCTAssertTrue(app.staticTexts["Status, Done"].firstMatch.exists, app.debugDescription)
         XCTAssertTrue(app.staticTexts["Exit code, 0"].firstMatch.exists, app.debugDescription)
+    }
+
+    @MainActor private func openExecutorManagement() throws -> XCUIApplication {
+        let app = try openMore("executors", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               plaintext: true, fixturePort: "18543")
+        let field = app.secureTextFields["executors-password"]
+        XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
+        field.tap()
+        if app.keyboards.firstMatch.exists { field.typeText("fixture-password\n") }
+        else {
+            field.typeText("fixture-password")
+            app.buttons["Unlock"].tap()
+        }
+        XCTAssertTrue(app.buttons["executor-register"].waitForExistence(timeout: 8), app.debugDescription)
+        return app
+    }
+
+    @MainActor func testExecutorRegistrationAndGuardedRemoval() throws {
+        continueAfterFailure = false
+        let app = try openExecutorManagement()
+        let register = app.buttons["executor-register"]
+        register.tap()
+        let registrationBar = app.navigationBars["Register executor"]
+        XCTAssertTrue(registrationBar.waitForExistence(timeout: 5), app.debugDescription)
+        registrationBar.buttons["Cancel"].tap()
+        register.tap()
+        XCTAssertTrue(registrationBar.waitForExistence(timeout: 5))
+        let name = app.textFields["executor-registration-name"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        name.tap()
+        name.typeText("Fixture registration")
+        let keyboardDone = app.buttons["executor-registration-keyboard-done"]
+        if keyboardDone.exists { keyboardDone.tap() } else { name.typeText("\n") }
+        app.buttons["executor-registration-review"].tap()
+        let reviewName = app.staticTexts["executor-registration-review-name"]
+        XCTAssertTrue(reviewName.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(reviewName.label, "Fixture registration")
+        app.navigationBars["Review registration"].buttons["Cancel"].tap()
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        app.buttons["executor-registration-review"].tap()
+        XCTAssertTrue(reviewName.waitForExistence(timeout: 5))
+        app.buttons["executor-registration-confirm"].tap()
+        let token = app.staticTexts["executor-registration-token"]
+        XCTAssertTrue(token.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(token.label, "synthetic-executor-one-time-token")
+        app.buttons["executor-registration-done"].tap()
+        let created = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture registration")).firstMatch
+        XCTAssertTrue(created.waitForExistence(timeout: 8))
+        let withHistory = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture offline with history")).firstMatch
+        if !withHistory.isHittable { app.swipeUp() }
+        withHistory.tap()
+        let remove = app.buttons["executor-remove"].firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Synthetic archived run")).firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(remove.isEnabled)
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            app.navigationBars["Fixture offline with history"].buttons.firstMatch.tap()
+        }
+        let unused = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture unused offline")).firstMatch
+        XCTAssertTrue(unused.waitForExistence(timeout: 8))
+        unused.tap()
+        XCTAssertTrue(remove.waitForExistence(timeout: 8), app.debugDescription)
+        let enable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: remove)
+        XCTAssertEqual(XCTWaiter.wait(for: [enable], timeout: 8), .completed, app.debugDescription)
+        remove.tap()
+        let removeAlert = app.alerts["Remove Fixture unused offline?"]
+        XCTAssertTrue(removeAlert.waitForExistence(timeout: 5))
+        removeAlert.buttons["Cancel"].tap()
+        XCTAssertTrue(remove.exists)
+        remove.tap()
+        XCTAssertTrue(removeAlert.waitForExistence(timeout: 5))
+        removeAlert.buttons["Remove"].tap()
+        XCTAssertTrue(register.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(unused.exists)
+        XCTAssertTrue(withHistory.exists)
+    }
+
+    @MainActor func testExecutorRemoteFilesAndControlledRun() throws {
+        continueAfterFailure = false
+        let app = try openExecutorManagement()
+        let executor = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture executor")).firstMatch
+        XCTAssertTrue(executor.waitForExistence(timeout: 8))
+        executor.tap()
+        let browse = app.buttons["executor-browse-files"]
+        XCTAssertTrue(browse.waitForExistence(timeout: 8), app.debugDescription)
+        browse.tap()
+        let docs = app.buttons["executor-file-docs"]
+        XCTAssertTrue(docs.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["executor-file-secret-link"].isEnabled)
+        docs.tap()
+        let file = app.buttons["executor-file-remote.txt"]
+        XCTAssertTrue(file.waitForExistence(timeout: 8), app.debugDescription)
+        file.tap()
+        let preview = app.staticTexts["executor-file-preview"]
+        XCTAssertTrue(preview.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(preview.label, "Verified synthetic remote text.")
+        app.navigationBars["File preview"].buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["executor-files-parent"].waitForExistence(timeout: 8))
+        app.buttons["executor-files-parent"].tap()
+        XCTAssertTrue(docs.waitForExistence(timeout: 8))
+        app.navigationBars["Remote files"].buttons["Done"].tap()
+        let command = app.buttons["executor-run-command"]
+        XCTAssertTrue(command.waitForExistence(timeout: 8))
+        command.tap()
+        let editor = app.textViews["executor-command-text"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        editor.tap()
+        editor.typeText("printf synthetic")
+        let keyboardDone = app.buttons["executor-command-keyboard-done"]
+        if keyboardDone.exists { keyboardDone.tap() }
+        app.buttons["executor-command-review"].tap()
+        let exact = app.staticTexts["executor-command-review-text"]
+        XCTAssertTrue(exact.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(exact.label, "printf synthetic")
+        app.navigationBars["Review remote run"].buttons["Cancel"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        app.buttons["executor-command-review"].tap()
+        XCTAssertTrue(exact.waitForExistence(timeout: 5))
+        app.buttons["executor-command-confirm"].tap()
+        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "printf synthetic")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(result.label.localizedCaseInsensitiveContains("queued"))
     }
 
     @MainActor func testPluginConfirmedStartAndLogs() throws {
