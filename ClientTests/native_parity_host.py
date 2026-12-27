@@ -81,6 +81,83 @@ class NativeParityHandler(GalleryHandler):
             with self.server.store_lock:
                 d["listeners"] -= 1
 
+    def gateway(self, instance):
+        d = self.data(instance)
+        return d.setdefault("gateway", {
+            "channels":[{"id":"fixture-channel","name":"Fixture channel","type":"openai","status":"active","group":"fixture","models":["Fixture model"],"key_count":1,"response_time":91,"priority":0,"weight":1,"auth_type":"api_key","base_url":"https://example.invalid/v1","anthropic_base_url":"","path_style":"","tag":"","remark":"","test_model":"","auto_ban":True,"allow_private":True,"input_price_usd_per_million":0,"output_price_usd_per_million":0,"model_mapping":{},"header_override":{"Authorization":"synthetic-must-not-display"}}],
+            "tokens":[{"id":"fixture-token","name":"Fixture token","status":"active","group":"fixture","unlimited_quota":True,"remain_quota_microusd":0,"spent_microusd":1000,"expired_time":-1,"rpm_limit":0,"tpm_limit":0,"max_concurrency":0,"model_limits":[],"model_limits_enabled":False,"allow_ips":"","key_prefix":"fixture","key":"synthetic-must-not-display"}],
+            "pricing":[{"model_name":"Fixture model","quota_type":"tokens","model_ratio":1,"model_price":0.5,"completion_ratio":2,"cache_ratio":0.5,"description":"","tags":""}],
+            "next_id":0, "mutations":[],
+        })
+
+    def gateway_write(self, instance, route, method):
+        if self.headers.get("X-Settings-Token") != "fixture-settings":
+            return self.reply(401,{})
+        if self.headers.get("Authorization"):
+            return self.reply(403,{})
+        path = route.removeprefix("new-api/api/admin/").split("/")
+        payload = self.payload()
+        with self.server.store_lock:
+            state = self.gateway(instance)
+            state["mutations"].append((method,route))
+            if path == ["channels","models","probe"] and method == "POST":
+                return self.reply(200,{"models":["Fixture discovered model"]})
+            if path == ["channels","batch"] and method == "POST":
+                ids, action = payload.get("ids",[]), payload.get("action")
+                if action not in ("enable","disable","delete") or not ids: return self.reply(400,{})
+                if action == "delete": state["channels"][:] = [c for c in state["channels"] if c["id"] not in ids]
+                else:
+                    for row in state["channels"]:
+                        if row["id"] in ids: row["status"] = "active" if action == "enable" else "disabled"
+                return self.reply(200,{"ok":True})
+            if path[0] == "channels" and len(path)==4 and path[2:] == ["models","fetch"] and method == "POST":
+                from urllib.parse import parse_qs
+                row=next((r for r in state["channels"] if r["id"]==path[1]),None)
+                if not row: return self.reply(404,{})
+                models=["Fixture discovered model"]
+                if parse_qs(urlsplit(self.path).query).get("apply")==["1"]: row["models"]=models
+                return self.reply(200,{"models":models})
+            if path[0]=="channels" and len(path)==3 and path[2]=="test" and method=="POST":
+                if not any(r["id"]==path[1] for r in state["channels"]): return self.reply(404,{})
+                return self.reply(200,{"ok":True,"status_code":200,"latency_ms":12})
+            if path[0]=="tokens" and len(path)==3 and path[2]=="cli-config" and method=="POST":
+                if not any(r["id"]==path[1] for r in state["tokens"]): return self.reply(404,{})
+                rotate = bool(payload.get("rotate"))
+                return self.reply(200,{"written":{t:True for t in payload.get("targets",[])}, "rotated":rotate, **({"key":"fixture-one-time-rotated"} if rotate else {})})
+            if path[0] not in ("channels","tokens","pricing"): return self.reply(404,{})
+            rows = state[path[0]]
+            key = "model_name" if path[0]=="pricing" else "id"
+            if method=="POST" and len(path)==1:
+                state["next_id"]+=1
+                generated = "created-"+str(state["next_id"])
+                if path[0]=="pricing":
+                    row=next((r for r in rows if r["model_name"]==payload.get("model_name")),None)
+                    if row is None: rows.append(copy.deepcopy(payload))
+                    else: row.update(payload)
+                    return self.reply(200,{"ok":True})
+                if path[0]=="channels":
+                    row={"id":generated,"status":"active","response_time":0,"key_count":len(payload.get("api_keys",[]))}
+                    row.update({k:v for k,v in payload.items() if k not in ("api_keys","oauth","auth_json")})
+                    rows.append(row)
+                    return self.reply(200,{"channel":{"id":generated}})
+                row={"id":generated,"status":"active","spent_microusd":0,"max_concurrency":0,"key_prefix":"one-time"}
+                row.update(payload)
+                rows.append(row)
+                one_time = "fixture-one-time-new-key"
+                if payload.get("name") == "Fixture uncertain": return self.reply(200,{"token":{"id":"wrong-receipt","key":one_time}})
+                return self.reply(200,{"token":{"id":generated,"key":one_time}})
+            if len(path)==2:
+                from urllib.parse import unquote
+                target=unquote(path[1])
+                row=next((r for r in rows if r[key]==target),None)
+                if row is None: return self.reply(404,{})
+                if method=="DELETE": rows.remove(row); return self.reply(200,{"ok":True})
+                if method=="PATCH" and path[0]!="pricing":
+                    if "api_keys" in payload: row["key_count"]=len(payload["api_keys"])
+                    row.update({k:v for k,v in payload.items() if k not in ("api_keys","oauth","auth_json")})
+                    return self.reply(200,{"ok":True})
+            return self.reply(404,{})
+
     def do_GET(self):
         instance, kind, route = self.parts()
         if instance.endswith("000000132005"):
@@ -92,14 +169,21 @@ class NativeParityHandler(GalleryHandler):
                 if self.headers.get("Authorization"):
                     return self.reply(403,{})
                 section = route.removeprefix("new-api/api/admin/")
-                data = {
-                    "overview": {"hours":24,"totals":{"requests":41,"ok_requests":40,"total_tokens":9000,"cost_microusd":250000,"avg_latency_ms":91.5,"usage_missing":1},"top_models":[{"model":"Fixture model","requests":41,"total_tokens":9000,"cost_microusd":250000}],"top_channels":[{"channel_id":"fixture-channel","requests":41,"total_tokens":9000,"cost_microusd":250000}],"channels":1,"tokens":1,"pricing":1},
-                    "channels":{"channels":[{"id":"fixture-channel","name":"Fixture channel","type":"openai","status":"active","group":"fixture","models":["Fixture model"],"key_count":1,"response_time":91,"priority":0,"weight":1,"auth_type":"api_key","header_override":{"Authorization":"synthetic-must-not-display"}}]},
-                    "tokens":{"tokens":[{"id":"fixture-token","name":"Fixture token","status":"active","group":"fixture","unlimited_quota":True,"remain_quota_microusd":0,"spent_microusd":1000,"expired_time":-1,"rpm_limit":0,"tpm_limit":0,"max_concurrency":0,"model_limits":[],"key":"synthetic-must-not-display"}]},
-                    "pricing":{"pricing":[{"model_name":"Fixture model","quota_type":"tokens","model_ratio":1,"model_price":0.5,"completion_ratio":2,"cache_ratio":0.5}]},
-                    "logs":{"logs":[{"id":"fixture-log","created_at":time.time(),"model":"Fixture log model","channel_id":"fixture-channel","status":"ok","http_status":200,"latency_ms":91,"total_tokens":123,"cost_microusd":100}]}
-                }
-                return self.reply(200,data[section]) if section in data else self.reply(404,{})
+                with self.server.store_lock:
+                    state = self.gateway(instance)
+                    if section in ("channels","tokens","pricing"):
+                        return self.reply(200,{section:copy.deepcopy(state[section])})
+                    if section == "overview":
+                        overview = {"hours":24,"totals":{"requests":41,"ok_requests":40,"total_tokens":9000,"cost_microusd":250000,"avg_latency_ms":91.5,"usage_missing":1},"top_models":[{"model":"Fixture model","requests":41,"total_tokens":9000,"cost_microusd":250000}],"top_channels":[{"channel_id":"fixture-channel","requests":41,"total_tokens":9000,"cost_microusd":250000}],"channels":len(state["channels"]),"tokens":len(state["tokens"]),"pricing":len(state["pricing"])}
+                        return self.reply(200,overview)
+                    if section == "logs":
+                        from urllib.parse import parse_qs
+                        q = parse_qs(urlsplit(self.path).query)
+                        model = q.get("model",[""])[0]
+                        status = q.get("status",[""])[0]
+                        logs = [{"id":"fixture-log","created_at":time.time(),"model":"Fixture log model","channel_id":"fixture-channel","status":"ok","http_status":200,"latency_ms":91,"total_tokens":123,"cost_microusd":100}]
+                        return self.reply(200,{"logs":[l for l in logs if (not model or model==l["model"]) and (not status or status==l["status"])]})
+                    return self.reply(404,{})
             if kind == "plugin" and route.startswith("new-api"):
                 return self.reply(405,{})
         worker_fixture = instance.endswith("000000125001")
@@ -154,6 +238,8 @@ class NativeParityHandler(GalleryHandler):
         instance, kind, route = self.parts()
         if instance.endswith("000000132005") and kind == "api" and route == "settings/unlock":
             return self.reply(200,{"token":"fixture-settings"}) if self.payload() == {"password":"fixture-admin"} else self.reply(401,{})
+        if instance.endswith("000000132005") and kind == "plugin" and route.startswith("new-api/api/admin/"):
+            return self.gateway_write(instance,route,"POST")
         if instance.endswith("000000125001") and route.startswith("claudes/sample/subagents/65/"):
             if self.headers.get("Authorization") != self.token:
                 return self.reply(403,{})
@@ -205,6 +291,18 @@ class NativeParityHandler(GalleryHandler):
                     return self.reply(200,note)
         # Retain all ordinary synthetic chat behavior, never forward to a real service.
         return Handler.write_chat(self)
+
+    def do_PATCH(self):
+        instance, kind, route = self.parts()
+        if instance.endswith("000000132005") and kind == "plugin" and route.startswith("new-api/api/admin/"):
+            return self.gateway_write(instance,route,"PATCH")
+        return super().do_PATCH()
+
+    def do_DELETE(self):
+        instance, kind, route = self.parts()
+        if instance.endswith("000000132005") and kind == "plugin" and route.startswith("new-api/api/admin/"):
+            return self.gateway_write(instance,route,"DELETE")
+        return super().do_DELETE()
 
     def do_PUT(self):
         instance, kind, route = self.parts()

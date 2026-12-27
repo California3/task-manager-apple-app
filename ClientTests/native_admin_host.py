@@ -2,6 +2,8 @@
 import argparse
 import base64
 import json
+import hashlib
+import struct
 import ssl
 import threading
 import time
@@ -63,7 +65,9 @@ class AdminHandler(Handler):
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
             valid = data == {"password": "fixture-password"}
             return self.reply(200 if valid else 401, {"token": "test-tab-only"} if valid else {})
-        if p[0] in ("executors", "exec_runs"):
+        if getattr(self.server, "executor_management_fixture", False) and p == ["local", "exec", "ws"] and self.command == "GET":
+            return self.synthetic_local_socket()
+        if p[0] in ("executors", "exec_runs", "executor_commands"):
             if self.headers.get("X-Tab-Token") != "test-tab-only":
                 return self.reply(401, {})
             if getattr(self.server, "executor_management_fixture", False):
@@ -174,7 +178,7 @@ class AdminHandler(Handler):
         instance = urlsplit(self.path).path.partition("/api/")[0]
         if self.command == "POST":
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
             except (ValueError, TypeError):
                 return self.reply(400, {})
         else:
@@ -189,7 +193,9 @@ class AdminHandler(Handler):
                         online=False, hostname="fixture-offline-host", created_at=1797000001),
                     "fixture-history": dict(id="fixture-history", name="Fixture offline with history", kind="remote",
                         online=False, hostname="fixture-history-host", created_at=1797000002),
-                }, runs={}, requests=[], preflights={})
+                    "local": dict(id="local", name="Fixture local host", kind="local", online=True,
+                        hostname="fixture-local-host", created_at=0),
+                }, runs={}, legacy={}, requests=[], preflights={}, stop_preflights={})
             state = states[instance]
             if p == ["executors"] and self.command == "GET":
                 return self.reply(200, dict(executors=list(state["executors"].values())))
@@ -203,9 +209,33 @@ class AdminHandler(Handler):
                 print("Executor register confirmed exactly once", flush=True)
                 return self.reply(201, dict(id=record["id"], name=record["name"], created_at=record["created_at"],
                                            token="synthetic-executor-one-time-token"))
-            if p[0] == "exec_runs" and len(p) == 2 and self.command == "GET":
-                run = state["runs"].get(p[1])
+            if p[0] in ("exec_runs", "executor_commands") and len(p) == 2 and self.command == "GET":
+                run = state["runs" if p[0] == "exec_runs" else "legacy"].get(p[1])
+                if run:
+                    state["stop_preflights"][p[1]] = state["stop_preflights"].get(p[1], 0) + 1
                 return self.reply(200, run) if run else self.reply(404, {})
+            if p[0] == "exec_runs" and len(p) == 3 and p[1] in state["runs"]:
+                run = state["runs"][p[1]]
+                if p[2] == "kill" and self.command == "POST":
+                    if "stop " + p[1] in state["requests"] or state["stop_preflights"].get(p[1], 0) < 3:
+                        return self.reply(409, {})
+                    state["requests"].append("stop " + p[1])
+                    run["status"] = "killed"
+                    print("Executor managed stop verified exact run once, no actual process", flush=True)
+                    return self.reply(200, dict(ok=True, id=p[1], status="killed"))
+                if p[2] == "log" and self.command == "GET":
+                    query = parse_qs(urlsplit(self.path).query)
+                    payload = b"Earlier synthetic log\n" + b"A" * 66000 + b"\nVerified managed output"
+                    limit = int(query.get("limit", [65536])[0]); total = len(payload)
+                    start = max(0, total - int(query["tail"][0])) if "tail" in query else int(query.get("offset", [0])[0])
+                    data = payload[start:start+limit]; end = start + len(data)
+                    self.send_response(200)
+                    for key, value in {"X-Exec-Run-Offset": str(start), "X-Exec-Run-Next-Offset": str(end),
+                        "X-Exec-Run-Total-Bytes": str(total), "X-Exec-Run-Status": run["status"],
+                        "X-Exec-Run-Eof": "1" if run["status"] == "killed" and end >= total else "0",
+                        "Content-Type": "application/octet-stream", "Content-Length": str(len(data))}.items():
+                        self.send_header(key, value)
+                    self.end_headers(); self.wfile.write(data); return
             if p[0] != "executors" or len(p) < 2:
                 return self.reply(404, {})
             eid = p[1]
@@ -230,20 +260,33 @@ class AdminHandler(Handler):
             if len(p) == 3 and p[2] in ("runs", "commands") and self.command == "GET":
                 if eid == "fixture-offline" and parse_qs(urlsplit(self.path).query).get("limit") == ["1"]:
                     state["requests"].append(p[2] + " check")
-                runs = list(state["runs"].values()) if eid == "fixture-executor" and p[2] == "runs" else []
+                runs = list(state["runs" if p[2] == "runs" else "legacy"].values()) if eid == "fixture-executor" else []
                 if eid == "fixture-history" and p[2] == "runs":
                     runs = [dict(id="history", cmd="Synthetic archived run", status="done")]
                 return self.reply(200, {p[2]: runs})
             if p == ["executors", "fixture-executor", "run"] and self.command == "POST":
-                if body != dict(cmd="printf synthetic", mode="bg", timeout=300) or "run" in state["requests"]:
+                valid = (body == dict(cmd="printf synthetic", mode="bg", timeout=300) or
+                         body == dict(cmd="printf foreground ipad", mode="fg", timeout=120) or
+                         body == dict(cmd="printf foreground", mode="fg", timeout=120, env={"FIXTURE": "synthetic"}))
+                if not valid or "run " + body.get("mode", "") in state["requests"]:
                     return self.reply(422, {})
                 if state["preflights"].get(eid,0) < 2:
                     return self.reply(409, {})
-                state["requests"].append("run")
-                rid = "exec_" + "1" * 32
-                state["runs"][rid] = dict(id=rid, executor_id=eid, cmd=body["cmd"], status="queued")
+                state["requests"].append("run " + body["mode"])
+                rid = "exec_" + ("1" if body["mode"] == "bg" else "2") * 32
+                state["runs"][rid] = dict(id=rid, executor_id=eid, cmd=body["cmd"], mode=body["mode"], status="queued", created_at=1797000010)
                 print("Executor managed run route/payload confirmed exactly once (no actual execution)", flush=True)
                 return self.reply(202, dict(id=rid, status="queued"))
+            if p == ["executors", "fixture-executor", "exec"] and self.command == "POST":
+                if body != dict(cmd="printf legacy", timeout=300) or "legacy" in state["requests"]:
+                    return self.reply(422, {})
+                if state["preflights"].get(eid, 0) < 2:
+                    return self.reply(409, {})
+                state["requests"].append("legacy")
+                rid = "22222222-2222-4222-8222-222222222222"
+                state["legacy"][rid] = dict(id=rid, executor_id=eid, cmd=body["cmd"], status="done", exit_code=0, stdout="Verified legacy synthetic output", started_at=1797000011)
+                print("Executor legacy run verified exact route/payload once, no process", flush=True)
+                return self.reply(202, dict(id=rid, executor_id=eid, status="queued"))
             if eid == "fixture-executor" and len(p) == 4 and p[2] == "fs" and self.command == "POST":
                 payload = b"Verified synthetic remote text."
                 meta = dict(size=len(payload), mtime=1797000004)
@@ -270,6 +313,52 @@ class AdminHandler(Handler):
                     return self.reply(200, dict(ok=True, path=body["path"], offset=0, bytes=len(payload),
                         eof=True, encoding="base64", content=base64.b64encode(payload).decode(), **meta))
             return self.reply(404, {})
+
+    def synthetic_local_socket(self):
+        # Strict loopback synthetic WebSocket; no actual shell is spawned.
+        query = parse_qs(urlsplit(self.path).query)
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        try:
+            if len(base64.b64decode(key, validate=True)) != 16:
+                raise ValueError("bad key")
+        except ValueError:
+            return self.reply(400, {})
+        if (self.headers.get("Authorization") != "Bearer simulator-only" or query != {"token": ["test-tab-only"]} or
+            self.headers.get("Upgrade", "").lower() != "websocket" or self.headers.get("Sec-WebSocket-Version") != "13"):
+            return self.reply(401, {})
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(101); self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept); self.end_headers(); self.wfile.flush()
+        self.close_connection = True
+        self.connection.settimeout(5)
+        def send(value):
+            data = json.dumps(value, separators=(",", ":")).encode()
+            assert len(data) < 126
+            self.wfile.write(bytes((0x81, len(data))) + data); self.wfile.flush()
+        send({"type": "ready"})
+        head = self.rfile.read(2)
+        if len(head) != 2 or head[0] != 129 or not head[1] & 128:
+            return
+        count = head[1] & 127
+        if count == 126:
+            count = struct.unpack("!H", self.rfile.read(2))[0]
+        elif count == 127:
+            return
+        if count > 1024:
+            return
+        mask = self.rfile.read(4); data = self.rfile.read(count)
+        try:
+            frame = json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+        except (ValueError, IndexError):
+            return
+        if frame != {"type": "exec", "cmd": "printf local fixture", "timeout": 300}:
+            send({"type": "fatal", "message": "unexpected synthetic command"}); return
+        print("Local executor WebSocket exact command confirmed, no actual process", flush=True)
+        send({"type": "started", "pid": 101})
+        send({"type": "stdout", "data": "Verified local fixture output"})
+        send({"type": "stderr", "data": ""})
+        send({"type": "exit", "code": 0, "status": "done"})
 
     def do_DELETE(self):
         if self.admin() is False:

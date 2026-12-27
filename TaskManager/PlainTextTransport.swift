@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(Network)
 import Network
+import CryptoKit
 
 /// HTTP/1.1 over a raw TCP connection, used **only** for plaintext `http://`
 /// requests. It exists so the app can accept a user-typed `http://` address
@@ -621,6 +622,134 @@ enum PlainTextTransport {
                 }
             }
             return progressed
+        }
+    }
+}
+// The local Executor endpoint uses a single, ephemeral RFC 6455 exchange.
+// Use the existing verified TCP/proxy tunnel; never follow an upgrade redirect
+// or silently bypass the app's configured proxy. Direct HTTPS uses URLSession
+// with the app's normal trust policy, not this raw transport.
+extension PlainTextTransport {
+    final class LocalExecutorSocket: @unchecked Sendable {
+        private let connection: NWConnection
+        private let limit = 512 * 1024
+        fileprivate init(_ connection: NWConnection) { self.connection = connection }
+        deinit { connection.cancel() }
+        func cancel() { connection.cancel() }
+
+        func sendText(_ data: Data) async throws {
+            guard data.count <= limit, String(data: data, encoding: .utf8) != nil else { throw Failure.malformed }
+            try await sendFrame(opcode: 1, data: data)
+        }
+
+        private func sendFrame(opcode: UInt8, data: Data) async throws {
+            let n = data.count
+            var out = Data([0x80 | opcode])
+            if n < 126 { out.append(0x80 | UInt8(n)) }
+            else if n <= 65535 { out.append(contentsOf: [0xFE, UInt8(n >> 8), UInt8(n & 255)]) }
+            else {
+                out.append(0xFF)
+                let length = UInt64(n)
+                for shift in stride(from: 56, through: 0, by: -8) { out.append(UInt8((length >> shift) & 255)) }
+            }
+            let mask = (0..<4).map { _ in UInt8.random(in: .min ... .max) }
+            out.append(contentsOf: mask)
+            out.append(contentsOf: data.enumerated().map { $0.element ^ mask[$0.offset % 4] })
+            try await PlainTextTransport.send(out, over: connection, timeout: 15)
+        }
+
+        // Read only bounded, unmasked server frames. Ping/pong and fragmented
+        // UTF-8 text messages are accepted; binary or negotiated compression
+        // is unsupported and fails closed instead of being treated as output.
+        func receiveText(deadline: Date) async throws -> Data {
+            var message = Data()
+            var fragmented = false
+            while true {
+                let h = try await PlainTextTransport.readExact(2, over: connection, deadline: deadline)
+                let a = h[0], b = h[1], op = a & 0x0F, fin = (a & 0x80) != 0
+                guard a & 0x70 == 0, b & 0x80 == 0 else { throw Failure.malformed }
+                var length = UInt64(b & 0x7F)
+                if length == 126 {
+                    let n = try await PlainTextTransport.readExact(2, over: connection, deadline: deadline)
+                    length = n.reduce(0) { ($0 << 8) | UInt64($1) }
+                    guard length >= 126 else { throw Failure.malformed }
+                } else if length == 127 {
+                    let n = try await PlainTextTransport.readExact(8, over: connection, deadline: deadline)
+                    guard n[0] & 0x80 == 0 else { throw Failure.malformed }
+                    length = n.reduce(0) { ($0 << 8) | UInt64($1) }
+                    guard length >= 65536 else { throw Failure.malformed }
+                }
+                let control = op >= 8
+                guard length <= UInt64(limit), !control || (fin && length <= 125) else { throw Failure.malformed }
+                let payload = try await PlainTextTransport.readExact(Int(length), over: connection, deadline: deadline)
+                switch op {
+                case 8:
+                    guard length != 1 else { throw Failure.malformed }
+                    try await sendFrame(opcode: 8, data: payload)
+                    throw Failure.incompleteBody
+                case 9: try await sendFrame(opcode: 10, data: payload); continue
+                case 10: continue
+                case 1: guard !fragmented else { throw Failure.malformed }; fragmented = !fin
+                case 0: guard fragmented else { throw Failure.malformed }; fragmented = !fin
+                default: throw Failure.malformed
+                }
+                guard message.count + payload.count <= limit else { throw Failure.bodyTooLarge }
+                message.append(payload)
+                if fin {
+                    guard String(data: message, encoding: .utf8) != nil else { throw Failure.malformed }
+                    return message
+                }
+            }
+        }
+    }
+
+    static func connectLocalExecutorSocket(_ request: URLRequest, proxy: ServerProxyTunnel?) async throws -> LocalExecutorSocket {
+        guard let url = request.url, let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              (parts.scheme == "http" || (parts.scheme == "https" && proxy != nil)),
+              let rawHost = parts.host, parts.user == nil, parts.password == nil, parts.fragment == nil,
+              parts.percentEncodedPath.hasSuffix("/api/local/exec/ws") else { throw Failure.malformed }
+        let port = parts.port ?? (parts.scheme == "https" ? 443 : 80)
+        let host = rawHost.contains(":") && !rawHost.hasPrefix("[") ? "[" + rawHost + "]" : rawHost
+        let target = parts.percentEncodedPath + (parts.percentEncodedQuery.map { "?" + $0 } ?? "")
+        let authority = host + (port == (parts.scheme == "https" ? 443 : 80) ? "" : ":" + String(port))
+        let nonce = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) }).base64EncodedString()
+        let accept = Data(Insecure.SHA1.hash(data: Data((nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+        var head = "GET \(target) HTTP/1.1\r\nHost: \(authority)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: \(nonce)\r\n"
+        if let authorization = request.value(forHTTPHeaderField: "Authorization"), !authorization.isEmpty {
+            guard !authorization.contains("\r"), !authorization.contains("\n") else { throw Failure.malformed }
+            head += "Authorization: \(authorization)\r\n"
+        }
+        head += "\r\n"
+        let connection = try await open(request, proxy: proxy)
+        do {
+            let deadline = Date().addingTimeInterval(15)
+            try await send(Data(head.utf8), over: connection, timeout: try remaining(until: deadline))
+            var bytes = Data()
+            while bytes.count < 16_384 {
+                bytes.append(try await readExact(1, over: connection, deadline: deadline))
+                if bytes.suffix(4) == Data([13, 10, 13, 10]) { break }
+            }
+            guard bytes.suffix(4) == Data([13, 10, 13, 10]),
+                  let text = String(data: bytes, encoding: .utf8) else { throw Failure.malformed }
+            let lines = text.components(separatedBy: "\r\n")
+            guard let status = lines.first, status.hasPrefix("HTTP/1.1 101 ") else { throw Failure.refused }
+            var headers: [String: String] = [:]
+            for line in lines.dropFirst() where !line.isEmpty {
+                guard let colon = line.firstIndex(of: ":") else { throw Failure.malformed }
+                let name = String(line[..<colon]).lowercased()
+                let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                guard headers[name] == nil else { throw Failure.malformed }
+                headers[name] = value
+            }
+            guard headers["upgrade"]?.lowercased() == "websocket",
+                  headers["connection"]?.lowercased().split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }).contains("upgrade") == true,
+                  headers["sec-websocket-accept"] == accept,
+                  headers["sec-websocket-extensions"] == nil,
+                  headers["sec-websocket-protocol"] == nil else { throw Failure.malformed }
+            return LocalExecutorSocket(connection)
+        } catch {
+            connection.cancel()
+            throw error
         }
     }
 }

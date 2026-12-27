@@ -13,6 +13,8 @@ if [[ "$(uname -s)" == Linux ]]; then
   args+=(-use-ld=bfd)
 else
   route_sources=(TaskManager/ServerRoute.swift TaskManager/ProxyTLSFramer.swift)
+  "$compiler" "${args[@]}" TaskManager/PlainTextTransport.swift "${route_sources[@]}" ClientTests/LocalExecutorSocketCheck.swift -o "$work/check-local-executor-socket"
+  python3 ClientTests/test_local_executor_socket.py "$work/check-local-executor-socket"
 fi
 "$compiler" "${args[@]}" TaskManager/Conversation.swift TaskManager/ChatToolRecord.swift TaskManager/ChatArtifactReference.swift TaskManager/SessionInsight.swift TaskManager/TaskTranscriptCard.swift TaskManager/SessionPins.swift TaskManager/SlashCompletion.swift TaskManager/ChatAttachment.swift TaskManager/TaskManagerAPI.swift TaskManager/NotebookMarkdownEdit.swift TaskManager/NativeGlobalFilesAPI.swift TaskManager/RunnerQuestionCard.swift TaskManager/PlainTextTransport.swift "${route_sources[@]}" \
   ClientTests/SessionRequests.swift -o "$work/check-client"

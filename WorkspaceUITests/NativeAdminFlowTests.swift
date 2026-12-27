@@ -213,17 +213,24 @@ final class NativeAdminFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Exit code, 0"].firstMatch.exists, app.debugDescription)
     }
 
-    @MainActor private func openExecutorManagement() throws -> XCUIApplication {
+    @MainActor private func openExecutorManagement(plaintext: Bool = true, fixturePort: String = "18543") throws -> XCUIApplication {
         let app = try openMore("executors", landscape: UIDevice.current.userInterfaceIdiom == .pad,
-                               plaintext: true, fixturePort: "18543")
+                               plaintext: plaintext, fixturePort: fixturePort)
         let field = app.secureTextFields["executors-password"]
         XCTAssertTrue(field.waitForExistence(timeout: 8), app.debugDescription)
         field.tap()
-        if app.keyboards.firstMatch.exists { field.typeText("fixture-password\n") }
-        else {
-            field.typeText("fixture-password")
-            app.buttons["Unlock"].tap()
-        }
+        field.typeText("fixture-password")
+        // Dismiss the keyboard before transitioning from the locked page to
+        // the split layout. This exercises the separate native actions without
+        // depending on simulator keyboard-return / rotation animations.
+        let done = app.buttons["executors-password-keyboard-done"].firstMatch
+        let hide = app.buttons["Hide keyboard"].firstMatch
+        if done.isHittable { done.tap() }
+        else if hide.isHittable { hide.tap() }
+        let unlock = app.buttons["Unlock"].firstMatch
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5))
+        XCTAssertTrue(unlock.isHittable, app.debugDescription)
+        unlock.tap()
         XCTAssertTrue(app.buttons["executor-register"].waitForExistence(timeout: 8), app.debugDescription)
         return app
     }
@@ -317,6 +324,7 @@ final class NativeAdminFlowTests: XCTestCase {
         command.tap()
         let editor = app.textViews["executor-command-text"].firstMatch
         XCTAssertTrue(editor.waitForExistence(timeout: 8), app.debugDescription)
+        if !editor.isHittable { app.swipeUp() }
         editor.tap()
         editor.typeText("printf synthetic")
         let keyboardDone = app.buttons["executor-command-keyboard-done"]
@@ -333,6 +341,120 @@ final class NativeAdminFlowTests: XCTestCase {
         let result = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "printf synthetic")).firstMatch
         XCTAssertTrue(result.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(result.label.localizedCaseInsensitiveContains("queued"))
+    }
+
+    @MainActor func testExecutorManagedForegroundAndExactStop() throws {
+        continueAfterFailure = false
+        let app = try openExecutorManagement()
+        let executor = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture executor")).firstMatch
+        XCTAssertTrue(executor.waitForExistence(timeout: 8), app.debugDescription)
+        executor.tap()
+        let command = app.buttons["executor-run-command"]
+        XCTAssertTrue(command.waitForExistence(timeout: 8))
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: command)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 8), .completed)
+        command.tap()
+        let mode = app.buttons["executor-run-mode"].firstMatch
+        XCTAssertTrue(mode.waitForExistence(timeout: 5), app.debugDescription)
+        mode.tap()
+        app.buttons["Managed foreground"].tap()
+        let timeout = app.buttons["executor-run-timeout-preset"].firstMatch
+        XCTAssertTrue(timeout.waitForExistence(timeout: 5))
+        timeout.tap(); app.buttons["2 minutes"].tap()
+        let done = app.buttons["executor-command-keyboard-done"]
+        let env = app.textViews["executor-run-environment"].firstMatch
+        XCTAssertTrue(env.waitForExistence(timeout: 5))
+        if !env.isHittable { app.swipeUp() }
+        XCTAssertTrue(env.isHittable, app.debugDescription)
+        // Exercise environment entry and payload on the narrow layout. The
+        // wide test separately asserts the editor's actual hit area and tests
+        // the complete foreground/stop path without multiple keyboard cycles.
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        if !isPad { env.tap(); env.typeText("FIXTURE=synthetic"); if done.exists { done.tap() } }
+        let commandText = isPad ? "printf foreground ipad" : "printf foreground"
+        let editor = app.textViews["executor-command-text"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        if !editor.isHittable { app.swipeUp() }
+        editor.tap(); editor.typeText(commandText)
+        let review = app.buttons["executor-command-review"]
+        XCTAssertTrue(review.isHittable, app.debugDescription)
+        review.tap()
+        XCTAssertEqual(app.staticTexts["executor-command-review-text"].label, commandText)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Managed foreground")).firstMatch.exists)
+        app.buttons["executor-command-confirm"].tap()
+        let stop = app.buttons["executor-stop-run"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 12), app.debugDescription)
+        stop.tap()
+        let cancel = app.buttons["Cancel"].firstMatch
+        if cancel.exists { cancel.tap(); stop.tap() }
+        app.buttons["Stop run"].tap()
+        XCTAssertTrue(app.staticTexts["Status, Killed"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(stop.exists)
+    }
+
+    @MainActor func testExecutorLegacyCommand() throws {
+        continueAfterFailure = false
+        let app = try openExecutorManagement()
+        let executor = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture executor")).firstMatch
+        XCTAssertTrue(executor.waitForExistence(timeout: 8))
+        executor.tap()
+        let command = app.buttons["executor-run-command"]
+        XCTAssertTrue(command.waitForExistence(timeout: 8))
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: command)
+        XCTAssertEqual(XCTWaiter.wait(for: [enabled], timeout: 8), .completed)
+        command.tap()
+        app.buttons["executor-run-mode"].tap()
+        app.buttons["Legacy command"].tap()
+        let editor = app.textViews["executor-command-text"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        if !editor.isHittable { app.swipeUp() }
+        editor.tap(); editor.typeText("printf legacy")
+        let done = app.buttons["executor-command-keyboard-done"]
+        if done.exists { done.tap() }
+        app.buttons["executor-command-review"].tap()
+        XCTAssertEqual(app.staticTexts["executor-command-review-text"].label, "printf legacy")
+        app.buttons["executor-command-confirm"].tap()
+        let result = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "printf legacy")).firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 12), app.debugDescription)
+        result.tap()
+        XCTAssertTrue(app.staticTexts["Verified legacy synthetic output"].waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.buttons["executor-stop-run"].exists)
+    }
+
+    @MainActor func testLocalExecutorNativeExecution() throws {
+        try checkLocalExecutorExecution(plaintext: true, fixturePort: "18543")
+    }
+
+    @MainActor func testLocalExecutorNativeExecutionHTTPS() throws {
+        try checkLocalExecutorExecution(plaintext: false, fixturePort: "18544")
+    }
+
+    @MainActor private func checkLocalExecutorExecution(plaintext: Bool, fixturePort: String) throws {
+        continueAfterFailure = false
+        let app = try openExecutorManagement(plaintext: plaintext, fixturePort: fixturePort)
+        let local = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fixture local host")).firstMatch
+        if !local.isHittable { app.swipeUp() }
+        XCTAssertTrue(local.waitForExistence(timeout: 8), app.debugDescription)
+        local.tap()
+        let action = app.buttons["executor-local-run-command"]
+        XCTAssertTrue(action.waitForExistence(timeout: 8), app.debugDescription)
+        action.tap()
+        let editor = app.textViews["local-executor-command"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap(); editor.typeText("printf local fixture")
+        let keyboardDone = app.buttons["Done"].firstMatch
+        if keyboardDone.exists { keyboardDone.tap() }
+        app.buttons["local-executor-review"].tap()
+        XCTAssertTrue(app.staticTexts["printf local fixture"].waitForExistence(timeout: 5))
+        app.buttons["local-executor-confirm"].tap()
+        XCTAssertTrue(app.staticTexts["local-executor-output"].firstMatch.waitForExistence(timeout: 10))
+        let output = app.staticTexts["local-executor-output"].firstMatch
+        let verified = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Verified local fixture output"), object: output)
+        XCTAssertEqual(XCTWaiter.wait(for: [verified], timeout: 10), .completed, app.debugDescription)
+        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        screenshot.name = plaintext ? "Local executor – synthetic HTTP output" : "Local executor – synthetic HTTPS output"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 
     @MainActor func testPluginConfirmedStartAndLogs() throws {

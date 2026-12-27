@@ -2141,6 +2141,7 @@ struct TaskManagerAPI {
     struct ExecutorLogPage {
         let data: Data
         let nextOffset: Int?
+        let startOffset: Int?
         let endOfLog: Bool
         let status: String?
     }
@@ -2161,14 +2162,14 @@ struct TaskManagerAPI {
               let eof = fields["x-exec-run-eof"], eof == "0" || eof == "1" else {
             // Older server/fixture: allow one snapshot, never invent byte offsets.
             guard offset == nil else { throw Failure.invalidResponse }
-            return ExecutorLogPage(data: r.data, nextOffset: nil, endOfLog: true, status: nil)
+            return ExecutorLogPage(data: r.data, nextOffset: nil, startOffset: nil, endOfLog: true, status: nil)
         }
         guard start >= 0, next >= start, next - start == r.data.count,
               offset == nil || offset == start else { throw Failure.invalidResponse }
         let rawStatus = fields["x-exec-run-status"]
         let known = ["queued", "running", "done", "failed", "killed", "offline", "timeout",
                      "timed_out", "cancelled", "canceled", "error"]
-        return ExecutorLogPage(data: r.data, nextOffset: next, endOfLog: eof == "1",
+        return ExecutorLogPage(data: r.data, nextOffset: next, startOffset: start, endOfLog: eof == "1",
                                status: rawStatus.flatMap { known.contains($0) ? $0 : nil })
     }
 

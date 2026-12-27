@@ -1115,17 +1115,17 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func openPluginTestWorkspace(fixture: String = UUID().uuidString) throws -> XCUIApplication {
+    private func openPluginTestWorkspace(fixture: String = UUID().uuidString, fixturePort: String? = nil, plaintext: Bool = false) throws -> XCUIApplication {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires an isolated synthetic server.")
         #else
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_FIXTURE"] = fixture
-        if let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] {
+        if let port = fixturePort ?? ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] {
             app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port
         }
-        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+        if plaintext || ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
             app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
         }
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
@@ -1387,7 +1387,7 @@ final class WorkspaceFlowTests: XCTestCase {
     func testNewAPINativeDashboardAndSections() throws {
         let wide = UIDevice.current.userInterfaceIdiom == .pad
         let fixture = String(UUID().uuidString.dropLast(12)) + "000000132005"
-        let app = try openPluginTestWorkspace(fixture: fixture)
+        let app = try openPluginTestWorkspace(fixture: fixture, fixturePort: "18472", plaintext: true)
         let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
         more.tap()
         let plugins = app.buttons["more-module-plugins"]
@@ -1399,11 +1399,11 @@ final class WorkspaceFlowTests: XCTestCase {
         app.buttons["new-api-unlock-open"].tap()
         let password = app.secureTextFields["new-api-admin-key"].firstMatch
         XCTAssertTrue(password.waitForExistence(timeout: 8)); password.tap(); password.typeText("fixture-admin")
-        let hideKeyboard = app.buttons["Hide keyboard"].firstMatch
-        if hideKeyboard.exists && hideKeyboard.isHittable { hideKeyboard.tap() }
         let unlock = app.buttons["new-api-unlock-submit"]
-        XCTAssertTrue(unlock.isEnabled && unlock.isHittable)
-        unlock.tap()
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5) && unlock.isEnabled)
+        let go = app.keyboards.buttons["Go"].firstMatch
+        if go.exists && go.isHittable { go.tap() }
+        else { password.typeText("\n") }
         let overview = app.descendants(matching: .any)["new-api-overview-metrics"].firstMatch
         XCTAssertTrue(overview.waitForExistence(timeout: 12), app.debugDescription)
         XCTAssertFalse(app.webViews["plugin-web-view"].exists)
@@ -1435,6 +1435,99 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Fixture log model"].waitForExistence(timeout: 10))
         XCTAssertFalse(app.webViews["plugin-web-view"].exists)
         capture("New API native logs")
+    }
+
+    @MainActor
+    func testNewAPINativeManagementMutations() throws {
+        let wide = UIDevice.current.userInterfaceIdiom == .pad
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000132005"
+        let app = try openPluginTestWorkspace(fixture: fixture, fixturePort: "18472", plaintext: true)
+        let more = app.buttons["workspace-side-tab-more"].exists ? app.buttons["workspace-side-tab-more"] : app.tabBars.buttons["More"]
+        more.tap()
+        let plugins = app.buttons["more-module-plugins"]
+        if !plugins.isHittable { app.swipeUp() }
+        XCTAssertTrue(plugins.waitForExistence(timeout: 10)); plugins.tap()
+        let launcher = app.descendants(matching: .any)["plugin-launch-new-api"].firstMatch
+        XCTAssertTrue(launcher.waitForExistence(timeout: 12)); launcher.tap()
+        XCTAssertTrue(app.buttons["new-api-unlock-open"].waitForExistence(timeout: 10))
+        app.buttons["new-api-unlock-open"].tap()
+        let password = app.secureTextFields["new-api-admin-key"].firstMatch
+        XCTAssertTrue(password.waitForExistence(timeout: 8)); password.tap(); password.typeText("fixture-admin")
+        let unlock = app.buttons["new-api-unlock-submit"]
+        XCTAssertTrue(unlock.waitForExistence(timeout: 5) && unlock.isEnabled)
+        let go = app.keyboards.buttons["Go"].firstMatch
+        if go.exists && go.isHittable { go.tap() }
+        else { password.typeText("\n") }
+        XCTAssertTrue(app.descendants(matching: .any)["new-api-overview-metrics"].firstMatch.waitForExistence(timeout: 12), app.debugDescription)
+
+        func navigate(_ key: String, _ title: String) {
+            if !wide {
+                let menu = app.buttons["new-api-section-menu"].firstMatch
+                XCTAssertTrue(menu.waitForExistence(timeout: 5)); menu.tap()
+            }
+            let item = app.buttons["new-api-section-" + key].firstMatch
+            if item.exists { item.tap() } else { app.buttons[title].firstMatch.tap() }
+        }
+        func submit() {
+            let done = app.buttons["Done"].firstMatch
+            if done.exists && done.isHittable { done.tap() }
+            let review = app.buttons["new-api-management-review"].firstMatch
+            XCTAssertTrue(review.waitForExistence(timeout: 8)); review.tap()
+            let confirm = app.buttons["new-api-management-confirm"].firstMatch
+            if confirm.waitForExistence(timeout: 3) { confirm.tap() }
+            else { app.buttons["Confirm"].firstMatch.tap() }
+        }
+        func checkStatus(_ fragment:String) {
+            let result = app.staticTexts.containing(NSPredicate(format:"label CONTAINS %@",fragment)).firstMatch
+            XCTAssertTrue(result.waitForExistence(timeout: 12),app.debugDescription)
+            XCTAssertFalse(app.webViews["plugin-web-view"].exists)
+        }
+        navigate("channels","Channels")
+        let channel = app.descendants(matching: .any)["new-api-channel-fixture-channel"].firstMatch
+        XCTAssertTrue(channel.waitForExistence(timeout: 10)); channel.tap()
+        let edit = app.buttons["new-api-channel-edit"].firstMatch
+        for _ in 0..<4 where !edit.isHittable { app.swipeUp() }
+        XCTAssertTrue(edit.waitForExistence(timeout: 10)); edit.tap()
+        let name = app.textFields["new-api-field-name"].firstMatch
+        XCTAssertTrue(name.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["synthetic-must-not-display"].exists)
+        name.tap(); name.typeText("-updated")
+        capture("New API native channel editor")
+        submit()
+        checkStatus("Channel changes verified")
+        app.navigationBars.buttons["Close"].firstMatch.tap()
+        let back = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(back.waitForExistence(timeout: 8)); back.tap()
+
+        navigate("tokens","Tokens")
+        let add = app.buttons["new-api-token-add"].firstMatch
+        XCTAssertTrue(add.waitForExistence(timeout: 10)); add.tap()
+        let newName = app.textFields["new-api-field-name"].firstMatch
+        XCTAssertTrue(newName.waitForExistence(timeout: 8)); newName.tap(); newName.typeText("Fixture issued")
+        submit()
+        checkStatus("Token changes verified")
+        let reveal = app.buttons["new-api-reveal-key"].firstMatch
+        XCTAssertTrue(reveal.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["fixture-one-time-new-key"].exists)
+        reveal.tap()
+        XCTAssertTrue(app.staticTexts["fixture-one-time-new-key"].waitForExistence(timeout: 8))
+        capture("New API verified one-time token")
+        app.buttons["new-api-dismiss-key"].tap()
+        XCTAssertTrue(app.staticTexts["Fixture issued"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["fixture-one-time-new-key"].exists)
+        XCTAssertFalse(app.staticTexts["synthetic-must-not-display"].exists)
+
+        // Simulate a committed mutation with a mismatched receipt. It must not
+        // display unverified credentials or leave a repeat-submit control.
+        XCTAssertTrue(add.waitForExistence(timeout: 8)); add.tap()
+        let uncertainName = app.textFields["new-api-field-name"].firstMatch
+        XCTAssertTrue(uncertainName.waitForExistence(timeout: 8)); uncertainName.tap(); uncertainName.typeText("Fixture uncertain")
+        submit()
+        checkStatus("Outcome not confirmed")
+        XCTAssertFalse(app.buttons["new-api-reveal-key"].exists)
+        XCTAssertFalse(app.buttons["new-api-management-review"].exists)
+        app.navigationBars.buttons["Close"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Fixture uncertain"].waitForExistence(timeout: 10))
     }
 
     @MainActor

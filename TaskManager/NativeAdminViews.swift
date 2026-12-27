@@ -38,6 +38,13 @@ private struct ExecutorRun: Decodable {
     let executorId: String?
     let stdout: String?
     let stderr: String?
+    let mode: String?
+    let timeout: Int?
+    let totalBytes: Int?
+    let finishedAt: Double?
+    let remotePid: Int?
+    let error: String?
+    var active: Bool { ["queued", "running"].contains(status ?? "") }
     var date: Double { startedAt ?? createdAt ?? 0 }
 }
 
@@ -59,6 +66,42 @@ private struct ExecutorRegistration: Decodable, Identifiable {
 private struct ExecutorRunReceipt: Decodable {
     let id: String
     let status: String
+    let executorId: String?
+}
+private struct ExecutorStopReceipt: Decodable {
+    let ok: Bool
+    let id: String
+    let status: String
+}
+
+private enum ExecutorRunMode: String, CaseIterable, Identifiable {
+    case background = "bg", foreground = "fg", legacy = "legacy"
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .background: return "Managed background"
+        case .foreground: return "Managed foreground"
+        case .legacy: return "Legacy command"
+        }
+    }
+    var managed: Bool { self != .legacy }
+}
+private struct ExecutorRunOptions {
+    let mode: ExecutorRunMode
+    let timeout: Int
+    let environment: [String: String]
+    var valid: Bool {
+        (mode.managed ? (0...604_800).contains(timeout) : (1...86_400).contains(timeout)) &&
+        (mode.managed || environment.isEmpty) && environment.count <= 100 &&
+        environment.allSatisfy { key, value in
+            key.range(of: "^[A-Za-z_][A-Za-z0-9_]*$", options: .regularExpression) != nil &&
+            key.utf8.count <= 128 && value.utf8.count <= 16_384 && !value.contains("\0")
+        }
+    }
+    func accepts(_ command: String) -> Bool {
+        valid && !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !command.contains("\0") && command.utf8.count <= (mode.managed ? 1_048_576 : 120_000)
+    }
 }
 
 private enum ExecutorManagementIssue: LocalizedError {
@@ -186,10 +229,8 @@ private extension TaskManagerAPI {
         } catch { throw ExecutorManagementIssue.uncertain }
     }
 
-    func startNativeExecutorRun(_ expected: NativeExecutor, command: String, token: String) async throws -> ExecutorRecord {
-        guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, command.utf8.count <= 4096 else {
-            throw ExecutorManagementIssue.invalid
-        }
+    func startNativeExecutorRun(_ expected: NativeExecutor, command: String, options: ExecutorRunOptions, token: String) async throws -> ExecutorRecord {
+        guard options.accepts(command) else { throw ExecutorManagementIssue.invalid }
         let route = try await executorNormalRoute()
         let segments = ["api", "executors", expected.id]
         let current: NativeExecutor = try await route.executorDirect(segments, token: token)
@@ -197,15 +238,18 @@ private extension TaskManagerAPI {
         guard current.online == true else { throw ExecutorManagementIssue.offline }
         _ = try await route.executorNormalRoute()
         try Task.checkCancellation()
-        struct Body: Encodable { let cmd: String; let mode = "bg"; let timeout = 300 }
+        struct Body: Encodable { let cmd: String; let mode: String?; let timeout: Int; let env: [String: String]? }
         do {
-            let receipt: ExecutorRunReceipt = try await route.executorDirect(segments + ["run"], token: token,
-                method: "POST", body: JSONEncoder().encode(Body(cmd: command)), status: 202, timeout: 60)
-            guard receipt.id.hasPrefix("exec_"), receipt.id.utf8.count == 37,
-                  receipt.id.dropFirst(5).allSatisfy({ $0.isHexDigit }) else { throw Failure.invalidResponse }
-            let run: ExecutorRun = try await route.executorDirect(["api", "exec_runs", receipt.id], token: token)
-            guard run.id == receipt.id, run.executorId == expected.id, run.cmd == command, run.status != nil else { throw Failure.invalidResponse }
-            return ExecutorRecord(run: run, managed: true)
+            let receipt: ExecutorRunReceipt = try await route.executorDirect(segments + [options.mode.managed ? "run" : "exec"], token: token,
+                method: "POST", body: JSONEncoder().encode(Body(cmd: command, mode: options.mode.managed ? options.mode.rawValue : nil,
+                    timeout: options.timeout, env: options.environment.isEmpty ? nil : options.environment)), status: 202, timeout: 60)
+            let validID = options.mode.managed ? receipt.id.hasPrefix("exec_") && receipt.id.utf8.count == 37 &&
+                receipt.id.dropFirst(5).allSatisfy({ $0.isHexDigit }) : UUID(uuidString: receipt.id) != nil
+            guard validID, receipt.executorId == nil || receipt.executorId == expected.id else { throw Failure.invalidResponse }
+            let run: ExecutorRun = try await route.executorDirect(["api", options.mode.managed ? "exec_runs" : "executor_commands", receipt.id], token: token)
+            guard run.id == receipt.id, run.executorId == expected.id, run.cmd == command, run.status != nil,
+                  !options.mode.managed || run.mode == options.mode.rawValue else { throw Failure.invalidResponse }
+            return ExecutorRecord(run: run, managed: options.mode.managed)
         } catch { throw ExecutorManagementIssue.uncertain }
     }
 
@@ -268,18 +312,35 @@ private extension TaskManagerAPI {
                           body: try rename.map { try JSONEncoder().encode(["name": $0]) },
                           headers: executorHeaders(token))
     }
-    func nativeManagedRuns(_ id: String, token: String) async throws -> ExecutorRuns {
-        try await request(["api", "executors", id, "runs"], query: [.init(name: "limit", value: "50")], headers: executorHeaders(token))
+    func nativeManagedRuns(_ id: String, token: String, limit: Int = 50) async throws -> ExecutorRuns {
+        try await request(["api", "executors", id, "runs"], query: [.init(name: "limit", value: String(limit))], headers: executorHeaders(token))
     }
-    func nativeLegacyRuns(_ id: String, token: String) async throws -> ExecutorCommands {
-        try await request(["api", "executors", id, "commands"], query: [.init(name: "limit", value: "50")], headers: executorHeaders(token))
+    func nativeLegacyRuns(_ id: String, token: String, limit: Int = 50) async throws -> ExecutorCommands {
+        try await request(["api", "executors", id, "commands"], query: [.init(name: "limit", value: String(limit))], headers: executorHeaders(token))
     }
     func nativeRun(_ record: ExecutorRecord, token: String) async throws -> ExecutorRun {
         let resource = record.managed ? "exec_runs" : "executor_commands"
         return try await request(["api", resource, record.run.id], headers: executorHeaders(token))
     }
-    func stopNativeManagedRun(_ id: String, token: String) async throws -> AdminReceipt {
-        try await request(["api", "exec_runs", id, "kill"], method: "POST", headers: executorHeaders(token))
+    func stopNativeManagedRun(_ expected: ExecutorRecord, token: String) async throws -> ExecutorRun {
+        guard expected.managed, let eid = expected.run.executorId, !eid.isEmpty else { throw ExecutorManagementIssue.invalid }
+        let route = try await executorNormalRoute()
+        let path = ["api", "exec_runs", expected.run.id]
+        let current: ExecutorRun = try await route.executorDirect(path, token: token)
+        guard current.id == expected.run.id, current.executorId == eid, current.cmd == expected.run.cmd else {
+            throw ExecutorManagementIssue.changed
+        }
+        guard current.active else { return current }
+        _ = try await route.executorNormalRoute()
+        try Task.checkCancellation()
+        do {
+            let receipt: ExecutorStopReceipt = try await route.executorDirect(path + ["kill"], token: token, method: "POST", timeout: 60)
+            guard receipt.ok, receipt.id == current.id else { throw Failure.invalidResponse }
+            let result: ExecutorRun = try await route.executorDirect(path, token: token)
+            guard result.id == current.id, result.executorId == eid, result.cmd == current.cmd,
+                  !result.active, result.status == receipt.status else { throw Failure.invalidResponse }
+            return result
+        } catch { throw ExecutorManagementIssue.uncertain }
     }
     func executorHeaders(_ token: String) -> [String: String] {
         token.isEmpty ? [:] : ["X-Tab-Token": token]
@@ -302,6 +363,7 @@ struct NativeExecutorsView: View {
     let api: TaskManagerAPI
     @State private var executors: [NativeExecutor] = []
     @State private var password = ""
+    @FocusState private var passwordFocused: Bool
     @State private var token = ""
     @State private var locked = false
     @State private var loading = true
@@ -348,6 +410,15 @@ struct NativeExecutorsView: View {
         }
         .navigationTitle("Executors")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if locked {
+                    Spacer()
+                    Button("Done") { passwordFocused = false }
+                        .accessibilityIdentifier("executors-password-keyboard-done")
+                }
+            }
+        }
         .task { await load() }
         .fullScreenCover(isPresented: $registerPrompt, onDismiss: {
             registration = nil
@@ -483,9 +554,11 @@ struct NativeExecutorsView: View {
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity)
                         .background(palette.directory)
+                        .zIndex(1)
                     Divider()
                 }
                 directoryList(split: true)
+                    .clipped()
             }
             .widePageRail(.directory, paneOwnsBackground: true)
         } else {
@@ -507,6 +580,8 @@ struct NativeExecutorsView: View {
                     }
                     SecureField("Tab password", text: $password)
                         .textContentType(.password)
+                        .focused($passwordFocused)
+                        .submitLabel(.go)
                         .accessibilityIdentifier("executors-password")
                         .onSubmit { Task { await unlock() } }
                     Button("Unlock", systemImage: "lock.open") { Task { await unlock() } }
@@ -578,6 +653,7 @@ struct NativeExecutorsView: View {
     }
 
     private func relock() {
+        passwordFocused = false
         selection = nil
         token = ""
         password = ""
@@ -601,9 +677,23 @@ struct NativeExecutorsView: View {
                 }
                 return
             }
-            executors = try await api.nativeExecutors(tabToken: token).executors
-            locked = false
-            error = nil
+            let inventory = try await api.nativeExecutors(tabToken: token).executors
+            // The locked list becomes a split directory as a single layout
+            // transition. End the editor first instead of removing a focused
+            // SecureField and its accessory during the split resize.
+            if locked {
+                passwordFocused = false
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    executors = inventory
+                    locked = false
+                    error = nil
+                }
+            } else {
+                executors = inventory
+                error = nil
+            }
         } catch TaskManagerAPI.Failure.http(401) {
             relock()
         } catch {
@@ -613,7 +703,9 @@ struct NativeExecutorsView: View {
     }
 
     @MainActor private func unlock() async {
+        guard !unlocking, !password.isEmpty else { return }
         let input = password
+        passwordFocused = false
         password = ""
         await unlock(using: input)
     }
@@ -653,11 +745,23 @@ private struct NativeExecutorDetail: View {
     @State private var runPrompt = false
     @State private var runConfirmation = false
     @State private var command = ""
-    @FocusState private var commandFocused: Bool
+    @State private var commandMode: ExecutorRunMode = .background
+    @State private var timeoutSeconds = "300"
+    @State private var timeoutPreset = "300"
+    @State private var environmentText = ""
+    @State private var revealEnvironment = false
+    @State private var historyLimit = 50
+    @State private var isRefreshingHistory = false
+    @State private var runToPresent: ExecutorRecord?
+    @Environment(\.scenePhase) private var scenePhase
+    private enum CommandField: Hashable { case command, timeout, environment }
+    @FocusState private var commandFocus: CommandField?
     @State private var runningCommand = false
     @State private var runUncertain = false
     @State private var browsingFiles = false
+    @State private var runningLocal = false
     @State private var historyVerified = false
+    @State private var managedSupported: Bool?
     @State private var showRun: ExecutorRecord?
     @State private var executor: NativeExecutor
     @State private var records: [ExecutorRecord] = []
@@ -684,7 +788,9 @@ private struct NativeExecutorDetail: View {
             }
             Section("Executor") {
                 LabeledContent("Status", value: executor.status)
-                if let hostname = executor.hostname { LabeledContent("Host", value: hostname) }
+                if let hostname = executor.hostname {
+                    LabeledContent("Host") { Text(hostname).multilineTextAlignment(.trailing).textSelection(.enabled) }
+                }
                 if let version = executor.clientVersion { LabeledContent("Client", value: version) }
                 if let lastSeen = executor.lastSeenAt {
                     LabeledContent("Last seen") { Text(Date(timeIntervalSince1970: lastSeen), style: .relative) }
@@ -694,13 +800,26 @@ private struct NativeExecutorDetail: View {
                 }
             }
             .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
+            if executor.isLocal {
+                Section("Local actions") {
+                    Button("Run command", systemImage: "terminal") { runningLocal = true }
+                        .disabled(api.hasDeferredNormalRoute || api.executorProxy != nil)
+                        .accessibilityIdentifier("executor-local-run-command")
+                    Text("Runs are live on the server host; disconnecting ends the local run. No execution history is saved on the server.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
+            }
             if executor.isRegisteredRemote {
                 Section("Remote actions") {
                     if executor.online == true {
                         Button("Browse remote files", systemImage: "folder") { browsingFiles = true }
                             .accessibilityIdentifier("executor-browse-files")
-                        Button("Run command", systemImage: "terminal") { command = ""; runConfirmation = false; runPrompt = true }
-                            .disabled(runningCommand || runUncertain)
+                        Button("Run command", systemImage: "terminal") {
+                            command = ""; commandMode = managedSupported == true ? .background : .legacy
+                            timeoutSeconds = "300"; environmentText = ""; revealEnvironment = false; runConfirmation = false; runPrompt = true
+                        }
+                            .disabled(runningCommand || runUncertain || managedSupported == nil || isRefreshingHistory)
                             .accessibilityIdentifier("executor-run-command")
                         if runUncertain {
                             Text("Run outcome uncertain. Refresh the history; do not resend the command.")
@@ -718,15 +837,29 @@ private struct NativeExecutorDetail: View {
                 .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
             }
             Section("Run history") {
-                if loading && records.isEmpty { ProgressView() }
+                if executor.isLocal { Text("Local runs are not recorded by the server.").foregroundStyle(.secondary) }
+                else if loading && records.isEmpty { ProgressView() }
                 else if records.isEmpty { Text("No recorded runs").foregroundStyle(.secondary) }
                 ForEach(records) { record in
                     Button { showRun = record } label: {
                         VStack(alignment: .leading) {
                             Text(record.run.cmd ?? "Run").lineLimit(2)
-                            Text(record.run.status?.capitalized ?? "Unknown").font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Text(record.run.status?.capitalized ?? "Unknown")
+                                    .foregroundStyle(record.run.active ? Color.accentColor : Color.secondary)
+                                if let mode = record.run.mode { Text(mode == "fg" ? "Foreground" : "Background") }
+                                if !record.managed { Text("Legacy") }
+                                if record.run.date > 0 { Text(Date(timeIntervalSince1970: record.run.date), style: .relative) }
+                            }.font(.caption).foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
                     }
+                }
+                if records.count >= historyLimit && historyLimit < 500 {
+                    Button("Load more runs", systemImage: "arrow.down.circle") {
+                        historyLimit = min(500, historyLimit + 50)
+                        Task { await load() }
+                    }.disabled(isRefreshingHistory)
                 }
             }
             .adminPaletteRow(palette.card, enabled: embedded || isWideWorkspace)
@@ -750,6 +883,14 @@ private struct NativeExecutorDetail: View {
         }
         .refreshable { await load() }
         .task { await load() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, !runPrompt, !removing, !renaming, records.contains(where: { $0.run.active }) else { continue }
+                await load()
+            }
+        }
         .sheet(isPresented: $browsingFiles) {
             NavigationStack {
                 NativeExecutorFiles(api: api, executor: executor, token: token, onUnauthorized: {
@@ -759,7 +900,13 @@ private struct NativeExecutorDetail: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { browsingFiles = false } } }
             }
         }
-        .fullScreenCover(isPresented: $runPrompt) { runCommandSheet }
+        .fullScreenCover(isPresented: $runningLocal) {
+            NativeLocalExecutorRunView(api: api, token: token, executorTitle: executor.title)
+        }
+        .fullScreenCover(isPresented: $runPrompt, onDismiss: {
+            environmentText = ""; revealEnvironment = false
+            if let runToPresent { showRun = runToPresent; self.runToPresent = nil }
+        }) { runCommandSheet }
         .alert("Remove " + executor.title + "?", isPresented: $removePrompt) {
             Button("Cancel", role: .cancel) {}
             Button("Remove", role: .destructive) { Task { await remove() } }
@@ -773,12 +920,79 @@ private struct NativeExecutorDetail: View {
         }
     }
 
+    private var runOptions: ExecutorRunOptions? {
+        guard let timeout = Int(timeoutSeconds.trimmingCharacters(in: .whitespaces)), !timeoutSeconds.isEmpty else { return nil }
+        var env: [String: String] = [:]
+        if commandMode.managed {
+            for line in environmentText.split(separator: "\n", omittingEmptySubsequences: true) {
+                guard let equal = line.firstIndex(of: "=") else { return nil }
+                let key = String(line[..<equal])
+                guard env[key] == nil else { return nil }
+                env[key] = String(line[line.index(after: equal)...])
+            }
+        }
+        let options = ExecutorRunOptions(mode: commandMode, timeout: timeout, environment: env)
+        return options.valid ? options : nil
+    }
+
     private var runCommandSheet: some View {
         NavigationStack {
             Form {
                 Section("Remote executor") {
                     LabeledContent("Name", value: executor.title)
                     Text(executor.id).font(.footnote)
+                }
+                Section("Execution") {
+                    if runConfirmation {
+                        LabeledContent("Mode", value: commandMode.title)
+                        LabeledContent("Timeout", value: timeoutSeconds == "0" ? "No timeout" : timeoutSeconds + " seconds")
+                        if let values = runOptions?.environment, !values.isEmpty {
+                            DisclosureGroup("Environment values", isExpanded: $revealEnvironment) {
+                                ForEach(values.keys.sorted(), id: \.self) { key in
+                                    LabeledContent(key) {
+                                        Text(verbatim: values[key] ?? "").textSelection(.enabled).privacySensitive()
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Picker("Mode", selection: $commandMode) {
+                            ForEach(ExecutorRunMode.allCases.filter { managedSupported == true || !$0.managed }) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }.accessibilityIdentifier("executor-run-mode")
+                        .onChange(of: commandMode) { if !commandMode.managed { environmentText = ""; timeoutSeconds = "300"; timeoutPreset = "300" } }
+                        Picker("Timeout", selection: $timeoutPreset) {
+                            Text("1 minute").tag("60")
+                            Text("2 minutes").tag("120")
+                            Text("5 minutes").tag("300")
+                            Text("10 minutes").tag("600")
+                            Text("1 hour").tag("3600")
+                            if commandMode.managed { Text("No timeout").tag("0") }
+                            Text("Custom").tag("custom")
+                        }
+                        .accessibilityIdentifier("executor-run-timeout-preset")
+                        .onChange(of: timeoutPreset) { _, value in
+                            if value != "custom" { timeoutSeconds = value; commandFocus = nil }
+                        }
+                        if timeoutPreset == "custom" {
+                            TextField("Timeout (seconds)", text: $timeoutSeconds).keyboardType(.numberPad)
+                                .focused($commandFocus, equals: .timeout)
+                                .accessibilityIdentifier("executor-run-timeout")
+                        }
+                        if runOptions == nil {
+                            Text("Enter a valid timeout and unique environment keys.").font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !runConfirmation && commandMode.managed {
+                    Section("Environment (optional)") {
+                        TextEditor(text: $environmentText).font(.footnote.monospaced()).frame(minHeight: 80)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .focused($commandFocus, equals: .environment)
+                            .privacySensitive().accessibilityIdentifier("executor-run-environment")
+                        Text("KEY=value, one per line").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Section {
                     if runConfirmation {
@@ -787,19 +1001,21 @@ private struct NativeExecutorDetail: View {
                         if runningCommand { ProgressView("Submitting…") }
                     } else {
                         TextEditor(text: $command).font(.body.monospaced()).frame(minHeight: 120)
-                            .focused($commandFocused).autocorrectionDisabled().textInputAutocapitalization(.never)
+                            .focused($commandFocus, equals: .command).autocorrectionDisabled().textInputAutocapitalization(.never)
                             .accessibilityIdentifier("executor-command-text")
                     }
                 } header: { Text("Command") } footer: {
-                    Text("This executes this exact shell command on the selected remote host, with a 5-minute timeout. Review the command and host before continuing.")
+                    Text(commandMode.managed ? "Managed runs continue on the remote host and support incremental output and Stop. A timeout of 0 means no timeout. Review the exact command, executor, and environment before running." : "Legacy commands have bounded recorded output and cannot be stopped from this app. Review the exact command, executor, and timeout before running.")
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .widePageRail(.settings)
             .navigationTitle(runConfirmation ? "Review remote run" : "Run command")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") {
-                        commandFocused = false
+                        commandFocus = nil
                         if runConfirmation { runConfirmation = false } else { runPrompt = false; command = "" }
                     }.disabled(runningCommand)
                 }
@@ -807,21 +1023,22 @@ private struct NativeExecutorDetail: View {
                     if runConfirmation {
                         Button("Run", role: .destructive) {
                             let exact = command
-                            Task { await submitRun(exact) }
+                            guard let options = runOptions else { return }
+                            Task { await submitRun(exact, options: options) }
                         }.disabled(runningCommand)
                             .accessibilityIdentifier("executor-command-confirm")
                     } else {
                         Button("Review") {
-                            commandFocused = false
+                            commandFocus = nil
                             runConfirmation = true
                         }
-                        .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || command.utf8.count > 4096)
+                        .disabled(runOptions?.accepts(command) != true)
                         .accessibilityIdentifier("executor-command-review")
                     }
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
-                    Button("Done") { commandFocused = false }
+                    Button("Done") { commandFocus = nil }
                         .accessibilityIdentifier("executor-command-keyboard-done")
                 }
             }
@@ -842,13 +1059,15 @@ private struct NativeExecutorDetail: View {
         } catch { display(error) }
     }
 
-    @MainActor private func submitRun(_ exact: String) async {
+    @MainActor private func submitRun(_ exact: String, options: ExecutorRunOptions) async {
         guard !runningCommand, !runUncertain else { return }
         runningCommand = true
-        defer { runningCommand = false; command = ""; runPrompt = false }
+        defer { runningCommand = false; command = ""; environmentText = ""; runPrompt = false }
         do {
-            let record = try await api.startNativeExecutorRun(executor, command: exact, token: token)
+            let record = try await api.startNativeExecutorRun(executor, command: exact, options: options, token: token)
+            records.removeAll { $0.id == record.id }
             records.insert(record, at: 0)
+            if options.mode == .foreground { runToPresent = record }
             error = nil
         } catch ExecutorManagementIssue.uncertain {
             runUncertain = true
@@ -857,21 +1076,25 @@ private struct NativeExecutorDetail: View {
     }
 
     @MainActor private func load() async {
-        defer { loading = false }
+        guard !isRefreshingHistory else { return }
+        isRefreshingHistory = true
+        defer { loading = false; isRefreshingHistory = false }
         historyVerified = false
         do {
             let id = executor.id
             let current = try await api.nativeExecutor(id, token: token)
             guard current.id == id else { throw TaskManagerAPI.Failure.invalidResponse }
             executor = current
-            async let managed = api.nativeManagedRuns(id, token: token)
-            async let legacy = api.nativeLegacyRuns(id, token: token)
+            if current.isLocal { records = []; error = nil; return }
+            async let managed = api.nativeManagedRuns(id, token: token, limit: historyLimit)
+            async let legacy = api.nativeLegacyRuns(id, token: token, limit: historyLimit)
             var merged: [ExecutorRecord] = []
             var hasManagedAPI = true
             do { merged += try await managed.runs.map { ExecutorRecord(run: $0, managed: true) } }
             catch TaskManagerAPI.Failure.http(404) { hasManagedAPI = false /* Older servers only expose legacy commands. */ }
             merged += try await legacy.commands.map { ExecutorRecord(run: $0, managed: false) }
             historyVerified = hasManagedAPI
+            managedSupported = hasManagedAPI
             records = merged.sorted { $0.run.date > $1.run.date }
             error = nil
         } catch { display(error) }
@@ -1004,6 +1227,13 @@ private struct NativeExecutorRunDetail: View {
     @State private var content: String?
     @State private var logBytes = Data()
     @State private var nextOffset: Int?
+    @State private var startOffset: Int?
+    @State private var olderOffset: Int?
+    @State private var olderContent: String?
+    @State private var olderEnd: Int?
+    @State private var showingOlder = false
+    @State private var olderLoading = false
+    @State private var olderError: String?
     @State private var endOfLog = false
     @State private var live = false
     @State private var loading = false
@@ -1012,6 +1242,7 @@ private struct NativeExecutorRunDetail: View {
     @State private var statusOverride: String?
     @State private var confirmsStop = false
     @State private var stopping = false
+    @State private var stopUncertain = false
     var status: String { statusOverride ?? current?.status ?? record.run.status ?? "unknown" }
     private var canFollow: Bool { record.managed && nextOffset != nil && !endOfLog }
 
@@ -1020,10 +1251,21 @@ private struct NativeExecutorRunDetail: View {
             Section("Run") {
                 LabeledContent("Status", value: status.capitalized)
                 if let code = current?.exitCode ?? record.run.exitCode { LabeledContent("Exit code", value: String(code)) }
-                if let cmd = record.run.cmd { Text(cmd).font(.footnote.monospaced()).textSelection(.enabled) }
-                if record.managed && ["queued", "running"].contains(status) {
+                if let mode = current?.mode ?? record.run.mode { LabeledContent("Mode", value: mode == "fg" ? "Foreground" : "Background") }
+                if let pid = current?.remotePid { LabeledContent("Remote PID", value: String(pid)) }
+                if let bytes = current?.totalBytes { LabeledContent("Log size", value: ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)) }
+                if let message = current?.error, !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary) }
+                if let cmd = record.run.cmd {
+                    Text(verbatim: cmd).font(.footnote.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if record.managed && (current?.executorId ?? record.run.executorId) != nil && ["queued", "running"].contains(status) {
                     Button("Stop this run", systemImage: "stop.circle", role: .destructive) { confirmsStop = true }
-                        .disabled(stopping)
+                        .disabled(stopping || stopUncertain)
+                        .accessibilityIdentifier("executor-stop-run")
+                }
+                if stopUncertain {
+                    Text("Stop outcome uncertain. Refresh the run; do not automatically repeat the stop request.").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .adminPaletteRow(palette.card, enabled: isWideWorkspace)
@@ -1041,9 +1283,16 @@ private struct NativeExecutorRunDetail: View {
                 .adminPaletteRow(palette.card, enabled: isWideWorkspace)
             }
             Section(record.managed ? "Recent log" : "Recorded output") {
+                if let startOffset, startOffset > 0 {
+                    Button("Read earlier output", systemImage: "clock.arrow.circlepath") {
+                        olderContent = nil; olderOffset = nil; olderEnd = startOffset; olderError = nil
+                        showingOlder = true
+                    }.accessibilityIdentifier("executor-log-earlier")
+                }
                 if let content {
                     Text(verbatim: content.isEmpty ? "No output yet" : content)
                         .font(.footnote.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityIdentifier("executor-log-output")
                 } else if error == nil { ProgressView() }
                 if let error { Text(error).foregroundStyle(.secondary) }
@@ -1054,10 +1303,45 @@ private struct NativeExecutorRunDetail: View {
         .adminPaneCanvas(palette.grouped, enabled: isWideWorkspace)
         .navigationTitle("Run details")
         .refreshable { if !live { await load() } }
-        .task { await load() }
+        .task {
+            await load()
+            if record.managed, record.run.mode == "fg", canFollow { live = true }
+            if !record.managed {
+                while !Task.isCancelled, ["queued", "running"].contains(status) {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, scenePhase == .active else { continue }
+                    await load()
+                }
+            }
+        }
         .task(id: live) { if live { await follow() } }
         .onChange(of: scenePhase) { if scenePhase != .active { live = false } }
         .onDisappear { live = false }
+        .sheet(isPresented: $showingOlder) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if let olderOffset, let olderEnd {
+                            Text("Bytes \(olderOffset)–\(olderEnd)").font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let olderContent {
+                            Text(verbatim: olderContent).font(.footnote.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        if olderLoading { ProgressView("Loading output…") }
+                        if let olderError { Text(olderError).foregroundStyle(.secondary) }
+                        if let olderOffset, olderOffset > 0 {
+                            Button("Previous 64 KiB") { Task { await readEarlier(before: olderOffset) } }.disabled(olderLoading)
+                        }
+                    }.padding().frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .widePageRail(.reading)
+                .navigationTitle("Earlier output")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showingOlder = false } } }
+                .task { if let olderEnd { await readEarlier(before: olderEnd) } }
+            }
+        }
         .confirmationDialog("Stop this executor run?", isPresented: $confirmsStop, titleVisibility: .visible) {
             Button("Stop run", role: .destructive) { Task { await stop() } }
         }
@@ -1072,6 +1356,7 @@ private struct NativeExecutorRunDetail: View {
             guard run.id == record.run.id else { throw TaskManagerAPI.Failure.invalidResponse }
             try Task.checkCancellation()
             current = run
+            statusOverride = run.status
             if record.managed {
                 let page = try await api.executorRunLogPage(id: record.run.id, tabToken: token, offset: nil)
                 try Task.checkCancellation()
@@ -1107,23 +1392,45 @@ private struct NativeExecutorRunDetail: View {
     }
 
     private func apply(_ page: TaskManagerAPI.ExecutorLogPage, replace: Bool) {
-        if replace { logBytes = Data() }
+        if replace { logBytes = Data(); startOffset = page.startOffset }
         logBytes.append(page.data)
-        if logBytes.count > 64 * 1024 { logBytes = Data(logBytes.suffix(64 * 1024)) }
+        if logBytes.count > 64 * 1024 {
+            let dropped = logBytes.count - 64 * 1024
+            logBytes = Data(logBytes.suffix(64 * 1024))
+            if let offset = startOffset { startOffset = offset + dropped }
+        }
         content = String(decoding: logBytes.drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
         nextOffset = page.nextOffset
         endOfLog = page.endOfLog
         if let status = page.status { statusOverride = status }
     }
 
+    @MainActor private func readEarlier(before end: Int) async {
+        guard !olderLoading, end > 0 else { return }
+        olderLoading = true
+        defer { olderLoading = false }
+        let start = max(0, end - 64 * 1024)
+        do {
+            let page = try await api.executorRunLogPage(id: record.run.id, tabToken: token, offset: start)
+            guard page.startOffset == start, page.data.count >= end - start else { throw TaskManagerAPI.Failure.invalidResponse }
+            olderContent = String(decoding: page.data.prefix(end - start).drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
+            olderOffset = start; olderEnd = end; olderError = nil
+        } catch { guard !Task.isCancelled else { return }; olderError = error.localizedDescription }
+    }
+
     @MainActor private func stop() async {
-        guard !stopping else { return }
+        guard !stopping, !stopUncertain else { return }
         live = false
         stopping = true
         defer { stopping = false }
         do {
-            statusOverride = try await api.stopNativeManagedRun(record.run.id, token: token).status
+            let exact = ExecutorRecord(run: current ?? record.run, managed: record.managed)
+            current = try await api.stopNativeManagedRun(exact, token: token)
+            statusOverride = current?.status
             await load()
+        } catch ExecutorManagementIssue.uncertain {
+            stopUncertain = true
+            error = ExecutorManagementIssue.uncertain.localizedDescription
         } catch { display(error) }
     }
 
