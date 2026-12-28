@@ -233,7 +233,7 @@ struct NewAPIWorkspace: View {
                         }
                         .listStyle(.sidebar)
                         .scrollContentBackground(.hidden)
-                        .background(palette.directory)
+                        .background(WorkspacePaneSurface(palette.directory))
                         .frame(width: min(280, geometry.size.width * 0.29))
                         Divider()
                     }
@@ -260,9 +260,9 @@ struct NewAPIWorkspace: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .clipped()
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(palette.grouped)
+                    .background(WorkspacePaneSurface(palette.grouped))
                 }
-                .background(palette.grouped)
+                .background(WorkspacePaneSurface(palette.grouped))
                 .clipped()
             }
             .navigationTitle("New API")
@@ -359,7 +359,7 @@ struct NewAPIWorkspace: View {
             .scrollContentBackground(.hidden)
             .widePageRail(.data, paneOwnsBackground: true)
             .environment(\.isWideWorkspace, wide)
-            .background(palette.grouped)
+            .background(WorkspacePaneSurface(palette.grouped))
             .refreshable { await load() }
             .accessibilityIdentifier("new-api-content-" + section.rawValue)
         }

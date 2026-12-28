@@ -187,7 +187,7 @@ private struct AppWindow: View {
                                     (selectedTab == .wiki && wikiUsesGroupedSurface) ||
                                     (selectedTab == .more && !moreUsesReadingSurface)
                                 let surface = grouped ? panePalette.grouped : panePalette.detail
-                                surface.ignoresSafeArea(.container)
+                                WorkspacePaneSurface(surface).ignoresSafeArea(.container)
                             }
                         }
                         .modifier(WorkspaceLiveNotificationBanner(api: api, enabled: !showingSettings) { item in
@@ -231,10 +231,9 @@ private struct AppWindow: View {
         .environment(\.workspaceUsesSideTabs, usesSideTabs)
         .environment(\.workspacePanePalette, panePalette)
         #if targetEnvironment(macCatalyst)
-        // Chats already has a separate header for every column. The other
-        // tabs still own their system title bar and native window toolbar.
-        .background(CatalystWindowChromeProbe(hidesTitlebar: selectedTab == .chats &&
-                    api != nil && !showingSettings && notificationWebPage == nil)
+        // Let the native window toolbar merge with the full-height Chat split
+        // columns, as it does on the other tabs; keep their native titles.
+        .background(CatalystWindowSizeProbe(selection: selectedTab.rawValue)
                     .allowsHitTesting(false))
         .focusedSceneValue(\.catalystWorkspaceActions, CatalystWorkspaceActions(
             canNavigate: api != nil && !showingSettings && notificationWebPage == nil,

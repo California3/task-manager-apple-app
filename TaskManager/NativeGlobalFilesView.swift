@@ -178,7 +178,7 @@ struct NativeGlobalFilesView: View {
         .background(palette.card, in: RoundedRectangle(cornerRadius: 22))
         .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.primary.opacity(0.06)) }
         .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.grouped)
+        .background(WorkspacePaneSurface(palette.grouped))
     }
 
     @ViewBuilder private func fileList(split: Bool) -> some View {
@@ -383,7 +383,7 @@ private struct GlobalFileInspectorCanvas: ViewModifier {
     let embedded: Bool
     @ViewBuilder func body(content: Content) -> some View {
         if embedded { content.workspacePaneCanvas(palette.grouped) }
-        else { content.background(palette.grouped) }
+        else { content.background(WorkspacePaneSurface(palette.grouped)) }
     }
 }
 
@@ -452,7 +452,7 @@ private struct GlobalFileDetail: View {
                     .padding(.horizontal, embedded ? 24 : 16)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity)
-                    .background(palette.grouped)
+                    .background(WorkspacePaneSurface(palette.grouped))
                     .accessibilityIdentifier(linkCopied ? "global-file-link-receipt" : "global-file-save-receipt")
             }
         }

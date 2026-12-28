@@ -30,6 +30,52 @@ extension EnvironmentValues {
     }
 }
 
+/// Desktop background materials unify the gray directory and grouped canvases.
+/// Preserve semantic solid colors for content cards, reading panes, iOS, and
+/// Reduce Transparency. Standard materials are for content layers; Liquid
+/// Glass remains reserved for interactive controls.
+struct WorkspacePaneSurface: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.workspacePanePalette) private var palette
+    let color: Color
+
+    init(_ color: Color) { self.color = color }
+
+    var body: some View {
+        #if targetEnvironment(macCatalyst)
+        surface.background(CatalystScrollStyleProbe().allowsHitTesting(false).accessibilityHidden(true))
+        #else
+        surface
+        #endif
+    }
+
+    @ViewBuilder private var surface: some View {
+        if WorkspaceDesktopHost.isCatalyst && !reduceTransparency &&
+            (color == palette.directory || color == palette.grouped) {
+            // A neutral system-gray wash tempers saturated desktop colors
+            // without discarding the system blur or switching to solid paint.
+            Rectangle().fill(.regularMaterial)
+                .overlay { color.opacity(0.52) }
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+        } else {
+            color
+        }
+    }
+}
+
+/// A native focused selection provides increased background prominence.
+/// Resolve the glyph against that foreground rather than merely overriding
+/// it with white in every selected-but-unfocused state.
+struct WorkspaceSidebarSymbolStyle: ShapeStyle {
+    func resolve(in environment: EnvironmentValues) -> some ShapeStyle {
+        if WorkspaceDesktopHost.isCatalyst && environment.backgroundProminence == .increased {
+            return AnyShapeStyle(Color.white)
+        }
+        return AnyShapeStyle(Color.accentColor)
+    }
+}
+
 // Initial loads belong to the pane itself, not a scrollable row. Match
 // Wiki's loading treatment without changing inline operation indicators.
 extension View {
@@ -37,7 +83,7 @@ extension View {
     /// the paint extends into the safe area; the native toolbar and picker
     /// keep their own material, sizing, and hit regions.
     func workspacePaneCanvas(_ surface: Color) -> some View {
-        background { surface.ignoresSafeArea(.container) }
+        background { WorkspacePaneSurface(surface).ignoresSafeArea(.container) }
             .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
     }
 
@@ -171,7 +217,7 @@ struct WorkspaceDirectoryHeading<Actions: View>: View {
             .padding(.vertical, 12)
             Divider()
         }
-        .background(palette.directory)
+        .background(WorkspacePaneSurface(palette.directory))
     }
 }
 
@@ -209,9 +255,9 @@ struct ModuleSplitLayout {
         // their native safe areas. Each column keeps its own surface tint.
         .background {
             HStack(spacing: 0) {
-                palette.directory.frame(width: sidebarWidth)
+                WorkspacePaneSurface(palette.directory).frame(width: sidebarWidth)
                 Rectangle().fill(.separator).frame(width: 1)
-                detailCanvas
+                WorkspacePaneSurface(detailCanvas)
             }
             .ignoresSafeArea(.container, edges: [.top, .bottom])
             .allowsHitTesting(false)
@@ -219,7 +265,7 @@ struct ModuleSplitLayout {
         }
         // Fill the outer system rail area without changing either pane's
         // width or the position of the hinge. Only glass controls are opaque.
-        .background { detailCanvas.ignoresSafeArea(.container) }
+        .background { WorkspacePaneSurface(detailCanvas).ignoresSafeArea(.container) }
         .toolbarBackgroundVisibility(.hidden, for: .navigationBar, .tabBar)
         .overlay {
             if !book {

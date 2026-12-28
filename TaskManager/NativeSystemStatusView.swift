@@ -175,7 +175,7 @@ struct NativeSystemStatusView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(palette.grouped.ignoresSafeArea(.container))
+        .background(WorkspacePaneSurface(palette.grouped).ignoresSafeArea(.container))
         .navigationTitle("System Status")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -220,7 +220,7 @@ struct WikiWorkspaceView: View {
         .scrollContentBackground(.hidden)
         return index
         .accessibilityIdentifier(isSplit ? "wiki-split-list" : "wiki-list")
-        .background(isSplit ? palette.directory : palette.grouped)
+        .background(WorkspacePaneSurface(isSplit ? palette.directory : palette.grouped))
         .modifier(WorkspaceNativeSearch(query: $query, enabled: !isSplit && api != nil,
                                         prompt: Text("Search Wiki"), isPresented: $presentsSearch))
         .overlay {
@@ -585,7 +585,7 @@ private struct WikiInputQueueScreen: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
-        .background(isSplit ? palette.directory : palette.grouped)
+        .background(WorkspacePaneSurface(isSplit ? palette.directory : palette.grouped))
         .workspacePaneLoading(busy && rows.isEmpty, "Loading inputs…", id: "wiki-inputs-initial-loading")
         .refreshable { await load(reset: true) }
     }
@@ -819,7 +819,7 @@ private struct WikiInputDetailScreen: View {
                     .padding(.horizontal, 18).padding(.vertical, 12)
                     .frame(maxWidth: .infinity)
                 }
-                .background(palette.grouped.ignoresSafeArea(.container, edges: [.top, .bottom]))
+                .background(WorkspacePaneSurface(palette.grouped).ignoresSafeArea(.container, edges: [.top, .bottom]))
                 .refreshable {
                     if deletionCheckRequired { await verifyDeletion() }
                     else if !retrying && !deleting { await load() }
@@ -1072,7 +1072,7 @@ private struct WikiInputEditor: View {
         .scrollContentBackground(.hidden)
         .frame(maxWidth: 700)
         .frame(maxWidth: .infinity)
-        .background(palette.grouped.ignoresSafeArea(.container))
+        .background(WorkspacePaneSurface(palette.grouped).ignoresSafeArea(.container))
         .navigationTitle("New Wiki Page")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(saving)

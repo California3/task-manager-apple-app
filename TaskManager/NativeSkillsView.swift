@@ -81,7 +81,7 @@ struct NativeSkillsView: View {
                 layout.columns(detailCanvas: palette.detail) {
                     directory(split: true)
                         .workspaceBottomSearch(query: $query, prompt: "Search skills", id: "skills-bottom-search")
-                        .background(palette.directory)
+                        .background(WorkspacePaneSurface(palette.directory))
                 } detail: {
                     if let selected {
                         NativeSkillDetail(api: api, skillID: selected.id, name: selected.name, embedded: true)

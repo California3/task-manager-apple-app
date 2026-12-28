@@ -817,7 +817,7 @@ private struct MetricSheetScreen: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(palette.grouped)
+        .background(WorkspacePaneSurface(palette.grouped))
     }
 
     private func dataGrid(_ groups: [MetricPresentation.Group]) -> some View {

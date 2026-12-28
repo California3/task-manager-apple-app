@@ -11,8 +11,27 @@ private struct ConversationSplitDetailsCanvas: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background {
-                if active { color.ignoresSafeArea(.container) }
+                if active { WorkspacePaneSurface(color).ignoresSafeArea(.container) }
             }
+    }
+}
+
+private struct CatalystGroupHeaderTitle: ViewModifier {
+    @Environment(\.horizontalSizeClass) private var width
+    func body(content: Content) -> some View {
+        #if targetEnvironment(macCatalyst)
+        content.toolbar {
+            if width == .regular {
+                ToolbarItem(placement: .principal) {
+                    Text("Groups").font(.headline).lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .accessibilityAddTraits(.isHeader)
+                }
+            }
+        }
+        #else
+        content
+        #endif
     }
 }
 
@@ -254,6 +273,13 @@ struct ConversationsView: View {
                     }
                 }
                 .navigationSplitViewStyle(.balanced)
+                #if targetEnvironment(macCatalyst)
+                // The hidden native titlebar must not reserve a second band
+                // above the three navigation columns. SwiftUI still owns the
+                // individual navigation bars, scroll insets and toolbar items.
+                .ignoresSafeArea(.container, edges: .top)
+                .navigationTitle(scope.title(groups))
+                #endif
                 .modifier(ConversationSplitDetailsCanvas(
                     color: palette.grouped,
                     active: WorkspaceDesktopHost.isMac && usesGroupedSurface
@@ -640,6 +666,7 @@ struct ConversationsView: View {
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
             } label: { Label("Group options", systemImage: "ellipsis.circle") }
         }
+        .modifier(CatalystGroupHeaderTitle())
         .refreshable { await reload() }
         .navigationSplitViewColumnWidth(min: 205, ideal: 228, max: 290)
     }
@@ -687,9 +714,21 @@ struct ConversationsView: View {
 
     private func directoryRowLabel(_ title: String, icon: String, count: Int?) -> some View {
         HStack(spacing: 8) {
-            Label(title, systemImage: icon)
+            if WorkspaceDesktopHost.isCatalyst {
+                Label {
+                    Text(title)
+                } icon: {
+                    Image(systemName: icon)
+                        .symbolRenderingMode(.monochrome)
+                        .foregroundStyle(WorkspaceSidebarSymbolStyle())
+                }
                 .font(.subheadline)
                 .lineLimit(1).truncationMode(.tail)
+            } else {
+                Label(title, systemImage: icon)
+                    .font(.subheadline)
+                    .lineLimit(1).truncationMode(.tail)
+            }
             if let count {
                 Spacer(minLength: 3)
                 Text(count.formatted())
@@ -858,7 +897,7 @@ struct ConversationsView: View {
             } else {
                 let sid = conversation.id
                 TranscriptView(
-                    api: api, conversation: conversation, duoHingeClosed: duoHingeClosed,
+                    api: api, conversation: conversation, desktopDirectoryTitle: scope.title(groups), duoHingeClosed: duoHingeClosed,
                     duoInnerLayout: duoFullyOpen || usesDuoBookLayout || horizontalDivision != nil,
                     duoPartiallyOpen: duoPartiallyOpen,
                     allowsTimelinePreview: conversationWindowIsLandscape && (WorkspaceDesktopHost.isMac || UIDevice.current.userInterfaceIdiom == .pad || duoFullyOpen),
@@ -1755,6 +1794,7 @@ private struct TranscriptView: View {
     @Environment(\.chatContextTabVisible) private var chatTabVisible
     let api: TaskManagerAPI
     let conversation: Conversation
+    let desktopDirectoryTitle: String
     let duoHingeClosed: Bool?
     let duoInnerLayout: Bool
     let duoPartiallyOpen: Bool
@@ -2408,6 +2448,9 @@ private struct TranscriptView: View {
                 .accessibilityHidden(settlingInitialTail)
                 .allowsHitTesting(!settlingInitialTail)
                 .padding(.horizontal, wideWorkspace ? 22 : 16)
+                #if targetEnvironment(macCatalyst)
+                .background(CatalystScrollStyleProbe().allowsHitTesting(false).accessibilityHidden(true))
+                #endif
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
             }
@@ -2860,9 +2903,24 @@ private struct TranscriptView: View {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
         }
-        .navigationTitle(conversation.displayTitle)
+        .navigationTitle(WorkspaceDesktopHost.isCatalyst ? desktopDirectoryTitle : conversation.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .modifier(FixedChatTitle())
+        .overlay(alignment: .top) {
+            #if targetEnvironment(macCatalyst)
+            // A Catalyst principal toolbar item is exported to the one
+            // native window titlebar rather than staying in this detail pane.
+            // Keep the actual interactive title capsule in the transcript.
+            // The content viewport already extends under the native toolbar.
+            // Align the island to that same upper edge, not the viewport's
+            // inset safe-area origin. Only the button participates in hits.
+            sessionTitleControl
+                .padding(.top, 8)
+                .padding(.horizontal, 54)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .ignoresSafeArea(.container, edges: .top)
+            #endif
+        }
         .onChange(of: panel == nil && inlineArtifactReference == nil && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
                   && messageFork == nil && selectionMessage == nil && history.loaded
                   && visibleCompletionRow != nil && visibleCompletionRow == completionRow
@@ -2878,22 +2936,9 @@ private struct TranscriptView: View {
         }
         .toolbar(workspaceUsesSideTabs || horizontalSizeClass == .compact ? .hidden : .automatic, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .principal) {
-                ZStack {
-                    sessionTitleLabel.hidden().accessibilityHidden(true)
-                    if showsSessionTitle {
-                        Button(action: openSessionSettings) {
-                            sessionTitleLabel.modifier(SessionTitleGlass())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(Text(verbatim: conversation.displayTitle))
-                        .accessibilityValue(chatPhase)
-                        .accessibilityHint("Shows session details")
-                        .accessibilityIdentifier("fixed-chat-title")
-                        .transition(.opacity)
-                    }
-                }
-            }
+            #if !targetEnvironment(macCatalyst)
+            ToolbarItem(placement: .principal) { sessionTitleControl }
+            #endif
             if #available(iOS 27.1, *), usesDuoOuterToolbar {
                 duoSessionTool("Workers", icon: "person.2", count: workerCount, id: "composer-workers", panel: .activity)
                 if let watchers, watchers.count > 0 {
@@ -3390,6 +3435,23 @@ private struct TranscriptView: View {
         // Rebuild only the ScrollView. No reconnect/resume, and no mutation
         // of the chat, draft, staged attachments or queue.
         transcriptViewportID = UUID()
+    }
+
+    private var sessionTitleControl: some View {
+        ZStack {
+            sessionTitleLabel.hidden().accessibilityHidden(true).allowsHitTesting(false)
+            if showsSessionTitle {
+                Button(action: openSessionSettings) {
+                    sessionTitleLabel.modifier(SessionTitleGlass())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: conversation.displayTitle))
+                .accessibilityValue(chatPhase)
+                .accessibilityHint("Shows session details")
+                .accessibilityIdentifier("fixed-chat-title")
+                .transition(.opacity)
+            }
+        }
     }
 
     private var sessionTitleLabel: some View {

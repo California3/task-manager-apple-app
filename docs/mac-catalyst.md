@@ -50,10 +50,19 @@ account holder must authorize automatic signing before using
   heading rows on Catalyst. They use the directory background rather than
   the native pinned-header white strip; iOS sections and sidebar/Forms
   retain their existing system behavior.
-- Chats uses its existing three-column headers with redundant native window
-  title/toolbar removed, keeping Mac window controls. Other tabs keep native
-  window chrome. Tasks secondary actions stay in a trailing native menu on
-  Catalyst instead of appearing as a standalone title-bar item.
+- Chats extends its split view to the top of the window and leaves native
+  Mac title/toolbar controls system-owned. Tasks secondary actions stay in
+  a trailing native menu on Catalyst instead of a standalone title-bar item.
+- Desktop grouped/directory surfaces use a single semantic standard material
+  with neutral system-color wash; white reading areas/cards stay solid.
+  Reduce Transparency uses the original adaptive colors. Native sidebar
+  selected glyphs follow background prominence, not the accent tint.
+- The conversation title/status island is an interactive overlay in the
+  detail pane, aligned with the top native menu. It is not exported as a
+  window toolbar item; transcript scrolling and notices remain independent.
+- App-owned scroll views request UIKit's smaller appearance-aware black or
+  white indicators. Native scrolling, dragging and OS visibility policies
+  remain unchanged; WebKit and editing views are not restyled.
 - The Mac target uses its own sandbox entitlement file. It keeps the
   existing iCloud container and Keychain groups and adds the outbound
   network and inbound listener capabilities necessary for the app-scoped

@@ -388,7 +388,7 @@ struct NativeExecutorsView: View {
                 layout.columns {
                     directory(split: true)
                         .workspaceBottomSearch(query: $search, prompt: "Search executors", id: "executors-bottom-search")
-                        .background(palette.directory)
+                        .background(WorkspacePaneSurface(palette.directory))
                 } detail: {
                     if let executor = executors.first(where: { $0.id == selection }) {
                         detail(executor, embedded: true)
@@ -553,7 +553,7 @@ struct NativeExecutorsView: View {
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity)
-                        .background(palette.directory)
+                        .background(WorkspacePaneSurface(palette.directory))
                         .zIndex(1)
                     Divider()
                 }
@@ -1596,7 +1596,7 @@ struct NativePluginsView: View {
                         layout.columns {
                             directory(split: true)
                                 .workspaceBottomSearch(query: $search, prompt: "Find a plugin", id: "plugins-bottom-search")
-                                .background(palette.directory)
+                                .background(WorkspacePaneSurface(palette.directory))
                         } detail: {
                             if let selection {
                                 detail(selection, embedded: true)
@@ -1728,7 +1728,7 @@ struct NativePluginsView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.directory)
+                .background(WorkspacePaneSurface(palette.directory))
                 Divider()
             }
             directoryList(split: split)

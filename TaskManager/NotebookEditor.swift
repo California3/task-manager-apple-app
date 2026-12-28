@@ -259,7 +259,7 @@ struct NotebookEditor: View {
             .padding(.horizontal, 8)
         }
         .padding(.vertical, 4)
-        .background(palette.grouped)
+        .background(WorkspacePaneSurface(palette.grouped))
         .disabled(busy)
         .accessibilityIdentifier("notebook-format-bar")
     }

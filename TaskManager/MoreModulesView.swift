@@ -122,7 +122,7 @@ struct MoreModulesView: View {
                     .accessibilityIdentifier("more-modules-grid")
                 }
             }
-            .background(palette.grouped.ignoresSafeArea(.container))
+            .background(WorkspacePaneSurface(palette.grouped).ignoresSafeArea(.container))
             .navigationTitle("More")
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -145,7 +145,7 @@ struct MoreModulesView: View {
                     destination(module)
                         .background {
                             let surface = moduleSurfaceIsReading(module) ? palette.detail : palette.grouped
-                            surface.ignoresSafeArea(.container)
+                            WorkspacePaneSurface(surface).ignoresSafeArea(.container)
                         }
                         .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
                 } else {

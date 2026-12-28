@@ -170,7 +170,7 @@ struct SessionModelBrowser: View {
             .refreshable { await refresh() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.grouped)
+        .background(WorkspacePaneSurface(palette.grouped))
     }
 
     private func emptyState(_ title: String, icon: String, detail: String) -> some View {

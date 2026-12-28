@@ -423,7 +423,7 @@ struct WorkspaceView: View {
             .refreshable { await reload(listRequest) }
         }
         .background {
-            if ownsBackground { (inlineSearch ? palette.directory : palette.grouped).ignoresSafeArea(.container) }
+            if ownsBackground { WorkspacePaneSurface(inlineSearch ? palette.directory : palette.grouped).ignoresSafeArea(.container) }
         }
         .toolbarBackgroundVisibility(ownsBackground ? .hidden : .automatic, for: .navigationBar)
         .navigationTitle(kind.title)

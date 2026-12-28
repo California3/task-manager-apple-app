@@ -49,7 +49,7 @@ private struct WidePageRailModifier: ViewModifier {
             .padding(.horizontal, gutter)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background {
-                if !paneOwnsBackground && isWide && gutter > 0 { palette.grouped }
+                if !paneOwnsBackground && isWide && gutter > 0 { WorkspacePaneSurface(palette.grouped) }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
     }

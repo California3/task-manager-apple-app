@@ -1,6 +1,9 @@
 import Foundation
 import SwiftUI
 import UIKit
+#if targetEnvironment(macCatalyst)
+import WebKit
+#endif
 
 enum WorkspaceDesktopHost {
     static var isMac: Bool {
@@ -21,66 +24,68 @@ enum WorkspaceDesktopHost {
 }
 
 #if targetEnvironment(macCatalyst)
-/// Configure only the scene hosting this view; retain the standard window
-/// Close/Minimize/Zoom controls. Hide the redundant system title bar *only*
-/// for Chats, whose three columns have their own SwiftUI navigation headers.
-struct CatalystWindowChromeProbe: UIViewRepresentable {
-    let hidesTitlebar: Bool
-
-    func makeUIView(context: Context) -> Probe {
-        let view = Probe()
-        view.hidesTitlebar = hidesTitlebar
-        return view
-    }
-
-    func updateUIView(_ uiView: Probe, context: Context) {
-        uiView.hidesTitlebar = hidesTitlebar
-        uiView.applyChrome()
-    }
+/// Apply only to the scene hosting this view; native toolbar, title and
+/// window controls are system-owned. The Chat split fills its own safe area.
+struct CatalystWindowSizeProbe: UIViewRepresentable {
+    let selection: String
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ uiView: Probe, context: Context) { uiView.applySize() }
 
     final class Probe: UIView {
-        var hidesTitlebar = false
-        private weak var scene: UIWindowScene?
-        private var didHideTitlebar = false
-        private var previousVisibility: UITitlebarTitleVisibility = .visible
-        private var previousToolbar: NSToolbar?
-        private var previousSeparator: UITitlebarSeparatorStyle = .automatic
-
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            applyChrome()
+            applySize()
         }
+        func applySize() {
+            window?.windowScene?.sizeRestrictions?.minimumSize = CGSize(width: 720, height: 520)
+            if let window { CatalystScrollAppearance.schedule(in: window) }
+        }
+    }
+}
 
-        func applyChrome() {
-            guard let current = window?.windowScene else { return }
-            if scene !== current {
-                scene = current
-                didHideTitlebar = false
-                previousToolbar = nil
+/// Use Apple's thinner black/white native indicator styles instead of the
+/// larger outlined default. This changes neither the offset nor the system's
+/// scrollbar visibility and drag policy. Only app-owned UIKit scroll views
+/// are styled; WebKit and editing controls retain their own appearance.
+@MainActor private enum CatalystScrollAppearance {
+    private static let applied = NSMapTable<UIScrollView, NSNumber>.weakToStrongObjects()
+    private static var pending = Set<ObjectIdentifier>()
+
+    static func schedule(in window: UIWindow) {
+        let id = ObjectIdentifier(window)
+        guard pending.insert(id).inserted else { return }
+        DispatchQueue.main.async { [weak window] in
+            pending.remove(id)
+            guard let root = window?.rootViewController?.viewIfLoaded else { return }
+            apply(to: root)
+        }
+    }
+
+    private static func apply(to view: UIView) {
+        guard !view.isHidden, !(view is WKWebView), !(view is UITextView) else { return }
+        if let scroll = view as? UIScrollView {
+            let previous = applied.object(forKey: scroll)?.intValue
+            if scroll.indicatorStyle == .default || previous == scroll.indicatorStyle.rawValue {
+                let style: UIScrollView.IndicatorStyle = scroll.traitCollection.userInterfaceStyle == .dark ? .white : .black
+                if scroll.indicatorStyle != style { scroll.indicatorStyle = style }
+                applied.setObject(NSNumber(value: style.rawValue), forKey: scroll)
             }
-            current.sizeRestrictions?.minimumSize = CGSize(width: 720, height: 520)
-            guard let titlebar = current.titlebar else { return }
-            if hidesTitlebar {
-                if !didHideTitlebar {
-                    previousVisibility = titlebar.titleVisibility
-                    previousToolbar = titlebar.toolbar
-                    previousSeparator = titlebar.separatorStyle
-                    didHideTitlebar = true
-                }
-                // The supported Catalyst API removes the title bar's height
-                // and divider without suppressing system window controls.
-                if titlebar.titleVisibility != .hidden { titlebar.titleVisibility = .hidden }
-                if titlebar.toolbar != nil { titlebar.toolbar = nil }
-                if titlebar.separatorStyle != .none { titlebar.separatorStyle = .none }
-            } else if didHideTitlebar {
-                didHideTitlebar = false
-                titlebar.titleVisibility = previousVisibility
-                titlebar.separatorStyle = previousSeparator
-                // SwiftUI may already have installed the newly active tab's
-                // toolbar. Never replace that with an earlier tab's toolbar.
-                if titlebar.toolbar == nil { titlebar.toolbar = previousToolbar }
-                previousToolbar = nil
-            }
+        }
+        for child in view.subviews { apply(to: child) }
+    }
+}
+
+struct CatalystScrollStyleProbe: UIViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ view: Probe, context: Context) { view.refresh() }
+    final class Probe: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            refresh()
+        }
+        func refresh() {
+            if let window { CatalystScrollAppearance.schedule(in: window) }
         }
     }
 }

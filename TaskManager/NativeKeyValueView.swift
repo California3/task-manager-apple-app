@@ -49,7 +49,7 @@ struct NativeKeyValueView: View {
                 layout.columns {
                     directory(split: true)
                         .workspaceBottomSearch(query: $query, prompt: "Search keys and descriptions", id: "keyvalue-bottom-search")
-                        .background(palette.directory)
+                        .background(WorkspacePaneSurface(palette.directory))
                 } detail: {
                     if let selectedKey {
                         NativeKVDetail(api: api, entryKey: selectedKey, embedded: true) { replacement in
@@ -309,7 +309,7 @@ private struct NativeKVDetail: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(palette.grouped)
+                .background(WorkspacePaneSurface(palette.grouped))
             }
         }
         .widePageRail(.settings, paneOwnsBackground: embedded || isWideWorkspace)

@@ -202,7 +202,7 @@ struct NativeUpdatesView: View {
                 publish(bufferedCatalog)
             }
         }
-        .background(palette.grouped.ignoresSafeArea(.container))
+        .background(WorkspacePaneSurface(palette.grouped).ignoresSafeArea(.container))
         .workspacePaneLoading(awaitingInitialContent, "Loading updates…", id: "updates-initial-loading")
         .navigationTitle("Updates")
         .navigationBarTitleDisplayMode(.inline)
