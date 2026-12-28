@@ -3,19 +3,60 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// A selected Mac artifact uses the same independent full-window workspace
+/// as plugins. The capsule's Artifact list retains its original sheet UI.
+struct WorkspaceArtifactPresentation: Identifiable {
+    let id = UUID()
+    let api: TaskManagerAPI
+    let sessionID: String
+    let artifactID: String
+    let title: String
+    let dismissIdentifier: String
+    let onDismiss: () -> Void
+}
+
+private struct WorkspaceArtifactPresenterKey: EnvironmentKey {
+    static let defaultValue: ((WorkspaceArtifactPresentation) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var openWorkspaceArtifact: ((WorkspaceArtifactPresentation) -> Void)? {
+        get { self[WorkspaceArtifactPresenterKey.self] }
+        set { self[WorkspaceArtifactPresenterKey.self] = newValue }
+    }
+}
+
+struct WorkspaceArtifactPage: View {
+    let presentation: WorkspaceArtifactPresentation
+    let close: () -> Void
+
+    var body: some View {
+        ArtifactFullPage(api: presentation.api, sessionID: presentation.sessionID,
+                         artifactID: presentation.artifactID, title: presentation.title,
+                         dismissIdentifier: presentation.dismissIdentifier, dismiss: close)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct ArtifactsListView: View {
     let api: TaskManagerAPI
     let sessionID: String
     let artifacts: [ComposerArtifact]
     let refresh: () async -> Void
     let dismiss: () -> Void
+    var openPreview: ((ComposerArtifact) -> Void)? = nil
+    var returnAnchor: String? = nil
     @State private var selection: ComposerArtifact?
 
     var body: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             List {
                 ForEach(artifacts) { artifact in
-                    Button { selection = artifact } label: {
+                    Button {
+                        if let openPreview { openPreview(artifact) }
+                        else { selection = artifact }
+                    } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "doc.richtext").foregroundStyle(.tint)
                             VStack(alignment: .leading, spacing: 3) {
@@ -33,6 +74,7 @@ struct ArtifactsListView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("artifact-row-" + artifact.id)
+                    .id(artifact.id)
                 }
                 if artifacts.isEmpty {
                     ContentUnavailableView("No artifacts in this conversation", systemImage: "doc.richtext")
@@ -42,6 +84,14 @@ struct ArtifactsListView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done", action: dismiss).accessibilityIdentifier("artifact-list-done") }
             .refreshable { await refresh() }
+            .task(id: returnAnchor) {
+                if let returnAnchor {
+                    // Returning from the independent reader should bring
+                    // the same item into view in the original list sheet.
+                    proxy.scrollTo(returnAnchor, anchor: .center)
+                }
+            }
+            }
             .fullScreenCover(item: $selection) { artifact in
                 ArtifactFullPage(api: api, sessionID: sessionID, artifactID: artifact.id,
                                  title: artifact.title ?? artifact.id,
@@ -66,6 +116,7 @@ struct ArtifactFullPage: View {
             ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID, title: title)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationBarTitleDisplayMode(.inline)
+                .modifier(ArtifactReaderTitleAlignment(title: title))
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Done", action: dismiss)
@@ -75,6 +126,28 @@ struct ArtifactFullPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
+    }
+}
+
+private struct ArtifactReaderTitleAlignment: ViewModifier {
+    let title: String
+    func body(content: Content) -> some View {
+        #if targetEnvironment(macCatalyst)
+        // Like the session island, the full-page title needs a native center
+        // item rather than the split host's leading window-title field.
+        content.navigationTitle("")
+            .navigationBarBackButtonHidden(true)
+            .background(CatalystSessionTitleToolbarHost(active: true, centersInWindow: true, content:
+                Text(verbatim: title)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 440)
+                    .accessibilityIdentifier("artifact-reader-title"))
+                .allowsHitTesting(false).accessibilityHidden(true))
+        #else
+        content
+        #endif
     }
 }
 
@@ -128,7 +201,7 @@ struct ArtifactWebView: View {
             }
         }
         }
-        .modifier(FullPageWebViewport(canvas: canvas, title: title))
+        .modifier(FullPageWebViewport(canvas: canvas, title: WorkspaceDesktopHost.isCatalyst ? "" : title))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("artifact-viewer")
         .fullScreenCover(item: $linkedPage) { page in

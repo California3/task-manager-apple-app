@@ -1445,7 +1445,7 @@ private struct WikiAskScreen: View {
                                  choices: false, accessibilityTitle: "Ask about your Wiki",
                                  accessibilityID: "wiki-ask-question", handle: { _ in })
                     .overlay(alignment: .topLeading) {
-                        if state.draft.isEmpty {
+                        if state.draft.isEmpty && !composing {
                             Text("Ask about your Wiki").foregroundStyle(.secondary)
                                 .lineLimit(1).padding(.top, 10)
                                 .allowsHitTesting(false).accessibilityHidden(true)
@@ -1464,7 +1464,7 @@ private struct WikiAskScreen: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(!state.canAsk)
+                .disabled(!state.canAsk || composing)
                 .accessibilityLabel("Ask")
                 .accessibilityIdentifier("wiki-ask-submit")
             }

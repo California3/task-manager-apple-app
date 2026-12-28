@@ -1919,9 +1919,26 @@ final class WorkspaceFlowTests: XCTestCase {
         let editor = app.textViews["chat-composer"]
         let history = app.scrollViews["chat-history"]
         let marker = app.descendants(matching: .any).matching(identifier: "chat-turn-read-20").firstMatch
+        let sessionList = app.descendants(matching: .any)["chat-session-list"].firstMatch
+        // The synthetic roster has grown; bring the adjacent Reading and
+        // Garden rows into view before asserting actual switch interaction.
+        for _ in 0..<6 {
+            if listA.isHittable && listB.isHittable { break }
+            sessionList.swipeUp(velocity: .slow)
+        }
         XCTAssertTrue(listA.isHittable && listB.isHittable)
         editor.tap()
         editor.typeText("Continue field notes")
+        waitForValue("Continue field notes", in: editor)
+        // The immersive ScrollView's frame extends behind the keyboard.
+        // Dismiss the software keyboard before dragging that full viewport.
+        let keyboard = app.keyboards.firstMatch
+        if keyboard.exists {
+            let hide = keyboard.buttons["Hide keyboard"].firstMatch
+            if hide.isHittable { hide.tap() }
+            else { history.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.20)).tap() }
+            XCTAssertTrue(keyboard.waitForNonExistence(timeout: 8))
+        }
         waitForValue("Continue field notes", in: editor)
         let lower = history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.76))
         let upper = history.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.36))
@@ -3044,8 +3061,48 @@ final class WorkspaceFlowTests: XCTestCase {
         capture("Centered title and native artifact reference")
         editor.tap()
         editor.typeText("Keep while opening")
-        XCTAssertTrue(reference.isHittable)
-        reference.tap()
+        waitForValue("Keep while opening", in: editor)
+        XCTAssertTrue(reference.exists)
+        // The screenshot confirms this card is fully visible above the iPad
+        // keyboard even when XCTest reports isHittable=false for the immersive
+        // ScrollView. Assert visible geometry and exercise a real point tap.
+        let keyboard = app.keyboards.firstMatch
+        let window = app.windows.firstMatch
+        let historyViewport = app.scrollViews["chat-history"]
+        func cardIsVisible() -> Bool {
+            let frame = reference.frame
+            let lowerBound = min(editor.frame.minY - 12,
+                                 keyboard.exists ? keyboard.frame.minY - 8 : window.frame.maxY)
+            return reference.exists && !frame.isEmpty && window.frame.contains(frame)
+                && frame.minY >= title.frame.maxY + 2 && frame.maxY <= lowerBound
+        }
+        // On a smaller keyboard-adjusted viewport the card can actually be
+        // covered. Scroll the visible reading area first instead of tapping an
+        // obscured AX frame; a real gesture may dismiss the keyboard.
+        for _ in 0..<8 {
+            if cardIsVisible() { break }
+            let top = max(historyViewport.frame.minY, title.frame.maxY + 12)
+            let bottom = min(editor.frame.minY - 38, keyboard.exists ? keyboard.frame.minY - 16 : window.frame.maxY)
+            if bottom - top < 55 {
+                let hide = keyboard.buttons["Hide keyboard"].firstMatch
+                if hide.isHittable { hide.tap() }
+                else { historyViewport.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.16)).tap() }
+                _ = keyboard.waitForNonExistence(timeout: 8)
+                continue
+            }
+            let origin = window.coordinate(withNormalizedOffset: .zero)
+            let x = historyViewport.frame.midX - window.frame.minX
+            let upper = origin.withOffset(CGVector(dx: x, dy: top - window.frame.minY + 4))
+            let lower = origin.withOffset(CGVector(dx: x, dy: bottom - window.frame.minY - 4))
+            if reference.frame.minY < top { upper.press(forDuration: 0.08, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.20) }
+            else { lower.press(forDuration: 0.08, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0.20) }
+        }
+        XCTAssertTrue(cardIsVisible(), "The actual Artifact card must be visible clear of the keyboard and composer.")
+        let cardFrame = reference.frame
+        let origin = window.coordinate(withNormalizedOffset: .zero)
+        let windowFrame = window.frame
+        origin.withOffset(CGVector(dx: cardFrame.midX - windowFrame.minX,
+                                   dy: cardFrame.midY - windowFrame.minY)).tap()
         let viewer = app.webViews["artifact-viewer"].firstMatch
         XCTAssertTrue(viewer.waitForExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["Preview: Change report"].firstMatch.waitForExistence(timeout: 20))
@@ -3498,6 +3555,11 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(app.staticTexts["These notes are shared by sessions in this project."].waitForExistence(timeout: 8))
         let note = app.buttons["session-memory-file-review.md"]
         XCTAssertTrue(note.waitForExistence(timeout: 8))
+        XCTAssertTrue(note.label.contains("Verified") || note.staticTexts["Verified"].exists,
+                      "The indexed note keeps its concise subtitle.")
+        XCTAssertTrue(note.label.contains("Wiki source has changed") || note.staticTexts["Wiki source has changed"].exists,
+                      "The stale source warning remains in the same tappable row.")
+        capture("Session Memory index and aligned metadata")
         note.tap()
         let memoryText = app.descendants(matching: .any).matching(
             NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", "fixture evidence", "fixture evidence")
@@ -3518,6 +3580,18 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerMarkedInputCommitsOnlyFinalText() throws {
+        let app = try openChat("sample", fixture: "00000000-0000-4000-8000-000000000095")
+        let composer = app.textViews["chat-composer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        composer.tap()
+        let committed = NSPredicate(format: "value CONTAINS %@ AND value CONTAINS %@", "你好", "IME PASS")
+        expectation(for: committed, evaluatedWith: composer)
+        waitForExpectations(timeout: 12)
+        XCTAssertTrue(app.buttons["chat-send"].exists, "Committing IME candidates must not send the draft.")
+    }
+
+    @MainActor
     func testSessionMemoryTimelineJumpAndReport() throws {
         let app = try openChat("insights", landscape: UIDevice.current.userInterfaceIdiom == .pad)
         XCTAssertFalse(app.segmentedControls["session-page-picker"].exists,
@@ -3532,7 +3606,9 @@ final class WorkspaceFlowTests: XCTestCase {
         func choose(_ page: String) {
             let title = app.buttons["fixed-chat-title"]
             XCTAssertTrue(title.waitForExistence(timeout: 8))
-            title.tap()
+            XCTAssertTrue(title.isHittable)
+            // Exercise the rendered title, not only its accessibility action.
+            title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             let button = app.buttons[page].firstMatch
             XCTAssertTrue(button.waitForExistence(timeout: 8))
             button.tap()

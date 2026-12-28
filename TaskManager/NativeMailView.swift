@@ -886,7 +886,7 @@ private struct MailSettingsOverview: View {
 
     private func directory(account: MailAccount, rules: [MailRule], split: Bool) -> some View {
         List {
-            Section("Account") {
+            WorkspaceDirectorySection("Account", plainOnCatalyst: split) {
                 if accounts.count > 1 {
                     Picker(selection: Binding(get: { account.id }, set: { id in
                         accountID = id

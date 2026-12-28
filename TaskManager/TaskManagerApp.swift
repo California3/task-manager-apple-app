@@ -141,8 +141,7 @@ private struct AppWindow: View {
     @State private var showingSettings = false
     @State private var selections: [URL: String] = [:]
     @State private var readingAnchors: [URL: [String: String]] = [:]
-    @State private var drafts: [URL: [String: String]] = [:]
-    @State private var draftFiles: [URL: [String: [DraftChatAttachment]]] = [:]
+    @State private var conversationDrafts = ConversationDraftStore()
     @State private var workspaceID = UUID()
 
     @State private var viewportSize: CGSize = .zero
@@ -155,6 +154,8 @@ private struct AppWindow: View {
     @State private var requestedHomeModule: HomeModuleShortcut?
     @State private var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationWebPage: WorkspaceWebPresentation?
+    @State private var workspaceArtifactPage: WorkspaceArtifactPresentation?
+    @State private var artifactDismissal: (() -> Void)?
 
     private var wideViewport: Bool {
         viewportSize.width >= 590 && viewportSize.width > viewportSize.height
@@ -201,6 +202,18 @@ private struct AppWindow: View {
                         .modifier(InternalPluginLinkRouter(api: api, openEntity: { openNotificationEntity($0, api: api) }))
                         .fullScreenCover(item: $notificationWebPage) { page in
                             WorkspaceWebPage(page: page, api: api)
+                        }
+                        .environment(\.openWorkspaceArtifact) { presentation in
+                            guard workspaceArtifactPage == nil else { return }
+                            artifactDismissal = presentation.onDismiss
+                            workspaceArtifactPage = presentation
+                        }
+                        .fullScreenCover(item: $workspaceArtifactPage, onDismiss: {
+                            let finish = artifactDismissal
+                            artifactDismissal = nil
+                            finish?()
+                        }) { page in
+                            WorkspaceArtifactPage(presentation: page) { workspaceArtifactPage = nil }
                         }
                     } else {
                         WorkspaceView(api: nil) { showingSettings = true }
@@ -538,8 +551,7 @@ private struct AppWindow: View {
                 settings: { showingSettings = true },
                 selected: Binding(get: { selections[api.baseURL] }, set: { selections[api.baseURL] = $0 }),
                 readingAnchors: Binding(get: { readingAnchors[api.baseURL] ?? [:] }, set: { readingAnchors[api.baseURL] = $0 }),
-                drafts: Binding(get: { drafts[api.baseURL] ?? [:] }, set: { drafts[api.baseURL] = $0 }),
-                draftFiles: Binding(get: { draftFiles[api.baseURL] ?? [:] }, set: { draftFiles[api.baseURL] = $0 }),
+                draftStore: conversationDrafts,
                 usesGroupedSurface: $chatsUsesGroupedSurface, requestedEntity: $requestedEntity
             )
             .environment(\.chatContextTabVisible, selectedTab == .chats && !showingSettings)

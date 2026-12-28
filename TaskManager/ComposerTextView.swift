@@ -1,4 +1,5 @@
 import Combine
+import Observation
 import SwiftUI
 import UIKit
 
@@ -15,15 +16,64 @@ struct ComposerReplacement {
     let selection: NSRange
 }
 
+/// Separate one session's draft from the root workspace's state graph. Typing
+/// must not rebuild Home, the session roster or other sessions' transcripts.
+@MainActor @Observable final class ConversationDraftState {
+    var text = ""
+    var selection = NSRange(location: 0, length: 0)
+    var attachments: [DraftChatAttachment] = []
+}
+
+@MainActor final class ConversationDraftStore {
+    private var sessions: [URL: [String: ConversationDraftState]] = [:]
+    func entry(server: URL, session: String) -> ConversationDraftState {
+        if let existing = sessions[server]?[session] { return existing }
+        let draft = ConversationDraftState()
+        sessions[server, default: [:]][session] = draft
+        return draft
+    }
+}
+
 final class CompletionTextView: UITextView {
     var handle: ((ComposerKey) -> Void)?
     var offeringChoices = false
     var hardwareSubmit: (() -> Void)?
     private(set) var insertingShortcutLineBreak = false
+    private(set) var handlingMarkedEdit = false
+    var compositionDidChange: (() -> Void)?
+    private var resizePending = false
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        handlingMarkedEdit = true
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+        handlingMarkedEdit = false
+        compositionDidChange?()
+    }
+
+    override func unmarkText() {
+        handlingMarkedEdit = true
+        super.unmarkText()
+        handlingMarkedEdit = false
+        compositionDidChange?()
+    }
+
+    // Multiple text and selection delegate callbacks can arrive in one native
+    // input transaction. Coalesce SwiftUI sizing to a single next-turn pass.
+    func requestComposerResize() {
+        guard !resizePending else { return }
+        resizePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.resizePending = false
+            self.invalidateIntrinsicContentSize()
+        }
+    }
 
     #if DEBUG && targetEnvironment(simulator)
     // XCUITest exposes text but not UITextView's selected UTF-16 range.
     private let inspectSelection = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000006"
+    let inspectIME = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000095"
+    var imeProbeSummary: String?
     private let inspectKeyboard = ProcessInfo.processInfo.environment["TM_UI_KEYBOARD_GEOMETRY"] == "1"
 
     private var keyboardEvents: [String] = []
@@ -72,6 +122,7 @@ final class CompletionTextView: UITextView {
                     + "hostBottom=\(hostBottom) guideHeight=\(guide.height) guideY=\(guide.minY) "
                     + "windowHeight=\(frame.height) events={\(keyboardEvents.joined(separator: "|"))}"
             }
+            if inspectIME, let imeProbeSummary { return "\(text ?? "") [\(imeProbeSummary)]" }
             return inspectSelection ? "\(text ?? "") [\(selectedRange.location),\(selectedRange.length)]" : super.accessibilityValue
         }
         set { super.accessibilityValue = newValue }
@@ -93,7 +144,7 @@ final class CompletionTextView: UITextView {
 
     override var keyCommands: [UIKeyCommand]? {
         // Do not steal Return from a marked-text input method.
-        guard markedTextRange == nil else { return super.keyCommands }
+        guard markedTextRange == nil, !handlingMarkedEdit else { return super.keyCommands }
         var bindings: [(String, UIKeyModifierFlags, Selector)] = []
         if offeringChoices {
             bindings = [
@@ -143,13 +194,13 @@ final class CompletionTextView: UITextView {
     }
 
     @objc private func performHardwareReturn() {
-        guard isFirstResponder, markedTextRange == nil else { return }
+        guard isFirstResponder, markedTextRange == nil, !handlingMarkedEdit else { return }
         if offeringChoices { handle?(.choose) }
         else { hardwareSubmit?() }
     }
 
     @objc private func insertHardwareLineBreak() {
-        guard isFirstResponder, markedTextRange == nil, hardwareSubmit != nil else { return }
+        guard isFirstResponder, markedTextRange == nil, !handlingMarkedEdit, hardwareSubmit != nil else { return }
         // Route through UITextView so selection, undo and delegate updates
         // behave as they do for a normal newline, bypassing slash selection.
         insertingShortcutLineBreak = true
@@ -182,6 +233,10 @@ struct ComposerTextView: UIViewRepresentable {
         if accessibilityID == "chat-composer" { view.startKeyboardEventProbe() }
         #endif
         view.delegate = context.coordinator
+        view.compositionDidChange = { [weak coordinator = context.coordinator, weak view] in
+            guard let view else { return }
+            coordinator?.publishNativeEdit(view, textChanged: true)
+        }
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
@@ -199,7 +254,7 @@ struct ComposerTextView: UIViewRepresentable {
         defer { context.coordinator.syncing = false }
         let coordinator = context.coordinator
         // UIKit owns typing and marked text. Only explicit external edits replace its buffer.
-        if view.markedTextRange == nil {
+        if view.markedTextRange == nil, !view.handlingMarkedEdit {
             if !coordinator.initialized {
                 coordinator.apply(text, selection: selection, to: view)
                 coordinator.initialized = true
@@ -269,25 +324,66 @@ struct ComposerTextView: UIViewRepresentable {
             view.invalidateIntrinsicContentSize()
         }
 
-        func textViewDidChange(_ view: UITextView) {
+        func publishNativeEdit(_ view: UITextView, textChanged: Bool) {
             guard !syncing else { return }
-            owner.composing = view.markedTextRange != nil
-            owner.selection = view.selectedRange
-            owner.text = view.text
-            view.invalidateIntrinsicContentSize()
+            let native = view as? CompletionTextView
+            if textChanged { native?.requestComposerResize() }
+            if view.markedTextRange != nil || native?.handlingMarkedEdit == true {
+                // Leave incomplete IME candidates entirely inside UITextView.
+                // Only the transition into composition affects SwiftUI, so
+                // typing pinyin doesn't rewrite the workspace's draft or caret.
+                if !owner.composing { owner.composing = true }
+                return
+            }
+            if textChanged || owner.composing {
+                let committed = view.text ?? ""
+                if owner.text != committed { owner.text = committed }
+            }
+            let range = view.selectedRange
+            if range.location != NSNotFound, owner.selection != range { owner.selection = range }
+            if owner.composing { owner.composing = false }
+        }
+
+        func textViewDidChange(_ view: UITextView) {
+            publishNativeEdit(view, textChanged: true)
         }
         func textViewDidChangeSelection(_ view: UITextView) {
-            guard !syncing, view.isFirstResponder, view.selectedRange.location != NSNotFound else { return }
-            owner.selection = view.selectedRange
-            owner.composing = view.markedTextRange != nil
+            guard view.isFirstResponder else { return }
+            publishNativeEdit(view, textChanged: false)
         }
         func textViewDidBeginEditing(_ view: UITextView) {
             if !syncing && !owner.focused { owner.focused = true }
+            #if DEBUG && targetEnvironment(simulator)
+            if let native = view as? CompletionTextView, native.inspectIME,
+               native.imeProbeSummary == nil, owner.accessibilityID == "chat-composer" {
+                native.imeProbeSummary = "IME PROBE"
+                DispatchQueue.main.async { [weak self, weak native] in
+                    guard let self, let native, native.isFirstResponder,
+                          self.owner.text.isEmpty, native.text.isEmpty else { return }
+                    var held = true
+                    let before = self.owner.selection
+                    // Exercise UIKit's marked-text API without requiring a
+                    // specific physical keyboard or changing system settings.
+                    for candidate in ["n", "ni", "nih", "nihao", "你好"] {
+                        native.setMarkedText(candidate, selectedRange: NSRange(location: candidate.utf16.count, length: 0))
+                        held = held && native.markedTextRange != nil && self.owner.composing
+                            && self.owner.text.isEmpty && self.owner.selection == before
+                    }
+                    native.unmarkText()
+                    let committed = self.owner.text == "你好" && !self.owner.composing
+                        && native.markedTextRange == nil
+                    native.imeProbeSummary = held && committed ? "IME PASS" : "IME FAIL held=\(held) commit=\(committed)"
+                }
+            }
+            #endif
         }
         func textViewDidEndEditing(_ view: UITextView) {
             guard !syncing else { return }
+            // End editing commits/cancels marked text through UIKit. Persist
+            // that final native buffer before another session takes focus.
+            if view.markedTextRange != nil { view.unmarkText() }
+            publishNativeEdit(view, textChanged: true)
             if owner.focused { owner.focused = false }
-            if owner.composing { owner.composing = false }
         }
         func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
             if owner.choices, text == "\n", view.markedTextRange == nil,

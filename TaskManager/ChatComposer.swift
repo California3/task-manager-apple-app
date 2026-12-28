@@ -94,7 +94,7 @@ struct ChatComposer: View {
 
     private var uploadingAttachment: Bool { uploadURL != nil || selectedPhoto != nil }
 
-    private var hasDraft: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
+    private var hasDraft: Bool { composing || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
     private var sendsToQueue: Bool { queueAvailable && (busy || queueCount > 0) }
     private var canSubmitDraft: Bool {
         hasDraft && !sending && !uploadingAttachment && !composing && (sendsToQueue || !busy)
@@ -221,7 +221,7 @@ struct ChatComposer: View {
                                  replacement: replacement, confirmedSend: confirmedSend, choices: hasChoices,
                                  hardwareSubmit: submitDraftFromKeyboard, handle: handle)
                     .overlay(alignment: .topLeading) {
-                        if draft.isEmpty {
+                        if draft.isEmpty && !composing {
                             Text(placeholder)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -239,7 +239,7 @@ struct ChatComposer: View {
                         .disabled(forkDisabled)
                     Spacer(minLength: 4)
                     if !showsStatusStrip, let jumpToLatest { jumpButton(jumpToLatest) }
-                    if let latestTimeline, !(busy && !draft.isEmpty), runnerRetry == nil {
+                    if let latestTimeline, !(busy && (composing || !draft.isEmpty)), runnerRetry == nil {
                         timelinePreview(latestTimeline)
                     }
                     if let runnerRetry {
@@ -252,7 +252,7 @@ struct ChatComposer: View {
                                 .frame(height: 44)
                         }
                         .accessibilityIdentifier("composer-runner-retry")
-                    } else if busy && !draft.isEmpty {
+                    } else if busy && (composing || !draft.isEmpty) {
                         Text(livePhaseTitle)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
@@ -263,7 +263,7 @@ struct ChatComposer: View {
                     }
                     if busy, hasDraft, let forkBusyDraft {
                         sendControl("Fork as subagent", icon: "person.badge.plus", tint: .accentColor,
-                                    enabled: !sending && !uploadingAttachment, id: "chat-busy-fork", action: forkBusyDraft)
+                                    enabled: !sending && !uploadingAttachment && !composing, id: "chat-busy-fork", action: forkBusyDraft)
                     }
                     if busy && canInterrupt && !hasDraft {
                         sendControl("Stop reply", icon: "stop.fill", tint: .red, enabled: !requestedStop) {

@@ -42,7 +42,12 @@ account holder must authorize automatic signing before using
 - Workspace menu: Command-1 through Command-5 switch Home, Chats, Wiki,
   Tasks and More; Command-comma opens connection settings. Bottom search
   fields receive focus directly on Mac; desktop input uses the existing
-  physical-key handling.
+  physical-key handling. Draft text, selection and staged attachments are
+  isolated per server and session rather than invalidating the root workspace
+  on each edit. Let UITextView own IME marked candidates; publish committed
+  text and final selection only, suspend completions and send while composing,
+  and coalesce repeated size invalidations. Exercise marked text with the
+  synthetic simulator probe in addition to actual Mac typing.
 - Mac Catalyst initially permits one workspace window; independent scenes
   cannot safely share a single embedded Tailscale state directory. Normal
   resize and fullscreen are supported without creating additional nodes.
@@ -57,9 +62,16 @@ account holder must authorize automatic signing before using
   with neutral system-color wash; white reading areas/cards stay solid.
   Reduce Transparency uses the original adaptive colors. Native sidebar
   selected glyphs follow background prominence, not the accent tint.
-- The conversation title/status island is an interactive overlay in the
-  detail pane, aligned with the top native menu. It is not exported as a
-  window toolbar item; transcript scrolling and notices remain independent.
+- Preserve the conversation title/status island in the detail pane, aligned
+  with the group and session-list headers and the trailing glass menu.
+  On Catalyst 134 the system-owned window toolbar intercepted physical
+  pointer clicks on the overlay. Use a public UIKit custom `UIBarButtonItem`
+  in the navigation item's center group, which Catalyst hosts in NSToolbar.
+  Retain the shared SwiftUI capsule and restore the affected navigation item
+  on exit; neither the window toolbar nor other columns are replaced.
+  The original conversation actions and composer Session settings buttons
+  also reach the same destination. Do not treat accessibility activation
+  alone as a successful physical click.
 - App-owned scroll views request UIKit's smaller appearance-aware black or
   white indicators. Native scrolling, dragging and OS visibility policies
   remain unchanged; WebKit and editing views are not restyled.
@@ -88,6 +100,14 @@ account holder must authorize automatic signing before using
   build. Confirm keyboard and mouse interactions, Home, Chats
   transcript/selection/draft/interactive cards, Wiki article and retained
   selection, tasks list/details, More/plugin routing, and window resizing.
+- A Chat titlebar change must preserve the approved three-column geometry
+  and glass appearance in both windowed and fullscreen states: visually
+  compare the centerline of the Groups, session-list, title/status island,
+  and trailing menu; no extra blank band or staggered header. Click the
+  rendered title using the actual mouse/trackpad and verify all five pages
+  (Details, Memory, Timelines, Report, Files), then Back and the original
+  reading anchor. Also switch tabs and verify their toolbar is unchanged.
+  Reject any candidate that trades pointer functionality for layout changes.
 - Native Mac archives are separate from the iOS archive. Verify the
   actual signed app including both binary architectures, runtime loader
   path, sandbox, iCloud and keychain entitlements, and export-compliance

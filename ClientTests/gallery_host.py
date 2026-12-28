@@ -145,6 +145,20 @@ if __name__ == "__main__":
     server.live_executor = False
     server.executor_log_calls = 0
     server.created_rules = []
+    # Keep the inherited MailHandler's read-only fixture state initialized.
+    server.empty_accounts = False
+    server.new_accounts = {}
+    server.new_endpoints = []
+    server.new_bindings = []
+    server.rule_edits = {}
+    server.removed_accounts = set()
+    server.removed_rules = set()
+    server.removed_bindings = set()
+    server.removed_endpoints = set()
+    server.reject_rule_deletion = False
+    server.account = dict(MailHandler.fixture_account)
+    server.endpoint = dict(MailHandler.fixture_endpoint)
+    server.binding = dict(MailHandler.fixture_binding)
     server.fixture_scheme = "http" if "--http" in sys.argv else "https"
     server.extrema = False
     server.imported_sheets = []

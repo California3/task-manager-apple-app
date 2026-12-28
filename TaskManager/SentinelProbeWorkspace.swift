@@ -320,7 +320,7 @@ struct SentinelProbeWorkspace: View {
                 } actions: { Button("Retry") { Task { await load() } } }
                 .listRowBackground(Color.clear)
             } else {
-                Section {
+                WorkspaceDirectorySection(plainOnCatalyst: true) {
                     ForEach(0..<5, id: \.self) { index in
                         VStack(alignment: .leading, spacing: 10) {
                             Capsule().frame(width: CGFloat(108 + (index % 3) * 22), height: 13)

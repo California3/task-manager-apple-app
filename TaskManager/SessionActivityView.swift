@@ -705,7 +705,7 @@ struct MessageForkView: View {
                                              Task { await sendPrompt() }
                                          }, handle: { _ in })
                             .overlay(alignment: .topLeading) {
-                                if prompt.isEmpty {
+                                if prompt.isEmpty && !workerEditorComposing {
                                     Text(worker.queuesFollowUp ? "Queue a message…" : worker.acceptsFollowUp ? "Message this subagent…" : "Draft a redirect…")
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)

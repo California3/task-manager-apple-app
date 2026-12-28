@@ -144,8 +144,7 @@ struct ConversationsView: View {
 
     @Binding var selected: String?
     @Binding var readingAnchors: [String: String]
-    @Binding var drafts: [String: String]
-    @Binding var draftFiles: [String: [DraftChatAttachment]]
+    let draftStore: ConversationDraftStore
     @Binding var usesGroupedSurface: Bool
     @Binding var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationOpenError = false
@@ -176,7 +175,6 @@ struct ConversationsView: View {
     @State private var error: String?
 
     @State private var composerModes: [String: ComposerMode] = [:]
-    @State private var draftSelections: [String: NSRange] = [:]
     @State private var starredOnly = false
     @State private var editor: ConversationEditorMode?
     @State private var updatingStars: Set<String> = []
@@ -896,6 +894,7 @@ struct ConversationsView: View {
                                        description: Text("Unlock this session on the server to view its messages."))
             } else {
                 let sid = conversation.id
+                @Bindable var storedDraft = draftStore.entry(server: api.baseURL, session: sid)
                 TranscriptView(
                     api: api, conversation: conversation, desktopDirectoryTitle: scope.title(groups), duoHingeClosed: duoHingeClosed,
                     duoInnerLayout: duoFullyOpen || usesDuoBookLayout || horizontalDivision != nil,
@@ -906,11 +905,9 @@ struct ConversationsView: View {
                         set: { if $0 == nil, searchDestination?.sessionID == sid { searchDestination = nil } }
                     ),
                     readingAnchor: Binding(get: { readingAnchors[sid] }, set: { readingAnchors[sid] = $0 }),
-                    draft: Binding(get: { drafts[sid] ?? "" }, set: { drafts[sid] = $0 }),
-                    draftSelection: Binding(get: {
-                        draftSelections[sid] ?? NSRange(location: drafts[sid]?.utf16.count ?? 0, length: 0)
-                    }, set: { draftSelections[sid] = $0 }),
-                    draftFiles: Binding(get: { draftFiles[sid] ?? [] }, set: { draftFiles[sid] = $0 }),
+                    draft: $storedDraft.text,
+                    draftSelection: $storedDraft.selection,
+                    draftFiles: $storedDraft.attachments,
                     composerMode: Binding(get: { composerModes[sid] ?? .agent }, set: { composerModes[sid] = $0 }),
                     openFork: { branch in open(branch, select: selected == sid) },
                     reloadConversation: {
@@ -1792,6 +1789,7 @@ private struct SessionDetailToolbarCompression: ViewModifier {
 private struct TranscriptView: View {
     @Environment(\.workspaceUsesSideTabs) private var workspaceUsesSideTabs
     @Environment(\.chatContextTabVisible) private var chatTabVisible
+    @Environment(\.openWorkspaceArtifact) private var openWorkspaceArtifact
     let api: TaskManagerAPI
     let conversation: Conversation
     let desktopDirectoryTitle: String
@@ -1824,6 +1822,9 @@ private struct TranscriptView: View {
     @State private var composerFocused = false
     @State private var panel: ConversationPanel?
     @State private var inlineArtifactReference: ChatArtifactReference.Item?
+    @State private var desktopArtifactOpen = false
+    @State private var pendingDesktopArtifact: ComposerArtifact?
+    @State private var artifactListReturnAnchor: String?
     @State private var pendingInlineArtifactReference: ChatArtifactReference.Item?
     @State private var navigation = TranscriptNavigation()
     @State private var pendingReveal: TranscriptNavigation.Target?
@@ -2684,8 +2685,21 @@ private struct TranscriptView: View {
             }
             .overlay(alignment: .top) {
                 if fetchingOlder && !showsLookup {
-                    ProgressView()
-                        .controlSize(.small)
+                    Group {
+                        if WorkspaceDesktopHost.isMac {
+                            // Catalyst's small indeterminate ProgressView can
+                            // render only the glass surface. An explicit system
+                            // glyph keeps the loading state visible in both
+                            // appearances, with optional native symbol motion.
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(Color(uiColor: .label))
+                                .symbolEffect(.rotate, options: .repeat(.continuous), isActive: !reduceMotion)
+                                .frame(width: 18, height: 18)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
                         .padding(9)
                         .modifier(WorkspaceNoticeSurface(radius: 22, raised: true))
                         .padding(.top, 4)
@@ -2827,7 +2841,7 @@ private struct TranscriptView: View {
                                      mode: $composerMode, toolError: $composerActionError, canChooseMode: canChooseMode,
                                      supportsContextUsage: supportsContextUsage && canLoadAuxiliary && !showsSessionDetails
                                          && !showsWorkspaceFiles && detailPage == .chat && panel == nil
-                                         && inlineArtifactReference == nil,
+                                         && inlineArtifactReference == nil && !desktopArtifactOpen,
                                      showsInlineSessionTools: !usesDuoOuterToolbar, pinCount: pins.ids.count,
                                      workerCount: workerCount, watcherCount: watchers?.count ?? 0, artifactCount: artifacts.count,
                                      queueCount: queue?.count ?? 0, queueAvailable: queue != nil,
@@ -2906,22 +2920,12 @@ private struct TranscriptView: View {
         .navigationTitle(WorkspaceDesktopHost.isCatalyst ? desktopDirectoryTitle : conversation.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .modifier(FixedChatTitle())
-        .overlay(alignment: .top) {
-            #if targetEnvironment(macCatalyst)
-            // A Catalyst principal toolbar item is exported to the one
-            // native window titlebar rather than staying in this detail pane.
-            // Keep the actual interactive title capsule in the transcript.
-            // The content viewport already extends under the native toolbar.
-            // Align the island to that same upper edge, not the viewport's
-            // inset safe-area origin. Only the button participates in hits.
-            sessionTitleControl
-                .padding(.top, 8)
-                .padding(.horizontal, 54)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                .ignoresSafeArea(.container, edges: .top)
-            #endif
-        }
-        .onChange(of: panel == nil && inlineArtifactReference == nil && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
+        #if targetEnvironment(macCatalyst)
+        .background(CatalystSessionTitleToolbarHost(active: chatTabVisible && !showsSessionDetails,
+            content: sessionTitleControl)
+            .allowsHitTesting(false).accessibilityHidden(true))
+        #endif
+        .onChange(of: panel == nil && inlineArtifactReference == nil && !desktopArtifactOpen && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
                   && messageFork == nil && selectionMessage == nil && history.loaded
                   && visibleCompletionRow != nil && visibleCompletionRow == completionRow
                   && navigation.target == nil && !restoringSceneReadingPosition && scenePhase == .active,
@@ -3036,9 +3040,15 @@ private struct TranscriptView: View {
             do { try await Task.sleep(for: .milliseconds(330)) } catch { return }
             guard pendingInlineArtifactReference == artifact else { return }
             pendingInlineArtifactReference = nil
-            inlineArtifactReference = artifact
+            presentInlineArtifact(artifact)
         }
         .sheet(item: $panel, onDismiss: {
+            if let artifact = pendingDesktopArtifact, let openWorkspaceArtifact {
+                pendingDesktopArtifact = nil
+                presentDesktopArtifact(id: artifact.id, title: artifact.title ?? artifact.id,
+                                       dismissIdentifier: "artifact-preview-done", returnToList: true,
+                                       via: openWorkspaceArtifact)
+            }
             if let route = pendingWorkerRoute {
                 pendingWorkerRoute = nil
                 messageFork = route
@@ -3081,7 +3091,13 @@ private struct TranscriptView: View {
             case .artifacts:
                 ArtifactsListView(api: api, sessionID: conversation.id, artifacts: artifacts,
                                   refresh: { await refreshComposerCapsules() },
-                                  dismiss: { panel = nil })
+                                  dismiss: { panel = nil; artifactListReturnAnchor = nil },
+                                  openPreview: WorkspaceDesktopHost.isMac && openWorkspaceArtifact != nil ? { artifact in
+                                      pendingDesktopArtifact = artifact
+                                      artifactListReturnAnchor = artifact.id
+                                      panel = nil
+                                  } : nil,
+                                  returnAnchor: artifactListReturnAnchor)
             case .queue:
                 composerPanel("Queued messages") {
                     let messages = queue?.queue ?? []
@@ -3828,6 +3844,10 @@ private struct TranscriptView: View {
 
     private func conversationActions(hasSessionToolStrip: Bool) -> some View {
         Menu {
+            #if targetEnvironment(macCatalyst)
+            Button("Session details", systemImage: "info.circle", action: openSessionSettings)
+                .accessibilityIdentifier("chat-session-details-action")
+            #endif
             Button("Reload messages", systemImage: "arrow.clockwise") {
                 // Discard the same transient state as leaving/re-entering
                 // the session, but do not navigate away or erase its draft.
@@ -3875,7 +3895,29 @@ private struct TranscriptView: View {
         let focused = composerFocused
         dismissComposerKeyboard()
         if focused { pendingInlineArtifactReference = artifact }
-        else { inlineArtifactReference = artifact }
+        else { presentInlineArtifact(artifact) }
+    }
+
+    private func presentInlineArtifact(_ artifact: ChatArtifactReference.Item) {
+        if WorkspaceDesktopHost.isMac, let openWorkspaceArtifact {
+            presentDesktopArtifact(id: artifact.id, title: artifact.label,
+                                   dismissIdentifier: "artifact-reference-done", returnToList: false,
+                                   via: openWorkspaceArtifact)
+        } else { inlineArtifactReference = artifact }
+    }
+
+    private func presentDesktopArtifact(id: String, title: String, dismissIdentifier: String,
+                                        returnToList: Bool,
+                                        via present: (WorkspaceArtifactPresentation) -> Void) {
+        guard !desktopArtifactOpen else { return }
+        desktopArtifactOpen = true
+        composerFocused = false
+        present(WorkspaceArtifactPresentation(api: api, sessionID: conversation.id,
+            artifactID: id, title: title, dismissIdentifier: dismissIdentifier,
+            onDismiss: {
+                desktopArtifactOpen = false
+                if returnToList { panel = .artifacts }
+            }))
     }
 
     private func showConversationPanel(_ destination: ConversationPanel) {

@@ -70,16 +70,26 @@ struct SessionInsightView: View {
                     Text(verbatim: file.filename == "MEMORY.md" ? "Memory index" : file.label)
                         .font(.subheadline.weight(.semibold))
                     if file.filename != "MEMORY.md", let note = file.note, !note.isEmpty {
-                        ChatMarkdown(source: note).equatable().foregroundStyle(.secondary)
+                        // A list subtitle is metadata rather than a full Markdown
+                        // article: keep it at the same leading edge as the title.
+                        // Inline emphasis remains available in a compact Text.
+                        let summary = (try? AttributedString(markdown: note,
+                            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+                            ?? AttributedString(note)
+                        Text(summary)
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if file.wikiSource?.stale == true {
-                        Label("Wiki source has changed", systemImage: "exclamationmark.arrow.trianglehead.clockwise.rotate.90")
+                        Text("Wiki source has changed")
                             .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.tertiary)
             }
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
