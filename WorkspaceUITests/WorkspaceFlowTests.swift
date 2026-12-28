@@ -4784,6 +4784,32 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNativeChatRenameWhileWorkingUpdatesRowAndTitle() throws {
+        let app = try openChat("working", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000363")
+        let row = app.buttons["chat-session-working"].firstMatch
+        if !row.isHittable { goBack(in: app, destination: "All Chats") }
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        let action = app.buttons["chat-session-action-rename"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
+        action.tap()
+        let editor = app.navigationBars["Rename chat"].firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        let field = app.textFields["chat-rename-name"]
+        XCTAssertEqual(field.value as? String, "Working")
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: "Working".count) + "Working renamed")
+        XCTAssertEqual(field.value as? String, "Working renamed")
+        app.buttons["chat-rename-save"].tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 8))
+        waitUntil("The server-confirmed title is visible in the row.") { row.label.contains("Working renamed") }
+        if !app.buttons["fixed-chat-title"].exists { row.tap() }
+        let title = app.buttons["fixed-chat-title"]
+        waitUntil("The same conversation uses the server-confirmed title.") { title.label == "Working renamed" }
+    }
+
+    @MainActor
     func testNativeChatGroupRenameKeepsItsSessions() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires the loopback Chat group fixture.")

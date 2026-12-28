@@ -372,6 +372,7 @@ struct TaskManagerAPI {
     typealias ResourceResult = (status: Int, data: Data, headers: [String: String])
     private var resourceRouter: ((ResourceCall) async throws -> ResourceResult)? = nil
     private var routeMode: (() async -> String)? = nil
+    private var routePresentationMode: (() async -> String)? = nil
     private var bridgeMetricsProvider: (() async -> BridgeClientMetrics)? = nil
     private var bridgeCacheClearer: (() async -> Void)? = nil
     private(set) var bridgeCacheID: UUID? = nil
@@ -384,6 +385,7 @@ struct TaskManagerAPI {
     /// request construction, normal authentication or direct API calls.
     func withResourceRouter(_ router: @escaping (ResourceCall) async throws -> ResourceResult,
                             mode: @escaping () async -> String,
+                            presentationMode: (() async -> String)? = nil,
                             download: ((DownloadCall) async throws -> Void)? = nil,
                             probeNormalRoute: (() async -> Bool)? = nil,
                             deferred: Bool = false,
@@ -394,6 +396,7 @@ struct TaskManagerAPI {
         var copy = self
         copy.resourceRouter = router
         copy.routeMode = mode
+        copy.routePresentationMode = presentationMode
         copy.bridgeCacheID = cacheID
         copy.bridgeMetricsProvider = bridgeMetrics
         copy.bridgeCacheClearer = clearBridgeCache
@@ -412,6 +415,11 @@ struct TaskManagerAPI {
 
     var hasResourceRouter: Bool { resourceRouter != nil }
     func currentRouteMode() async -> String { await routeMode?() ?? "connected" }
+    /// Passive UI hint only; never use to authorize a request or mutation.
+    func presentationRouteMode() async -> String {
+        if let routePresentationMode { return await routePresentationMode() }
+        return await currentRouteMode()
+    }
     func bridgeMetrics() async -> BridgeClientMetrics? { await bridgeMetricsProvider?() }
     func clearLocalBridgeCache() async { await bridgeCacheClearer?() }
     /// Explicit Retry uses the same authenticated configured path as the
@@ -432,6 +440,7 @@ struct TaskManagerAPI {
         var result = resolved
         result.resourceRouter = resourceRouter
         result.routeMode = routeMode
+        result.routePresentationMode = routePresentationMode
         result.bridgeCacheID = bridgeCacheID
         result.bridgeMetricsProvider = bridgeMetricsProvider
         result.bridgeCacheClearer = bridgeCacheClearer
@@ -1718,7 +1727,10 @@ struct TaskManagerAPI {
     }
 
     func rename(_ sid: String, to title: String) async throws -> Conversation {
-        try await request(["api", "claudes", sid], method: "PATCH", body: JSONEncoder().encode(["title": title]))
+        let updated: Conversation = try await request(["api", "claudes", sid], method: "PATCH",
+                                                       body: JSONEncoder().encode(["title": title]))
+        guard updated.id == sid, updated.title == title else { throw Failure.invalidResponse }
+        return updated
     }
 
     func setStarred(_ starred: Bool, for sid: String) async throws -> Bool {
@@ -2180,7 +2192,7 @@ struct TaskManagerAPI {
     ) async throws -> ResourceResult {
         let call = ResourceCall(segments: segments, query: query, method: method, body: body,
                                 contentType: contentType, headers: headers, rawText: rawText,
-                                timeout: timeout, includeToken: includeToken)
+                                timeout: timeout, includeToken: includeToken, bridgePresentationOnly: bridgePresentationOnly)
         if let resourceRouter { return try await resourceRouter(call) }
         return try await directResourceResponse(call)
     }

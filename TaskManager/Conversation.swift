@@ -1,6 +1,6 @@
 import Foundation
 
-struct Conversation: Decodable, Identifiable {
+struct Conversation: Decodable, Identifiable, Equatable {
     let id: String
     let title: String
     let runner: String?
@@ -136,7 +136,7 @@ enum ComposerMode: String, CaseIterable, Identifiable {
 }
 
 struct ComposerWatchers: Decodable {
-    struct Background: Decodable, Identifiable {
+    struct Background: Decodable, Identifiable, Equatable {
         let id: String
         let name: String?
         let status: String?

@@ -53,6 +53,7 @@ enum BridgeMobileConnection {
             }, cacheCredential: snapshotCredential)
         return direct.withResourceRouter({ call in try await coordinator.perform(call) },
                                          mode: { await coordinator.currentMode() },
+                presentationMode: { await coordinator.presentationMode() },
                                          download: { call in try await coordinator.download(call) },
                                          probeNormalRoute: { await coordinator.checkNormalRoute() }, cacheID: coordinator.cacheID,
                                          bridgeMetrics: { await coordinator.diagnostics() },
@@ -94,7 +95,8 @@ enum BridgeMobileConnection {
                 }, cacheCredential: snapshotCredential)
             let placeholder = TaskManagerAPI(baseURL: baseURL, token: "")
             return placeholder.withResourceRouter({ try await coordinator.perform($0) },
-                mode: { await coordinator.currentMode() }, download: { try await coordinator.download($0) },
+                mode: { await coordinator.currentMode() },
+                presentationMode: { await coordinator.presentationMode() }, download: { try await coordinator.download($0) },
                 probeNormalRoute: { await coordinator.checkNormalRoute() }, deferred: true,
                 resolveNormalRoute: { await coordinator.resolvedNormalClient() }, cacheID: coordinator.cacheID,
                 bridgeMetrics: { await coordinator.diagnostics() },

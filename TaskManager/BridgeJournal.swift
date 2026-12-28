@@ -7,6 +7,9 @@ struct BridgeTicket: Codable, Equatable, Identifiable, Sendable {
     let route: BridgeRouteIdentity
     let bridgeID: UUID
     let operation: BridgeOperation
+    // Optional for ledgers written by older builds; unknown native mutation
+    // kinds remain conservatively fenced. Never store the mutation payload.
+    let nativeResource: BridgeMutationResource?
     let sessionID: String?
     let created: Date
     let expires: Date
@@ -16,6 +19,7 @@ struct BridgeTicket: Codable, Equatable, Identifiable, Sendable {
         route = request.route
         bridgeID = request.bridgeID
         operation = request.operation
+        nativeResource = request.payload.nativeMutation?.resource
         sessionID = request.payload.sessionID ?? request.payload.nativeMutation?.fenceID
         created = request.created
         expires = request.expires
@@ -23,6 +27,7 @@ struct BridgeTicket: Codable, Equatable, Identifiable, Sendable {
 
     var isValid: Bool {
         route.valid && expires > created && expires.timeIntervalSince(created) <= 3600 &&
+            (nativeResource == nil || operation == .nativeMutation) &&
             (sessionID?.utf8.count ?? 0) <= 512
     }
 }
@@ -43,7 +48,7 @@ enum BridgeJournalError: LocalizedError {
     case unresolved(UUID), invalidTransition, unavailable
     var errorDescription: String? {
         switch self {
-        case .unresolved: "A previous Bridge operation in this session needs reconciliation before sending again."
+        case .unresolved: "A previous Bridge operation in this session needs reconciliation. Check its outcome in Server Settings > iCloud Bridge before trying again."
         case .invalidTransition: "The Bridge operation has already been submitted."
         case .unavailable: "The local Bridge request ledger is unavailable. No request was sent."
         }
@@ -115,6 +120,31 @@ actor BridgeJournal {
         let all = try load()
         if let item = all.first(where: {
             $0.ticket.route.serverID == serverID && $0.ticket.sessionID == sessionID && $0.phase.unresolved
+        }) { throw BridgeJournalError.unresolved(item.id) }
+    }
+
+    /// Absolute title/star and source-guarded group setters on a verified normal connection do not
+    /// repeat an earlier message/queue/permission mutation. Keep same-field
+    /// and legacy unknown native writes fenced, and never loosen reserve().
+    func assertNoUnresolvedDirectMetadataMutation(serverID: UUID, sessionID: String?,
+                                                   resource: BridgeMutationResource) throws {
+        guard sessionID != nil, resource.isIndependentSessionMetadata
+        else { throw BridgeJournalError.invalidTransition }
+        let all = try load()
+        if let item = all.first(where: {
+            guard $0.ticket.route.serverID == serverID, $0.ticket.sessionID == sessionID,
+                  $0.phase.unresolved else { return false }
+            if $0.ticket.operation == .sendMessage { return false }
+            guard $0.ticket.operation == .nativeMutation,
+                  let previous = $0.ticket.nativeResource else { return true }
+            switch previous {
+            case .enqueue, .popQueue, .clearQueue, .interactionAnswer:
+                return false
+            case .renameSession, .starSession, .moveGroup:
+                return previous == resource
+            default:
+                return true
+            }
         }) { throw BridgeJournalError.unresolved(item.id) }
     }
 

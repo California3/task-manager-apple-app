@@ -471,7 +471,7 @@ struct ConversationsView: View {
         .modifier(BridgeCacheModeMonitor(api: api, cached: $bridgeCached))
         .onReceive(NotificationCenter.default.publisher(for: .bridgeReadCacheUpdated)) { event in
             guard api.matchesBridgeCacheUpdate(event, resources: ["sessions", "groups"]) else { return }
-            Task { await reload() }
+            Task { await reload(invalidatePreviews: false) }
         }
         .onChange(of: unreadCompletions) { _, _ in saveRememberedCompletions() }
         .task(id: scenePhase) {
@@ -1117,6 +1117,7 @@ struct ConversationsView: View {
                 Button("Session Note", systemImage: "note.text") { rowPanel = .notebook(session) }
                     .accessibilityIdentifier("chat-session-action-note")
                 Button("Rename", systemImage: "pencil") { editor = .rename(session) }
+                    .accessibilityIdentifier("chat-session-action-rename")
                 Divider()
                 if session.running == true {
                     Button("Stop session", systemImage: "power", role: .destructive) {
@@ -1243,7 +1244,7 @@ struct ConversationsView: View {
         guard session.locked != true, previews[session.id]?.version != version else { return }
         // A Bridge has high per-request latency. Do not create a CloudKit
         // job for each visible list row; explicit history preview still works.
-        if api.hasResourceRouter, await api.currentRouteMode() != "connected" { return }
+        if api.hasResourceRouter, await api.presentationRouteMode() != "connected" { return }
         do {
             try await Task.sleep(for: .milliseconds(120))
             while loadingPreviews.count >= 4 || loadingPreviews.contains(session.id) {
@@ -1438,43 +1439,49 @@ struct ConversationsView: View {
         let previous = Dictionary(sessions.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let now = Date()
         let liveIDs = Set(next.filter { $0.running != false && $0.locked != true }.map(\.id))
-        confirmedAwaitingSessions.formIntersection(liveIDs)
-        awaitingFromHistory.formIntersection(liveIDs)
+        let confirmed = confirmedAwaitingSessions.intersection(liveIDs)
+        let historyAwaiting = awaitingFromHistory.intersection(liveIDs)
+        if confirmedAwaitingSessions != confirmed { confirmedAwaitingSessions = confirmed }
+        if awaitingFromHistory != historyAwaiting { awaitingFromHistory = historyAwaiting }
         let existing = Set(next.map(\.id))
-        unreadCompletions = unreadCompletions.filter { existing.contains($0.key) && now.timeIntervalSince($0.value) < Self.completionLifetime }
+        var completions = unreadCompletions.filter { existing.contains($0.key) && now.timeIntervalSince($0.value) < Self.completionLifetime }
         for current in next {
             if current.replying == true || current.running != true {
-                unreadCompletions.removeValue(forKey: current.id)
+                completions.removeValue(forKey: current.id)
             } else if let old = previous[current.id],
                       (old.replying == true || old.hasBackgroundWork),
                       !current.hasBackgroundWork, current.awaitingUserQuestion != true,
                       !isAwaitingOnRoster(current.id),
                       transcriptAtEnd != current.id {
-                unreadCompletions[current.id] = now
+                completions[current.id] = now
             }
         }
-        sessions = next
-        if let atEnd = transcriptAtEnd { unreadCompletions.removeValue(forKey: atEnd) }
+        if sessions != next { sessions = next }
+        if let atEnd = transcriptAtEnd { completions.removeValue(forKey: atEnd) }
+        if unreadCompletions != completions { unreadCompletions = completions }
     }
 
-    @MainActor private func reload() async {
+    @MainActor private func reload(invalidatePreviews: Bool = true) async {
         let revision = UUID()
         rosterPollID = revision
-        listRevision = revision
+        if invalidatePreviews { listRevision = UUID() }
+        let previewRevision = listRevision
         do {
             async let groupRequest = try? api.groups()
             let result = try await api.conversations()
             try Task.checkCancellation()
-            guard listRevision == revision else { return }
+            guard rosterPollID == revision, listRevision == previewRevision else { return }
             applyRoster(result)
             loading = false
             let visibleIDs = Set(result.filter { $0.locked != true }.map(\.id))
-            previews = previews.filter { visibleIDs.contains($0.key) }
+            if previews.keys.contains(where: { !visibleIDs.contains($0) }) {
+                previews = previews.filter { visibleIDs.contains($0.key) }
+            }
             let updatedGroups = await groupRequest
             try Task.checkCancellation()
-            guard listRevision == revision else { return }
+            guard rosterPollID == revision, listRevision == previewRevision else { return }
             if let updatedGroups {
-                groups = updatedGroups
+                if groups != updatedGroups { groups = updatedGroups }
                 // Group metadata can briefly be absent on a partial/cache
                 // refresh. Never dismiss an open conversation as a side effect.
                 if selected == nil, let id = scope.groupId, !groups.contains(where: { $0.id == id }) {
@@ -1484,7 +1491,7 @@ struct ConversationsView: View {
             }
             error = nil
         } catch {
-            if !Task.isCancelled && listRevision == revision { self.error = error.localizedDescription }
+            if !Task.isCancelled && rosterPollID == revision && listRevision == previewRevision { self.error = error.localizedDescription }
         }
         loading = false
     }
@@ -1846,6 +1853,9 @@ private struct SessionDetailToolbarCompression: ViewModifier {
 }
 
 private struct TranscriptView: View {
+    @Environment(\.colorScheme) private var titleColorScheme
+    @Environment(\.dynamicTypeSize) private var titleDynamicType
+    @Environment(\.accessibilityReduceTransparency) private var titleReduceTransparency
     @Environment(\.workspaceUsesSideTabs) private var workspaceUsesSideTabs
     @Environment(\.chatContextTabVisible) private var chatTabVisible
     @Environment(\.openWorkspaceArtifact) private var openWorkspaceArtifact
@@ -2981,7 +2991,9 @@ private struct TranscriptView: View {
         .modifier(FixedChatTitle())
         #if targetEnvironment(macCatalyst)
         .background(CatalystSessionTitleToolbarHost(active: chatTabVisible && !showsSessionDetails,
-            content: sessionTitleControl)
+            presentation: CatalystSessionTitlePresentation(sessionID: conversation.id, title: conversation.displayTitle,
+                phase: chatPhase, paused: paused, colorScheme: titleColorScheme, dynamicTypeSize: titleDynamicType,
+                reduceTransparency: titleReduceTransparency), content: sessionTitleControl)
             .allowsHitTesting(false).accessibilityHidden(true))
         #endif
         .onChange(of: panel == nil && inlineArtifactReference == nil && !desktopArtifactOpen && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
@@ -3888,7 +3900,7 @@ private struct TranscriptView: View {
         guard !showsWorkspaceFiles, !deferredWorkspaceFiles else { return }
         let keyboardWasOpen = composerFocused
         dismissComposerKeyboard()
-        if keyboardWasOpen { deferredWorkspaceFiles = true }
+        if keyboardWasOpen && !WorkspaceDesktopHost.isMac { deferredWorkspaceFiles = true }
         else { showsWorkspaceFiles = true }
     }
 
@@ -3957,7 +3969,7 @@ private struct TranscriptView: View {
     private func openInlineArtifact(_ artifact: ChatArtifactReference.Item) {
         let focused = composerFocused
         dismissComposerKeyboard()
-        if focused { pendingInlineArtifactReference = artifact }
+        if focused && !WorkspaceDesktopHost.isMac { pendingInlineArtifactReference = artifact }
         else { presentInlineArtifact(artifact) }
     }
 
@@ -3985,6 +3997,12 @@ private struct TranscriptView: View {
 
     private func showConversationPanel(_ destination: ConversationPanel) {
         if destination == .queue { queueError = nil }
+        if WorkspaceDesktopHost.isMac {
+            composerFocused = false
+            deferredPanel = nil
+            panel = destination
+            return
+        }
         if composerFocused {
             // On Duo the vertical toolbar reflows while the keyboard retracts.
             // Present the sheet after that transition instead of competing with it.

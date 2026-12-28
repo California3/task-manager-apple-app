@@ -45,9 +45,11 @@ account holder must authorize automatic signing before using
   physical-key handling. Draft text, selection and staged attachments are
   isolated per server and session rather than invalidating the root workspace
   on each edit. Let UITextView own IME marked candidates; publish committed
-  text and final selection only, suspend completions and send while composing,
-  and coalesce repeated size invalidations. Exercise marked text with the
-  synthetic simulator probe in addition to actual Mac typing.
+  text and final selection only, suspend completions and keyboard submission
+  while composing, and coalesce repeated size invalidations. Explicitly
+  clicking Send, Queue or Fork commits the native candidate before dispatch;
+  never treat Return used to select a candidate as a send. Exercise marked
+  text with the synthetic simulator probe in addition to actual Mac typing.
 - Mac Catalyst initially permits one workspace window; independent scenes
   cannot safely share a single embedded Tailscale state directory. Normal
   resize and fullscreen are supported without creating additional nodes.
@@ -94,6 +96,30 @@ account holder must authorize automatic signing before using
 
 ## QA and release gate
 
+Run functional parity checks independently of visual checks, on the same
+source revision and synthetic data. Shared HTTP code is not proof that a
+native Mac control invokes it, or that local connection state is identical.
+
+- Chats: use the rendered Mac context menu and editor to rename, star,
+  move/unassign groups and create a session; verify the actual server
+  receipt and refreshed row/title. Recheck selection and search, including
+  a result in an older message. Exercise actual title and five detail
+  pages, permission/plan/question cards, regular and marked-IME
+  Send/Queue/Fork, worker handoff, stop/retry, attachment and artifact
+  navigation; compare corresponding iPhone/iPad entry points.
+- Connection state: run the Bridge journal/routing tests with a pending
+  send and a recovered authenticated direct connection. Independent title,
+  star and source-guarded group setters must not be blocked by that send.
+  Pending same-field/legacy unknown mutations remain fenced; never retry
+  a message or interaction after an ambiguous receipt. Reconcile receipts
+  on their original route identity even after a profile route change.
+- For the other tabs, check native Home exact links, Wiki Tools and Pages,
+  Tasks/To-dos actions and log/history, More native module/Plugin routes,
+  Notebook editing/search, and the platform-specific native toolbar
+  menus/keyboard shortcuts. Distinguish actual Mac UI verification from
+  shared-code tests, build success, and simulator-only results. Block
+  release on reproducible regressions; do not weaken test assertions.
+
 - Run `scripts/check-client.sh` and iPhone portrait/iPad landscape
   regression with the pinned simulator dependency.
 - Run `scripts/check-catalyst-tailnet.sh <pinned-libtailscale-checkout>`
@@ -127,3 +153,31 @@ account holder must authorize automatic signing before using
   new Mac archive. Verify supported data continuity and authenticated
   iCloud / Bridge / Tailscale behavior before rollout. No public App Store
   release or external distribution is implied by local testing.
+
+### Catalyst performance regression gate
+
+On Build 136 a short symbolicated CPU sample of the installed Mac app exposed
+repeated routing identity/Keychain work, roster decoding and SwiftUI layout
+work. The source audit also identified title-toolbar rehosting on unrelated
+updates and repeated full-window scrollbar styling passes. The fixes keep
+the existing layout and glass treatment; they do not disable scroll
+animation, reduce transcript history, or relax transport authorization.
+
+- Gate the Catalyst native title configuration on a small presentation key;
+  preserve the title's accessibility action and the native toolbar slot.
+- Style scroll indicators on window/appearance/tab changes, not every view
+  update. Apply the initial Groups preference once.
+- Use a passive, last-reconciled route hint for display only. Authoritative
+  health recovery, identity checking, actual requests and writes remain
+  separate. Forward the display-only request bit explicitly, with live
+  controls never consuming the presentation feed.
+- Avoid unchanged roster assignments and cache-triggered preview
+  invalidation; preserve explicit refresh and per-session update tracking.
+- Present Mac panels without waiting for the mobile keyboard reflow. Keep
+  mobile keyboard timing unchanged.
+
+Before release, run the shared client suite and device-specific interactive
+regressions. Confirm Mac title/Details hit targets, long history scrolling,
+interactive cards, queued/forked messages and native mutations using a
+synthetic server. Distinguish a successfully built app, a passing synthetic
+test, and a measured production performance improvement.

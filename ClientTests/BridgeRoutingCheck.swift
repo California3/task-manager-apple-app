@@ -53,6 +53,8 @@ private actor FakeBridge: BridgeClientTransport {
     private(set) var reads = 0
     private(set) var writes = 0
     private var pending = false
+    private var receiptOnReconciliation = false
+    func releaseReceiptOnReconciliation() { receiptOnReconciliation = true }
     private var readBody = Data(#"{"sessions":[]}"#.utf8)
     private var readDelay: TimeInterval = 0
     private var readAsset = false
@@ -124,7 +126,15 @@ private actor FakeBridge: BridgeClientTransport {
         if let onResult { await onResult() }
         return reply
     }
-    func reconcile(_ ticket: BridgeTicket) async throws -> BridgeReplyEnvelope? { nil }
+    func reconcile(_ ticket: BridgeTicket) async throws -> BridgeReplyEnvelope? {
+        guard receiptOnReconciliation else { return nil }
+        let reply = BridgeReplyEnvelope(requestID: ticket.id, route: ticket.route, bridgeID: ticket.bridgeID,
+                                        state: .succeeded, httpStatus: 200,
+                                        response: Data(#"{"ok":true}"#.utf8), completed: Date())
+        try await journal.recordReceipt(id: ticket.id, state: reply.state,
+                                        httpStatus: reply.httpStatus, completed: reply.completed)
+        return reply
+    }
     func acknowledge(_ handle: BridgePendingHandle) async throws {}
     func downloadAsset(_ handle: BridgePendingHandle, receipt: BridgeAttachmentReceipt, destination: URL) async throws {
         guard handle.request.operation == .downloadFile || (handle.request.operation == .nativeRead && readAsset), receipt.bytes == 7 else { throw BridgeClientIssue.invalidResponse }
@@ -141,8 +151,42 @@ private actor FakeBridge: BridgeClientTransport {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [RouteFixture.self]
         let client = TaskManagerAPI(baseURL: url, token: "fixture", transport: URLSession(configuration: configuration))
+        // Public request construction must preserve the display-only bit.
+        // Default calls remain live, and a status hint never calls the auth mode provider.
+        let presentationClient = client.withResourceRouter({ call in
+            (200, Data([call.bridgePresentationOnly ? 1 : 0]), [:])
+        }, mode: { "connected" }, presentationMode: { "cached" })
+        let presentation = try await presentationClient.resourceResponse(["api", "claudes", "fixture"],
+            query: [], method: "GET", body: nil, contentType: nil, headers: [:],
+            rawText: false, bridgePresentationOnly: true)
+        let control = try await presentationClient.resourceResponse(["api", "claudes", "fixture"],
+            query: [], method: "GET", body: nil, contentType: nil, headers: [:], rawText: false)
+        let hint = await presentationClient.presentationRouteMode()
+        let live = await presentationClient.currentRouteMode()
+        precondition(presentation.data == Data([1]) && control.data == Data([0]))
+        precondition(hint == "cached" && live == "connected")
+        print("PASS resource construction distinguishes presentation and live authorization")
         let identity = String(repeating: "a", count: 64)
         let route = BridgeRouteIdentity(serverID: UUID(), credentialScope: identity)
+        // Repeated passive status updates must not touch identity/Keychain
+        // providers, but the authoritative poll must still revalidate both.
+        var identityChecks = 0
+        var fallbackChecks = 0
+        let hintJournal = BridgeJournal(file: temporary.appendingPathComponent("passive-hint"))
+        let hintCoordinator = BridgeRouteCoordinator(route: route, direct: client,
+            cloud: FakeBridge(journal: hintJournal), journal: hintJournal,
+            identity: identity, identityCheck: { identityChecks += 1; return identity },
+            fallbackCheck: { fallbackChecks += 1; return true })
+        _ = await hintCoordinator.currentMode()
+        let initialIdentityChecks = identityChecks
+        let initialFallbackChecks = fallbackChecks
+        precondition(initialIdentityChecks > 0 && initialFallbackChecks > 0)
+        for _ in 0..<200 { _ = await hintCoordinator.presentationMode() }
+        precondition(identityChecks == initialIdentityChecks && fallbackChecks == initialFallbackChecks,
+            "Passive presentation must not revalidate credentials.")
+        _ = await hintCoordinator.currentMode()
+        precondition(identityChecks > initialIdentityChecks && fallbackChecks > initialFallbackChecks)
+        print("PASS 200 passive route status reads invoke zero identity or fallback providers")
         let read = TaskManagerAPI.ResourceCall(segments: ["api","claudes"], query: [], method: "GET",
                    body: nil, contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
         let send = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","sdk","message"], query: [], method: nil,
@@ -411,6 +455,76 @@ private actor FakeBridge: BridgeClientTransport {
         catch BridgeJournalError.unresolved { }
         let pendingCount = await f.1.count()
         precondition(pendingCount == 1 && RouteFixture.countWrites() == 0)
+        let renameCall = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid"], query: [], method: "PATCH",
+                   body: Data(#"{"title":"updated"}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        let starCall = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","star"], query: [], method: "PATCH",
+                   body: Data(#"{"starred":true}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        // The same Mac ledger still has a pending send. No fallback
+        // submission is allowed while offline; a healthy direct route can
+        // rename/star independently and must leave that send fenced.
+        RouteFixture.reset(.offline)
+        do { _ = try await f.0.perform(renameCall); preconditionFailure("metadata write fell back while send pending") }
+        catch { }
+        let noFallback = await f.1.count()
+        precondition(noFallback == 1 && RouteFixture.countWrites() == 0)
+        RouteFixture.reset(.connected)
+        let renameResponse = try await f.0.perform(renameCall)
+        let starResponse = try await f.0.perform(starCall)
+        let moveCall = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","group"], query: [], method: "PATCH",
+                   body: Data(#"{"group_id":"group2","expected_group_id":null}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        let moveResponse = try await f.0.perform(moveCall)
+        precondition(renameResponse.status == 200 && starResponse.status == 200 && moveResponse.status == 200 &&
+                     RouteFixture.countWrites() == 3)
+        let unguardedMove = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","group"], query: [], method: "PATCH",
+                   body: Data(#"{"group_id":"group2"}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        do { _ = try await f.0.perform(unguardedMove); preconditionFailure("unguarded move bypassed the fence") }
+        catch BridgeJournalError.unresolved { }
+        do { _ = try await f.0.perform(send); preconditionFailure("metadata change released pending send") }
+        catch BridgeJournalError.unresolved { }
+        let afterMetadata = await f.1.count()
+        precondition(afterMetadata == 1 && RouteFixture.countWrites() == 3)
+        // A previous title operation can still arrive later; block a second
+        // rename, including across credential/bridge route changes.
+        f = fixture("pendingTitle")
+        RouteFixture.reset(.offline)
+        await f.1.holdPending()
+        do { _ = try await f.0.perform(renameCall); preconditionFailure("pending title accepted") }
+        catch BridgeClientIssue.resultPending { }
+        RouteFixture.reset(.connected)
+        do { _ = try await f.0.perform(renameCall); preconditionFailure("duplicate metadata setter bypassed fence") }
+        catch BridgeJournalError.unresolved { }
+        precondition(RouteFixture.countWrites() == 0)
+        let titleStar = try await f.0.perform(starCall)
+        precondition(titleStar.status == 200 && RouteFixture.countWrites() == 1)
+
+        // A new normal route must query the original ticket's authenticated
+        // receipt rather than ignore it because the credential scope changed.
+        f = fixture("previousRoute")
+        let oldRoute = BridgeRouteIdentity(serverID: route.serverID, credentialScope: String(repeating: "b", count: 64))
+        let renamePayload = BridgeCallMapping.operation(renameCall)!.1
+        let previousTitle = BridgeRequestEnvelope(route: oldRoute, bridgeID: UUID(), operation: .nativeMutation, payload: renamePayload)
+        try await f.2.reserve(BridgeTicket(previousTitle))
+        try await f.2.markSubmitted(previousTitle.requestID)
+        await f.1.releaseReceiptOnReconciliation()
+        RouteFixture.reset(.connected)
+        let renamedAfterReceipt = try await f.0.perform(renameCall)
+        let previousEntries = try await f.2.entries(for: oldRoute)
+        let previousSubmissions = await f.1.count()
+        precondition(renamedAfterReceipt.status == 200 && previousEntries.first?.phase == .succeeded &&
+                     previousSubmissions == 0 && RouteFixture.countWrites() == 1)
+        // Even a recovered send receipt must not cause the same button click
+        // to send a second copy.
+        f = fixture("previousSend")
+        let previousSend = BridgeRequestEnvelope(route: oldRoute, bridgeID: UUID(), operation: .sendMessage,
+                                                 payload: .init(sessionID: "sid", text: "fixture"))
+        try await f.2.reserve(BridgeTicket(previousSend))
+        try await f.2.markSubmitted(previousSend.requestID)
+        await f.1.releaseReceiptOnReconciliation()
+        RouteFixture.reset(.connected)
+        do { _ = try await f.0.perform(send); preconditionFailure("reconciled same-click send replayed") }
+        catch BridgeJournalError.unresolved { }
+        let previousSendEntries = try await f.2.entries(for: oldRoute)
+        precondition(previousSendEntries.first?.phase == .succeeded && RouteFixture.countWrites() == 0)
         f = fixture("file")
         RouteFixture.reset(.offline)
         let destination = temporary.appendingPathComponent("file-received")

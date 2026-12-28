@@ -52,6 +52,7 @@ class Chat:
         self.condition = threading.Condition()
         self.group_id = "alpha" if sid == "sample" else None
         self.title = "Sample chat" if sid == "sample" else sid.title()
+        self.starred = False
         self.model = "orbit"
         self.queue = []
         self.test_workers = {}
@@ -181,7 +182,7 @@ class Chat:
         return {"uuid": str(uuid.uuid4()), "type": role, "message": {"content": text}}
 
     def state(self):
-        return {"id": self.sid, "title": self.title, "group_id": self.group_id,
+        return {"id": self.sid, "title": self.title, "group_id": self.group_id, "starred": self.starred,
                 "created_at": time.time(), "updated_at": time.time(),
                 "model": self.model, "runner": self.runner, "running": self.running,
                 "replying": self.replying, "locked": False,
@@ -349,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
                 if instance.endswith("-000000000055"):
                     self.server.instances[instance] = {"latency-drop": Chat("latency-drop")}
                     self.server.instances[instance]["latency-drop"].ui_drop_timing = True
-                if instance.endswith(("-000000000057", "-000000000358", "-000000000359")):
+                if instance.endswith(("-000000000057", "-000000000358", "-000000000359", "-000000000363")):
                     self.server.instances[instance] = {"working": Chat("working")}
                 if instance.endswith("-000000000056"):
                     self.server.instances[instance] = {"scroll-stress": Chat("scroll-stress")}
@@ -1206,6 +1207,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"path": "./uploads/test-notes.txt", "size": len(b"two synthetic notes")})
         payload = json.loads(body)
         with chat.condition:
+            # Session metadata stays writable while a reply is running; the
+            # same exact endpoint must be usable from Mac and mobile menus.
+            if self.command == "PATCH" and path[2:] == [] and set(payload) == {"title"}:
+                title = payload["title"]
+                if not isinstance(title, str) or not title.strip() or len(title) > 200:
+                    return self.reply(400, {"detail": "Invalid title"})
+                chat.title = title
+                return self.reply(200, chat.state())
+            if self.command == "PATCH" and path[2:] == ["star"]:
+                if set(payload) != {"starred"} or type(payload["starred"]) is not bool:
+                    return self.reply(400, {"detail": "Invalid star"})
+                chat.starred = payload["starred"]
+                return self.reply(200, {"ok": True, "id": chat.sid, "starred": chat.starred})
+            if self.command == "PATCH" and path[2:] == ["group"]:
+                if set(payload) != {"group_id", "expected_group_id"} or payload["group_id"] not in (None, "alpha", "beta"):
+                    return self.reply(400, {"detail": "Invalid group"})
+                if payload["expected_group_id"] != chat.group_id:
+                    return self.reply(409, {"detail": "Group changed"})
+                chat.group_id = payload["group_id"]
+                return self.reply(200, {"ok": True, "id": chat.sid, "group_id": chat.group_id})
             if self.command == "POST" and path[2:] == ["sdk", "set-effort"]:
                 if chat.replying or not chat.running:
                     return self.reply(200, {"ok": False, "needs_resume": True})

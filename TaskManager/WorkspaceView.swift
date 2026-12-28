@@ -802,7 +802,8 @@ struct BridgeCacheModeMonitor: ViewModifier {
         content.task(id: scenePhase) {
             guard let api, api.hasResourceRouter, scenePhase == .active else { cached = false; return }
             while !Task.isCancelled {
-                cached = await api.currentRouteMode() == "cached"
+                let next = await api.presentationRouteMode() == "cached"
+                if cached != next { cached = next }
                 do { try await Task.sleep(for: .seconds(2)) } catch { return }
             }
         }

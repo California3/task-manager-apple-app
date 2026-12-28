@@ -29,16 +29,25 @@ enum WorkspaceDesktopHost {
 struct CatalystWindowSizeProbe: UIViewRepresentable {
     let selection: String
     func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ uiView: Probe, context: Context) { uiView.applySize() }
+    func updateUIView(_ uiView: Probe, context: Context) { uiView.applySize(selection: selection) }
 
     final class Probe: UIView {
+        private weak var styledWindow: UIWindow?
+        private var lastSelection: String?
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            applySize()
+            if window !== styledWindow { applySize(selection: lastSelection) }
         }
-        func applySize() {
-            window?.windowScene?.sizeRestrictions?.minimumSize = CGSize(width: 720, height: 520)
-            if let window { CatalystScrollAppearance.schedule(in: window) }
+        func applySize(selection: String?) {
+            guard let window else { styledWindow = nil; return }
+            let minimum = CGSize(width: 720, height: 520)
+            if let restrictions = window.windowScene?.sizeRestrictions, restrictions.minimumSize != minimum {
+                restrictions.minimumSize = minimum
+            }
+            guard styledWindow !== window || lastSelection != selection else { return }
+            styledWindow = window
+            lastSelection = selection
+            CatalystScrollAppearance.schedule(in: window)
         }
     }
 }
@@ -62,6 +71,7 @@ struct CatalystInitialChatGroups: UIViewControllerRepresentable {
         var claim: (() -> Bool)?
         private var appeared = false
         private var pending = false
+        private var finished = false
 
         override func loadView() {
             let anchor = UIView(frame: .zero)
@@ -82,7 +92,7 @@ struct CatalystInitialChatGroups: UIViewControllerRepresentable {
             schedule()
         }
         func schedule() {
-            guard active, appeared, !pending else { return }
+            guard active, appeared, !pending, !finished else { return }
             pending = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -90,6 +100,7 @@ struct CatalystInitialChatGroups: UIViewControllerRepresentable {
                 guard self.active, self.appeared, self.viewIfLoaded?.window != nil,
                       let split = self.splitViewController, split.style == .tripleColumn,
                       !split.isCollapsed, self.claim?() == true else { return }
+                self.finished = true
                 if split.displayMode != .twoBesideSecondary {
                     split.show(.primary)
                 }
@@ -100,13 +111,24 @@ struct CatalystInitialChatGroups: UIViewControllerRepresentable {
 
 /// Custom UIBarButtonItem content is hosted by NSToolbar on Catalyst.
 /// Unlike an overlay or UINavigationItem.titleView, it can receive mouse events.
+struct CatalystSessionTitlePresentation: Equatable {
+    let sessionID: String
+    let title: String
+    let phase: String
+    let paused: Bool
+    let colorScheme: ColorScheme
+    let dynamicTypeSize: DynamicTypeSize
+    let reduceTransparency: Bool
+}
+
 struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresentable {
     let active: Bool
+    let presentation: CatalystSessionTitlePresentation
     let content: Content
 
     func makeUIViewController(context: Context) -> Probe { Probe() }
     func updateUIViewController(_ controller: Probe, context: Context) {
-        controller.update(active: active, content: content)
+        controller.update(active: active, presentation: presentation, content: content)
     }
     static func dismantleUIViewController(_ controller: Probe, coordinator: ()) { controller.restore() }
 
@@ -114,6 +136,7 @@ struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresent
         private var active = false
         private var appeared = false
         private var currentContent: Content?
+        private var currentPresentation: CatalystSessionTitlePresentation?
         private weak var installedItem: UINavigationItem?
         private var previousStyle: UINavigationItem.ItemStyle = .navigator
         private var installedGroup: UIBarButtonItemGroup?
@@ -134,18 +157,23 @@ struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresent
         override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); schedule() }
         override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); appeared = false; restore() }
 
-        func update(active: Bool, content: Content) {
+        func update(active: Bool, presentation: CatalystSessionTitlePresentation, content: Content) {
             self.active = active
             currentContent = content
+            let changed = currentPresentation != presentation
+            currentPresentation = presentation
             guard active else { restore(); return }
-            if let hostedView {
+            if changed, let hostedView {
                 hostedView.configuration = UIHostingConfiguration { content }.margins(.all, 0)
                 hostedView.invalidateIntrinsicContentSize()
             }
             schedule()
         }
         private func schedule() {
-            guard !pending else { return }
+            guard active, appeared, !pending else { return }
+            if let installedItem, let installedGroup,
+               navigationController?.topViewController?.navigationItem === installedItem,
+               installedItem.centerItemGroups.contains(where: { $0 === installedGroup }) { return }
             pending = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -230,14 +258,20 @@ struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresent
 struct CatalystScrollStyleProbe: UIViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     func makeUIView(context: Context) -> Probe { Probe() }
-    func updateUIView(_ view: Probe, context: Context) { view.refresh() }
+    func updateUIView(_ view: Probe, context: Context) { view.refresh(scheme: colorScheme) }
     final class Probe: UIView {
+        private weak var styledWindow: UIWindow?
+        private var lastScheme: ColorScheme?
         override func didMoveToWindow() {
             super.didMoveToWindow()
-            refresh()
+            refresh(scheme: lastScheme)
         }
-        func refresh() {
-            if let window { CatalystScrollAppearance.schedule(in: window) }
+        func refresh(scheme: ColorScheme?) {
+            guard let window else { styledWindow = nil; return }
+            guard styledWindow !== window || lastScheme != scheme else { return }
+            styledWindow = window
+            lastScheme = scheme
+            CatalystScrollAppearance.schedule(in: window)
         }
     }
 }

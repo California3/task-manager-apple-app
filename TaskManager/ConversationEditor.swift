@@ -44,6 +44,7 @@ struct ConversationEditor: View {
             Form {
                 Section {
                     TextField("Conversation name", text: $title)
+                        .accessibilityIdentifier("chat-rename-name")
                         .focused($focused)
                         .disabled(saving)
                         .onSubmit { Task { await submit() } }
@@ -63,7 +64,7 @@ struct ConversationEditor: View {
                     Button("Cancel") { dismiss() }.disabled(saving)
                 }
             }
-            .pagePrimaryAction(creating ? "Create" : "Save",
+            .pagePrimaryAction(creating ? "Create" : "Save", identifier: creating ? "chat-create-save" : "chat-rename-save",
                                enabled: !saving && !cleanTitle.isEmpty && cleanTitle.unicodeScalars.count <= 200) {
                 Task { await submit() }
             }

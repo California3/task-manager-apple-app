@@ -65,9 +65,13 @@ private struct HomeMasonryLayout: Layout {
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let count = max(1, columns)
-        let fallback = (subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0) * CGFloat(count)
-            + CGFloat(count - 1) * spacing
-        let width = max(1, proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? fallback)
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = max(1, proposed)
+        } else {
+            width = max(1, (subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0) * CGFloat(count)
+                + CGFloat(count - 1) * spacing)
+        }
         return CGSize(width: width, height: geometry(subviews, width: width).height)
     }
 

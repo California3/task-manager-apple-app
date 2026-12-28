@@ -472,6 +472,12 @@ enum BridgeMutationResource: String, Codable, CaseIterable, Sendable {
          createTaskTodo, editTodo, doneTodo, todoQuestion, cancelTodo, resumeTodo,
          tidyTodo, archiveTask, feedbackTask, saveWikiPage, wikiInput, retryWikiInput, interactionAnswer
 
+    /// Independently set session metadata; must not replay an earlier
+    /// message or answer. Only the normal-route coordinator uses this class.
+    var isIndependentSessionMetadata: Bool {
+        self == .renameSession || self == .starSession || self == .moveGroup
+    }
+
     var method: String {
         switch self {
         case .popQueue, .clearQueue: "DELETE"

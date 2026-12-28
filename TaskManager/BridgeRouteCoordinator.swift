@@ -563,6 +563,12 @@ actor BridgeRouteCoordinator {
         // Disabling Bridge must not disable recovery of the configured
         // route. Its independent authenticated health probe still runs.
         if authorizedIdentity { probeNormalRouteWhenDue() }
+        return presentationMode()
+    }
+
+    /// Last reconciled UI status, without triggering another authorization or normal-route check.
+    /// Only for passive presentation; requests still enforce current identity and fallback authorization.
+    func presentationMode() -> String {
         if mode == .offline, directProbeAfter != .distantPast,
            readCache.values.contains(where: { Date().timeIntervalSince($0.collected) < staleLifetime }) {
             return "cached"
@@ -598,14 +604,49 @@ actor BridgeRouteCoordinator {
                 try await journal.assertNoUnresolvedMutation(serverID: route.serverID,
                                                              sessionID: BridgeCallMapping.sessionID(call))
             } catch BridgeJournalError.unresolved(let id) {
-                // A retry click may belong to the old pending message.
-                // Reconcile its original receipt; even if now completed, do
-                // not turn this same click into a second server mutation.
-                if await identityCheck() == identity,
-                   let ticket = try? await journal.entries(for: route).first(where: { $0.id == id })?.ticket {
-                    _ = try? await cloud.reconcile(ticket)
+                // Look up the original authenticated ticket even if the
+                // selected connection/credential scope has since changed.
+                // This reads its receipt, never resubmits the old payload.
+                guard await identityCheck() == identity else { throw BridgeRoutingError.accountChanged }
+                if let entry = try await journal.entries(serverID: route.serverID).first(where: { $0.id == id }),
+                   entry.phase != .prepared {
+                    _ = try? await cloud.reconcile(entry.ticket)
                 }
-                throw BridgeJournalError.unresolved(id)
+                guard await identityCheck() == identity else { throw BridgeRoutingError.accountChanged }
+                // A repeat send/permission/queue click must NEVER become a
+                // second mutation, even when the receipt just became final.
+                // A title/star change or guarded group move is an independent setter, not
+                // a replay of a pending message. Permit only a verified
+                // normal route and only when no conflicting metadata write
+                // (including unknown older native tickets) is outstanding.
+                guard let setter = BridgeCallMapping.operation(call)?.1.nativeMutation,
+                      setter.resource.isIndependentSessionMetadata else {
+                    throw BridgeJournalError.unresolved(id)
+                }
+                let metadata = setter.resource
+                if metadata == .moveGroup {
+                    // The native client always uses the source-membership
+                    // guard; do not extend the exception to unguarded moves.
+                    guard let body = setter.body,
+                          let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                          Set(fields.keys) == ["group_id", "expected_group_id"],
+                          fields.values.allSatisfy({ $0 is String || $0 is NSNull }) else {
+                        throw BridgeJournalError.unresolved(id)
+                    }
+                }
+                let session = BridgeCallMapping.sessionID(call)
+                try await journal.assertNoUnresolvedDirectMetadataMutation(serverID: route.serverID,
+                                                                             sessionID: session, resource: metadata)
+                let connected = try await configuredClient()
+                try await connected.checkConnection()
+                guard await identityCheck() == identity else { throw BridgeRoutingError.accountChanged }
+                try await journal.assertNoUnresolvedDirectMetadataMutation(serverID: route.serverID,
+                                                                             sessionID: session, resource: metadata)
+                recordDirect(.connected)
+                invalidateReads()
+                defer { invalidateReads() }
+                // No fallback/automatic retry after this write.
+                return try await connected.directResourceResponse(call)
             }
             invalidateReads()
         }

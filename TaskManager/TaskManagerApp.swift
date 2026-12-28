@@ -2,6 +2,24 @@ import SwiftUI
 import UIKit
 
 #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
+/// Isolated UI fixture: the actual route coordinator has an unconfirmed
+/// prior send, and the normal route is a loopback synthetic HTTP peer.
+/// Cloud operations are unavailable by construction.
+private struct PendingMetadataBridgeFixture: BridgeClientTransport {
+    func prepare(route: BridgeRouteIdentity, operation: BridgeOperation, payload: BridgePayload) async throws -> BridgePendingHandle {
+        throw BridgeRoutingError.unavailable
+    }
+    func submit(_ handle: BridgePendingHandle) async throws { throw BridgeRoutingError.unavailable }
+    func awaitResult(_ handle: BridgePendingHandle, wait: TimeInterval) async throws -> BridgeReplyEnvelope {
+        throw BridgeRoutingError.unavailable
+    }
+    func acknowledge(_ handle: BridgePendingHandle) async throws {}
+    func downloadAsset(_ handle: BridgePendingHandle, receipt: BridgeAttachmentReceipt, destination: URL) async throws {
+        throw BridgeRoutingError.unavailable
+    }
+    func reconcile(_ ticket: BridgeTicket) async throws -> BridgeReplyEnvelope? { nil }
+}
+
 private actor RecoverableChatOutageFixture {
     private var healthy = false
     func mode() -> String { healthy ? "connected" : "offline" }
@@ -300,7 +318,28 @@ private struct AppWindow: View {
                     }
                 }
                 let fixtureClient = TaskManagerAPI(baseURL: url, token: "simulator-only")
-                if launchEnvironment["TM_UI_BRIDGE_OUTAGE"] == "recoverable" {
+                if instance.uuidString == "00000000-0000-4000-8000-000000000363" {
+                    let identity = String(repeating: "a", count: 64)
+                    let route = BridgeRouteIdentity(serverID: instance, credentialScope: identity)
+                    let journal = BridgeJournal(file: FileManager.default.temporaryDirectory
+                        .appendingPathComponent("metadata-ui-fixture-" + UUID().uuidString + ".json"))
+                    let ticket = BridgeTicket(BridgeRequestEnvelope(route: route, bridgeID: UUID(),
+                        operation: .sendMessage, payload: .init(sessionID: "working", text: "synthetic pending send")))
+                    do {
+                        try await journal.reserve(ticket)
+                        try await journal.markSubmitted(ticket.id)
+                        try await journal.recordReceipt(id: ticket.id, state: .uncertain, httpStatus: nil, completed: Date())
+                        let coordinator = BridgeRouteCoordinator(route: route, direct: fixtureClient,
+                            cloud: PendingMetadataBridgeFixture(), journal: journal, identity: identity,
+                            identityCheck: { identity }, fallbackCheck: { true })
+                        api = fixtureClient.withResourceRouter({ try await coordinator.perform($0) },
+                            mode: { await coordinator.currentMode() },
+                            probeNormalRoute: { await coordinator.checkNormalRoute() }, cacheID: coordinator.cacheID)
+                    } catch {
+                        restoreMessage = error.localizedDescription
+                    }
+                    return
+                } else if launchEnvironment["TM_UI_BRIDGE_OUTAGE"] == "recoverable" {
                     let fixture = RecoverableChatOutageFixture()
                     api = fixtureClient.withResourceRouter({ call in
                         guard await fixture.canRead(call.segments) else { throw BridgeRoutingError.unavailable }
