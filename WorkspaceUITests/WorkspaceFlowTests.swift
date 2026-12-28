@@ -2784,6 +2784,38 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testExplicitQueueCommitsMarkedChineseDraft() throws {
+        let app = try openChat("working", fixture: "00000000-0000-4000-8000-000000000358")
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        waitUntil("Fixture holds native marked text.") { (editor.value as? String)?.contains("中文排队 [IME HELD]") == true }
+        let queue = app.buttons["chat-queue-send"]
+        let branch = app.buttons["chat-busy-fork"]
+        waitUntil("An explicit control may commit a marked candidate.") { queue.isEnabled && branch.isEnabled }
+        queue.tap()
+        let queued = app.buttons["composer-queue"]
+        XCTAssertTrue(queued.waitForExistence(timeout: 10))
+        XCTAssertEqual(badgeCount(of: queued), 1)
+        queued.tap()
+        XCTAssertTrue(app.staticTexts["中文排队"].waitForExistence(timeout: 8))
+    }
+
+    @MainActor
+    func testExplicitBranchCommitsMarkedChineseDraft() throws {
+        let app = try openChat("working", fixture: "00000000-0000-4000-8000-000000000359")
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        waitUntil("Fixture holds native marked text.") { (editor.value as? String)?.contains("中文分支 [IME HELD]") == true }
+        let branch = app.buttons["chat-busy-fork"]
+        let queue = app.buttons["chat-queue-send"]
+        waitUntil("Both busy draft controls must be enabled.") { queue.isEnabled && branch.isEnabled }
+        branch.tap()
+        XCTAssertTrue(app.staticTexts["Branch finished independently"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor
     func testBusyDraftForkOpensInteractiveSubagentWithoutQueueing() throws {
         let app = try openChat("working")
         let editor = app.textViews["chat-composer"]

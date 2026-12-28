@@ -69,6 +69,21 @@ final class CompletionTextView: UITextView {
         }
     }
 
+    #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
+    // Isolated test fixture only: leave a real UIKit marked range active
+    // until the tester explicitly chooses a queue or branch control.
+    var explicitIMEFixture: String? {
+        guard !WorkspaceDesktopHost.isCatalyst ||
+              Bundle.main.bundleIdentifier == "com.california3.taskmanager.catalystqa" else { return nil }
+        switch ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] {
+        case "00000000-0000-4000-8000-000000000358": return "中文排队"
+        case "00000000-0000-4000-8000-000000000359": return "中文分支"
+        default: return nil
+        }
+    }
+    var explicitIMEFixtureStarted = false
+    #endif
+
     #if DEBUG && targetEnvironment(simulator)
     // XCUITest exposes text but not UITextView's selected UTF-16 range.
     private let inspectSelection = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000006"
@@ -122,6 +137,7 @@ final class CompletionTextView: UITextView {
                     + "hostBottom=\(hostBottom) guideHeight=\(guide.height) guideY=\(guide.minY) "
                     + "windowHeight=\(frame.height) events={\(keyboardEvents.joined(separator: "|"))}"
             }
+            if explicitIMEFixtureStarted, markedTextRange != nil { return "\(text ?? "") [IME HELD]" }
             if inspectIME, let imeProbeSummary { return "\(text ?? "") [\(imeProbeSummary)]" }
             return inspectSelection ? "\(text ?? "") [\(selectedRange.location),\(selectedRange.length)]" : super.accessibilityValue
         }
@@ -214,6 +230,23 @@ final class CompletionTextView: UITextView {
     @objc private func closeChoices() { handle?(.dismiss) }
 }
 
+/// A deliberate click on a submit control can commit the current native IME
+/// candidate. Hardware Return still belongs to the input method while marked
+/// text is active. This handle never publishes intermediate keystrokes.
+@MainActor final class ComposerNativeDraftAccess {
+    fileprivate weak var view: CompletionTextView?
+    fileprivate weak var coordinator: ComposerTextView.Coordinator?
+
+    func commitForExplicitSubmission() -> String? {
+        guard let view, let coordinator, !coordinator.syncing,
+              !view.handlingMarkedEdit else { return nil }
+        if view.markedTextRange != nil { view.unmarkText() }
+        guard view.markedTextRange == nil, !view.handlingMarkedEdit else { return nil }
+        coordinator.publishNativeEdit(view, textChanged: true)
+        return view.text ?? ""
+    }
+}
+
 struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var selection: NSRange
@@ -225,6 +258,7 @@ struct ComposerTextView: UIViewRepresentable {
     var accessibilityTitle = "Message"
     var accessibilityID = "chat-composer"
     var hardwareSubmit: (() -> Void)? = nil
+    var nativeDraftAccess: ComposerNativeDraftAccess? = nil
     let handle: (ComposerKey) -> Void
 
     func makeUIView(context: Context) -> CompletionTextView {
@@ -233,6 +267,8 @@ struct ComposerTextView: UIViewRepresentable {
         if accessibilityID == "chat-composer" { view.startKeyboardEventProbe() }
         #endif
         view.delegate = context.coordinator
+        nativeDraftAccess?.view = view
+        nativeDraftAccess?.coordinator = context.coordinator
         view.compositionDidChange = { [weak coordinator = context.coordinator, weak view] in
             guard let view else { return }
             coordinator?.publishNativeEdit(view, textChanged: true)
@@ -250,6 +286,8 @@ struct ComposerTextView: UIViewRepresentable {
 
     func updateUIView(_ view: CompletionTextView, context: Context) {
         context.coordinator.owner = self
+        nativeDraftAccess?.view = view
+        nativeDraftAccess?.coordinator = context.coordinator
         context.coordinator.syncing = true
         defer { context.coordinator.syncing = false }
         let coordinator = context.coordinator
@@ -353,6 +391,17 @@ struct ComposerTextView: UIViewRepresentable {
         }
         func textViewDidBeginEditing(_ view: UITextView) {
             if !syncing && !owner.focused { owner.focused = true }
+            #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
+            if let native = view as? CompletionTextView, let candidate = native.explicitIMEFixture,
+               !native.explicitIMEFixtureStarted, owner.accessibilityID == "chat-composer" {
+                native.explicitIMEFixtureStarted = true
+                DispatchQueue.main.async { [weak self, weak native] in
+                    guard let self, let native, native.isFirstResponder,
+                          self.owner.text.isEmpty, native.text.isEmpty else { return }
+                    native.setMarkedText(candidate, selectedRange: NSRange(location: candidate.utf16.count, length: 0))
+                }
+            }
+            #endif
             #if DEBUG && targetEnvironment(simulator)
             if let native = view as? CompletionTextView, native.inspectIME,
                native.imeProbeSummary == nil, owner.accessibilityID == "chat-composer" {

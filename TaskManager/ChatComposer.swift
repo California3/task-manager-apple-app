@@ -43,6 +43,7 @@ struct ChatComposer: View {
 
     @State private var replacement: ComposerReplacement?
     @State private var composing = false
+    @State private var nativeDraftAccess = ComposerNativeDraftAccess()
     @State private var choosingFile = false
     @State private var choosingPhoto = false
     @State private var selectedPhoto: PhotosPickerItem?
@@ -96,13 +97,24 @@ struct ChatComposer: View {
 
     private var hasDraft: Bool { composing || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
     private var sendsToQueue: Bool { queueAvailable && (busy || queueCount > 0) }
-    private var canSubmitDraft: Bool {
-        hasDraft && !sending && !uploadingAttachment && !composing && (sendsToQueue || !busy)
-    }
+    private var canActOnDraft: Bool { hasDraft && !sending && !uploadingAttachment }
+    private var canSubmitDraft: Bool { canActOnDraft && (sendsToQueue || !busy) }
 
     private func submitDraftFromKeyboard() {
-        guard canSubmitDraft else { return }
-        send()
+        // A Return used to confirm an IME candidate must not send.
+        guard canSubmitDraft, !composing else { return }
+        submitCommittedDraft(send)
+    }
+
+    private func submitCommittedDraft(_ action: () -> Void) {
+        guard canActOnDraft else { return }
+        // Native input owns the current buffer, including a candidate still
+        // visible when the user deliberately clicks Queue/Branch. Commit once
+        // before using the binding; never submit provisional or stale text.
+        guard let committed = nativeDraftAccess.commitForExplicitSubmission(),
+              !committed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        else { return }
+        action()
     }
 
     private var livePhaseTitle: String {
@@ -219,7 +231,7 @@ struct ChatComposer: View {
                 }
                 ComposerTextView(text: $draft, selection: $selection, focused: $focused, composing: $composing,
                                  replacement: replacement, confirmedSend: confirmedSend, choices: hasChoices,
-                                 hardwareSubmit: submitDraftFromKeyboard, handle: handle)
+                                 hardwareSubmit: submitDraftFromKeyboard, nativeDraftAccess: nativeDraftAccess, handle: handle)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty && !composing {
                             Text(placeholder)
@@ -263,7 +275,7 @@ struct ChatComposer: View {
                     }
                     if busy, hasDraft, let forkBusyDraft {
                         sendControl("Fork as subagent", icon: "person.badge.plus", tint: .accentColor,
-                                    enabled: !sending && !uploadingAttachment && !composing, id: "chat-busy-fork", action: forkBusyDraft)
+                                    enabled: canActOnDraft, id: "chat-busy-fork") { submitCommittedDraft(forkBusyDraft) }
                     }
                     if busy && canInterrupt && !hasDraft {
                         sendControl("Stop reply", icon: "stop.fill", tint: .red, enabled: !requestedStop) {
@@ -271,10 +283,10 @@ struct ChatComposer: View {
                         }
                     } else if sendsToQueue {
                         sendControl("Add to queue", icon: "plus", tint: .accentColor,
-                                    enabled: canSubmitDraft, id: "chat-queue-send", action: send)
+                                    enabled: canSubmitDraft, id: "chat-queue-send") { submitCommittedDraft(send) }
                     } else {
                         sendControl("Send", icon: "arrow.up", tint: .accentColor,
-                                    enabled: canSubmitDraft, id: "chat-send", action: send)
+                                    enabled: canSubmitDraft, id: "chat-send") { submitCommittedDraft(send) }
                     }
                 }
                 .padding(.horizontal, 4)

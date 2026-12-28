@@ -349,7 +349,7 @@ class Handler(BaseHTTPRequestHandler):
                 if instance.endswith("-000000000055"):
                     self.server.instances[instance] = {"latency-drop": Chat("latency-drop")}
                     self.server.instances[instance]["latency-drop"].ui_drop_timing = True
-                if instance.endswith("-000000000057"):
+                if instance.endswith(("-000000000057", "-000000000358", "-000000000359")):
                     self.server.instances[instance] = {"working": Chat("working")}
                 if instance.endswith("-000000000056"):
                     self.server.instances[instance] = {"scroll-stress": Chat("scroll-stress")}
@@ -1243,7 +1243,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and chat.sid == "working" and path[2:] == ["spawn-subagent"]:
                 if (payload.get("fork_from_sid") != chat.sid or payload.get("inject_result") is not True
                         or payload.get("fork_up_to_message_id") != chat.turns[-1].get("uuid")
-                        or payload.get("prompt") != "Branch this draft"):
+                        or payload.get("prompt") != ("中文分支" if instance.endswith("-000000000359") else "Branch this draft")):
                     return self.reply(400, {"detail": "Invalid fork point or draft"})
                 snap = {"id": 31, "parent_sid": chat.sid, "status": "done", "title": "Branch worker fixture",
                         "runner": "sdk", "final_summary": "Branch finished independently"}
