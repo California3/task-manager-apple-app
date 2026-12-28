@@ -113,7 +113,7 @@ struct ConversationsView: View {
         var warning: String {
             switch self {
             case .stop(let session):
-                return "Stop “\(session.displayTitle)” and interrupt its current work? You can still read its conversation history."
+                return "Stop “\(session.displayTitle)” and interrupt its current work? This also turns off Keep Running. You can still read its conversation history."
             case .delete(let session):
                 let workspace: String
                 if session.isTmForkSubdir == true {
@@ -972,6 +972,27 @@ struct ConversationsView: View {
                     draftFiles: $storedDraft.attachments,
                     composerMode: Binding(get: { composerModes[sid] ?? .agent }, set: { composerModes[sid] = $0 }),
                     openFork: { branch in open(branch, select: selected == sid) },
+                    openSessionMaintenance: { delete in
+                        guard let current = sessions.first(where: { $0.id == sid }), current.locked == false else { return }
+                        maintenanceCandidate = delete ? .delete(current) : .stop(current)
+                    },
+                    refreshSessionMenu: { remount in
+                        Task {
+                            await reload()
+                            if remount && selected == sid { conversationMounts[sid] = UUID() }
+                        }
+                    },
+                    mentionSessions: sessions,
+                    openMentionFork: { branch, carried in
+                        // New branch owns its own draft. Never copy source
+                        // upload references to a different workspace.
+                        let target = draftStore.entry(server: api.baseURL, session: branch.id)
+                        target.text = carried
+                        target.selection = NSRange(location: carried.utf16.count, length: 0)
+                        let stillSelected = selected == sid
+                        if stillSelected { newSessionStart = branch.id }
+                        open(branch, select: stillSelected)
+                    },
                     reloadConversation: {
                         guard selected == sid else { return }
                         readingAnchors[sid] = nil
@@ -1150,7 +1171,7 @@ struct ConversationsView: View {
         forkingSession = true
         defer { forkingSession = false }
         do {
-            let branch = try await api.fork(session.id)
+            let branch = try await api.forkMention(session.id)
             rosterPollID = UUID()
             open(branch)
         } catch { self.error = error.localizedDescription }
@@ -1158,16 +1179,17 @@ struct ConversationsView: View {
 
     @MainActor private func performMaintenance(_ action: SessionMaintenance) async {
         let sid = action.session.id
-        guard let current = sessions.first(where: { $0.id == sid }), current.locked != true,
+        guard let current = sessions.first(where: { $0.id == sid }), current.locked == false,
+              current.title == action.session.title, current.runner == action.session.runner,
               maintainingSessions.insert(sid).inserted else { return }
         defer { maintainingSessions.remove(sid) }
         do {
             switch action {
             case .stop:
                 guard current.running == true else { return }
-                try await api.stopSession(sid)
+                try await api.verifiedSessionMaintenance(action.session, delete: false)
             case .delete:
-                try await api.deleteSession(sid)
+                try await api.verifiedSessionMaintenance(action.session, delete: true)
                 rosterPollID = UUID()
                 listRevision = UUID()
                 applyRoster(sessions.filter { $0.id != sid })
@@ -1763,7 +1785,7 @@ private enum ConversationScope: Hashable {
         case .today:
             guard let stamp = session.updatedAt ?? session.createdAt else { return false }
             return Calendar.current.isDateInToday(Date(timeIntervalSince1970: stamp))
-        case .loop: return session.scheduleArmed == true
+        case .loop: return session.scheduleArmed == true || session.freqEnabled == true
         case .unclassified: return session.groupId == nil
         case .group(let id): return session.groupId == id
         }
@@ -1890,6 +1912,10 @@ private struct TranscriptView: View {
     @Binding var draftFiles: [DraftChatAttachment]
     @Binding var composerMode: ComposerMode
     let openFork: (Conversation) -> Void
+    let openSessionMaintenance: (Bool) -> Void
+    let refreshSessionMenu: (Bool) -> Void
+    let mentionSessions: [Conversation]
+    let openMentionFork: (Conversation, String) -> Void
     let reloadConversation: () -> Void
     let consumeReloadProbe: () -> Bool
     let consumeNewSessionStart: () -> Bool
@@ -1918,6 +1944,8 @@ private struct TranscriptView: View {
     @State private var pins = SessionPins()
     @State private var focusedMessage: String?
     @State private var confirmFork = false
+    @State private var sessionMenuPage: SessionMenuPage?
+    @State private var pendingSessionMenuPage: SessionMenuPage?
     @State private var forkPoint: ChatEvent?
     @State private var messageFork: MessageForkRoute?
     @State private var pendingWorkerRoute: MessageForkRoute?
@@ -2447,7 +2475,8 @@ private struct TranscriptView: View {
                     history.removeLocal(clientID)
                     let recovered = ComposerMode.decode(turn.text)
                     if draft.isEmpty && draftFiles.isEmpty && canChooseMode { composerMode = recovered.mode }
-                    restoreDraft(draft.isEmpty ? recovered.text : recovered.text + "\n\n" + draft)
+                    let editable = ChatArtifactReference.editableBody(recovered.text, session: conversation.id)
+                    restoreDraft(draft.isEmpty ? editable : editable + "\n\n" + draft)
                     composerFocused = true
                 },
                 artifactSessionID: conversation.id,
@@ -2983,7 +3012,12 @@ private struct TranscriptView: View {
                         .padding(12)
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
                     } else if supportsComposer {
-                        ChatComposer(api: api, conversation: conversation, draft: $draft, selection: $draftSelection,
+                        ChatComposer(api: api, conversation: conversation, mentionSessions: mentionSessions,
+                                     mentionArtifacts: artifacts,
+                                     branchMention: { submitted, carried in
+                                         Task { await forkMentionSelf(submitted: submitted, carried: carried) }
+                                     },
+                                     draft: $draft, selection: $draftSelection,
                                      attachments: $draftFiles, focused: $composerFocused, expanded: $composerExpanded,
                                      mode: $composerMode, toolError: $composerActionError, canChooseMode: canChooseMode,
                                      supportsContextUsage: supportsContextUsage && canLoadAuxiliary && !showsSessionDetails
@@ -3182,6 +3216,16 @@ private struct TranscriptView: View {
             onDetailSurface(presented)
             if !presented { revealTimelineAfterReturning() }
         }
+        .sheet(item: $sessionMenuPage) { item in
+            SessionMenuView(api: api, session: conversation, page: item, changed: refreshSessionMenu)
+        }
+        .task(id: pendingSessionMenuPage) {
+            guard let page = pendingSessionMenuPage else { return }
+            do { try await Task.sleep(for: .milliseconds(330)) } catch { return }
+            guard pendingSessionMenuPage == page else { return }
+            pendingSessionMenuPage = nil
+            sessionMenuPage = page
+        }
         .fullScreenCover(isPresented: $showsNotebook) {
             NotebookWorkspace(api: api, session: conversation) { showsNotebook = false }
         }
@@ -3331,7 +3375,10 @@ private struct TranscriptView: View {
                     guard !forking else { return }
                     forking = true
                     defer { forking = false }
-                    do { openFork(try await api.fork(conversation.id, through: boundary)) }
+                    do {
+                        if let boundary { openFork(try await api.fork(conversation.id, through: boundary)) }
+                        else { openFork(try await api.forkMention(conversation.id)) }
+                    }
                     catch { actionError = error.localizedDescription }
                 }
             }
@@ -3743,11 +3790,12 @@ private struct TranscriptView: View {
         do {
             let result = try await api.popQueuedMessage(in: conversation.id)
             let recovered = ComposerMode.decode(result.message)
+            let editable = ChatArtifactReference.editableBody(recovered.text, session: conversation.id)
             if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draftFiles.isEmpty {
-                restoreDraft(recovered.text)
+                restoreDraft(editable)
                 if canChooseMode { composerMode = recovered.mode }
             } else {
-                restoreDraft(recovered.text + "\n\n" + draft)
+                restoreDraft(editable + "\n\n" + draft)
             }
             queueError = nil
             if result.count == 0 { queue = ComposerQueue(count: 0, queue: []) }
@@ -4026,6 +4074,13 @@ private struct TranscriptView: View {
         confirmFork = true
     }
 
+    private func presentSessionMenu(_ page: SessionMenuPage) {
+        let keyboardOpen = composerFocused
+        dismissComposerKeyboard()
+        if keyboardOpen && !WorkspaceDesktopHost.isMac { pendingSessionMenuPage = page }
+        else { sessionMenuPage = page }
+    }
+
     private func conversationActions(hasSessionToolStrip: Bool) -> some View {
         Menu {
             #if targetEnvironment(macCatalyst)
@@ -4056,9 +4111,45 @@ private struct TranscriptView: View {
             Button("Copy session title", systemImage: "document.on.document") {
                 UIPasteboard.general.string = conversation.displayTitle
             }
-            if !supportsComposer || paused {
-                Button("Fork conversation", systemImage: "arrow.triangle.branch", action: askToForkSession)
+            if conversation.locked == false, conversation.builtin != true,
+               conversation.id != "agents", !conversation.id.hasPrefix("agents:") {
+                Divider()
+                Button(conversation.keepRunning.map { $0 ? "Keep Running: on…" : "Keep Running: off…" } ?? "Keep Running…", systemImage: "pin") { presentSessionMenu(.keepRunning) }
+                    .accessibilityIdentifier("chat-menu-keep-running")
+                Button("Runner: \(conversation.runner ?? "Unknown")", systemImage: "bolt.circle") { presentSessionMenu(.runner) }
+                    .accessibilityIdentifier("chat-menu-runner")
+                Button("Model: \(conversation.model.flatMap { $0.isEmpty ? nil : $0 } ?? "Default")",
+                       systemImage: "brain", action: openSessionSettings)
+                    .accessibilityIdentifier("chat-menu-model")
+                Button("Insights", systemImage: "chart.bar", action: openSessionSettings)
+                    .accessibilityIdentifier("chat-menu-insights")
+                Button("Auto-title…", systemImage: "sparkles") { presentSessionMenu(.autoTitle) }
+                    .disabled(conversation.titleLocked != false)
+                    .accessibilityIdentifier("chat-menu-auto-title")
+                Button(conversation.freqEnabled == true ? "Frequent send: on…" : "Frequent send…", systemImage: "clock") { presentSessionMenu(.frequency) }
+                    .accessibilityIdentifier("chat-menu-frequent-send")
+                Button("Export as Markdown…", systemImage: "doc.text") { presentSessionMenu(.export) }
+                    .accessibilityIdentifier("chat-menu-markdown")
+                Button("Share read-only…", systemImage: "link") { presentSessionMenu(.share) }
+                    .accessibilityIdentifier("chat-menu-share")
+                Button("Fork conversation…", systemImage: "arrow.triangle.branch", action: askToForkSession)
                     .disabled(forking)
+                    .accessibilityIdentifier("chat-menu-fork")
+                Button("Session info…", systemImage: "info.circle") { presentSessionMenu(.info) }
+                    .accessibilityIdentifier("chat-menu-info")
+                Divider()
+                if conversation.running == true {
+                    Button("Stop session", systemImage: "power", role: .destructive) {
+                        dismissComposerKeyboard()
+                        openSessionMaintenance(false)
+                    }
+                    .accessibilityIdentifier("chat-menu-stop")
+                }
+                Button("Delete session", systemImage: "trash", role: .destructive) {
+                    dismissComposerKeyboard()
+                    openSessionMaintenance(true)
+                }
+                .accessibilityIdentifier("chat-menu-delete")
             }
             if !hasSessionToolStrip {
                 Button("Session activity", systemImage: "list.bullet.rectangle") {
@@ -4342,6 +4433,7 @@ private struct TranscriptView: View {
         if requestedNewStart && supportsComposer {
             resuming = true
             actionError = nil
+            if !draft.isEmpty { composerFocused = true }
         }
         // Capture the explicit intent before an independent status read may
         // complete it. A retry/revisit must never start an ended session.
@@ -4671,6 +4763,13 @@ private struct TranscriptView: View {
         guard !paused, !resuming, !sending, !queueMutating, busyForkPoint != nil else { return }
         let submittedDraft = draft
         let submittedFiles = draftFiles
+        do {
+            let mention = try ComposerMentionMessage.parse(submittedDraft)
+            guard mention.sessionID == nil, mention.artifactIDs.isEmpty else {
+                actionError = "Use the message send action for @ references, rather than branching again."
+                return
+            }
+        } catch { actionError = error.localizedDescription; return }
         let text = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = ((text.isEmpty ? [] : [text]) + submittedFiles.map(\.reference)).joined(separator: "\n")
         guard !prompt.isEmpty else { return }
@@ -4709,24 +4808,91 @@ private struct TranscriptView: View {
         }
     }
 
+    @MainActor private func forkMentionSelf(submitted: String, carried: String) async {
+        guard !paused, !resuming, !sending, !queueMutating, !forking, submitted == draft else { return }
+        guard draftFiles.isEmpty else { actionError = ComposerMentionError.attachments.localizedDescription; return }
+        forking = true
+        sending = true
+        defer { forking = false; sending = false }
+        do {
+            let branch = try await api.forkMention(conversation.id)
+            // Preserve any text typed while creating the branch, and consume
+            // the source draft only once the server verifies the new identity.
+            if draft == submitted {
+                draft = ""
+                draftSelection = NSRange(location: 0, length: 0)
+                confirmedSend = ConfirmedChatSend(submitted: submitted)
+                composerExpanded = false
+            }
+            actionError = nil
+            openMentionFork(branch, carried)
+        } catch { actionError = error.localizedDescription }
+    }
+
+    @MainActor private func sendMentionToWorker(_ target: String, submitted: String, prompt: String) async {
+        guard draftFiles.isEmpty else { actionError = ComposerMentionError.attachments.localizedDescription; return }
+        guard let source = mentionSessions.first(where: { $0.id == target && $0.locked != true && $0.builtin != true }) else {
+            actionError = ComposerMentionError.unsupportedSource.localizedDescription
+            return
+        }
+        sending = true
+        defer { sending = false }
+        do {
+            _ = try await api.spawnMention(conversation.id, source: source.id, prompt: prompt)
+            if draft == submitted {
+                draft = ""
+                draftSelection = NSRange(location: 0, length: 0)
+                confirmedSend = ConfirmedChatSend(submitted: submitted)
+                composerExpanded = false
+            }
+            actionError = nil
+            await refreshComposerCapsules()
+        } catch {
+            actionError = error.localizedDescription
+            // Read-only refresh reconciles a possibly-created worker. No
+            // automatic retry or optimistic transcript echo for this action.
+            await refreshComposerCapsules()
+        }
+    }
+
     @MainActor private func send() async {
-        guard !paused, !resuming, !sending, !queueMutating else { return }
-        let queuedSend = turnBusy || (queue?.count ?? 0) > 0
-        guard !queuedSend || queue != nil else { return }
-        if let first = draft.split(whereSeparator: { $0.isWhitespace }).first,
+        guard !paused, !resuming, !sending, !queueMutating, !forking else { return }
+        let submittedDraft = draft
+        let sentFiles = draftFiles
+        let mention: ComposerMentionMessage
+        do { mention = try ComposerMentionMessage.parse(submittedDraft) }
+        catch { actionError = error.localizedDescription; return }
+        if let target = mention.sessionID {
+            if target == conversation.id { await forkMentionSelf(submitted: submittedDraft, carried: mention.text) }
+            else { await sendMentionToWorker(target, submitted: submittedDraft, prompt: mention.text) }
+            return
+        }
+        if let first = mention.text.split(whereSeparator: { $0.isWhitespace }).first,
            SlashOption.requiresControl(String(first), runner: conversation.runner) {
             actionError = ["/model", "/compact"].contains(first.lowercased())
                 ? "Open Session settings to confirm this change."
                 : "This command requires a dedicated control on the desktop."
             return
         }
-        let submittedDraft = draft
-        let sentFiles = draftFiles
-        let written = submittedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let payload = (written.isEmpty ? [] : [submittedDraft]) + sentFiles.map(\.reference)
+        let written = mention.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = (written.isEmpty ? [] : [mention.text]) + sentFiles.map(\.reference)
         let wireText = payload.joined(separator: "\n")
         guard !wireText.isEmpty else { return }
-        let message = canChooseMode ? composerMode.encode(wireText) : wireText
+        sending = true
+        defer { sending = false }
+        var context = ""
+        if !mention.artifactIDs.isEmpty {
+            do {
+                context = try await api.verifiedMentionArtifacts(conversation.id, ids: mention.artifactIDs)
+            } catch { actionError = error.localizedDescription; return }
+            guard !Task.isCancelled else { return }
+        }
+        // The regular/queued send uses the same verified context and never
+        // emits raw @ tokens to the agent as a substitute for reference data.
+        let queuedSend = turnBusy || (queue?.count ?? 0) > 0
+        guard !queuedSend || queue != nil else { return }
+        let decorated = context + wireText
+        let message = canChooseMode ? composerMode.encode(decorated) : decorated
         let sentIDs = Set(sentFiles.map(\.id))
         func clearSubmitted() {
             if draft == submittedDraft {
@@ -4737,8 +4903,6 @@ private struct TranscriptView: View {
             }
             draftFiles.removeAll { sentIDs.contains($0.id) }
         }
-        sending = true
-        defer { sending = false }
         if queuedSend {
             queueRevision += 1
             let previousCount = queue?.queue.filter { $0 == message }.count ?? 0

@@ -188,6 +188,11 @@ class Chat:
                 "created_at": time.time(), "updated_at": time.time(),
                 "model": self.model, "runner": self.runner, "running": self.running,
                 "replying": self.replying, "locked": False,
+                **getattr(self, "mention_metadata", {}),
+                **({"created_at": 100, "updated_at": self.menu_updated,
+                    "keep_running": self.menu_keep, "freq_enabled": self.menu_freq["enabled"],
+                    "workspace_dir": "/fixture/menu", "is_external_ws": False,
+                    "is_tm_fork_subdir": False} if hasattr(self, "menu_freq") else {}),
                 "awaiting_user_question": bool(self.permission_requests or self.pi_requests),
                 **({"subagent_executor_pref": self.fork_executor} if self.sid == "fork-recovery" and self.fork_rejected else {}),
                 "sdk_effort": getattr(self, "effort", ""), "sdk_max_thinking": getattr(self, "max_thinking", ""),
@@ -325,6 +330,28 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
+                if instance.endswith(("-000000000381", "-000000000382", "-000000000383", "-000000000384", "-000000000385")):
+                    parent = Chat("sample")
+                    parent.mention_metadata = {"claude_session_id": "fixture-history-parent"}
+                    if instance.endswith("-000000000385"):
+                        parent.replying = True
+                    source = Chat("00000000-0000-4000-8000-000000009001")
+                    source.title = "Source notes"
+                    source.mention_metadata = {"claude_session_id": "fixture-history-source"}
+                    no_history = Chat("00000000-0000-4000-8000-000000009002")
+                    no_history.title = "Source without history"
+                    no_history.mention_metadata = {"claude_session_id": ""}
+                    self.server.instances[instance] = {c.sid: c for c in (parent, source, no_history)}
+                if instance.endswith(("-000000000386", "-000000000387")):
+                    c = Chat("sample")
+                    c.menu_updated = 101
+                    c.menu_keep = False
+                    c.menu_freq = {"sid": c.sid, "enabled": False, "interval_seconds": 600, "message": "",
+                                   "skip_while_replying": True, "ignore_past_conversation": False,
+                                   "next_fire_at": None, "last_fired_at": None}
+                    c.mention_metadata = {"claude_session_id": "fixture-menu-history"}
+                    c.menu_shares = 0
+                    self.server.instances[instance] = {c.sid: c}
                 if instance.endswith("-000000000114"):
                     card = self.server.instances[instance]["sample"]
                     card.turns = [card.turn("assistant", '<workflow id="fixture"><phase><result>Nested ready</result></phase><status>Done</status></workflow>\nTrailing prose')]
@@ -513,6 +540,9 @@ class Handler(BaseHTTPRequestHandler):
             artifacts = [{"id": "sample-art", "title": "Sample notes", "kind": "markdown"}]
             if path[1] == "sample":
                 artifacts.append({"id": "report-art", "title": "Change report", "kind": "html"})
+            if any(suffix in instance for suffix in ("-000000000381/", "-000000000382/", "-000000000383/", "-000000000384/", "-000000000385/")):
+                artifacts = [{"id": "sample-art", "title": "Sample notes", "kind": "markdown",
+                              "type": "markdown", "path": "tm_data/artifacts/sample-art", "revision": "fixture-r1"}]
             return self.reply(200, {"artifacts": artifacts})
         if path == ["system", "status"]:
             return self.reply(200, {
@@ -685,7 +715,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == ["claudes", "groups"]:
             return self.reply(200, {"groups": [{"id": "alpha", "name": "Design"}, {"id": "beta", "name": "Research"}]})
         if path == ["claudes", "runners"]:
-            return self.reply(200, {"runners": [{"id": "sdk", "label": "Claude SDK", "transport": "headless-ndjson"}]})
+            runner = {"id": "sdk", "label": "Claude SDK", "transport": "headless-ndjson"}
+            if instance.endswith(("-000000000381", "-000000000382", "-000000000383", "-000000000384", "-000000000385")):
+                runner.update(available=True, features={"fork": {"status": "native"}})
+            if instance.endswith(("-000000000386", "-000000000387")):
+                runner.update(available=True)
+                return self.reply(200, {"runners": [runner, {"id": "codex", "label": "Codex",
+                    "transport": "headless-ndjson", "available": True}]})
+            return self.reply(200, {"runners": [runner]})
         if path == ["settings", "env-profiles", "names"]:
             return self.reply(200, {"names": ["Lab fixture"]})
         if path == ["claudes", "search"]:
@@ -701,9 +738,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"path": "/test", "parent": "/", "entries": [{"name": "project", "path": "/test/project"}]})
 
         if path in (["claudes", "runners", "sdk"], ["claudes", "runners", "codex"]):
+            keys = ("compact", "model_set", "context_usage", "tasks", "server_info", "interrupt", "composer_modes", "effort_set", "thinking_set") if path[-1] == "sdk" else ("model_set", "effort_set")
+            if instance.endswith(("-000000000381", "-000000000382", "-000000000383", "-000000000384", "-000000000385")):
+                keys += ("fork",)
             return self.reply(200, {"id": path[-1], "transport": "headless-ndjson",
+                **({"available": True} if instance.endswith(("-000000000386", "-000000000387")) else {}),
                 "metadata": {"skill_command_prefix": "$" if instance == "/blue" else "/"}, "features":
-                {key: {"status": "native"} for key in (("compact", "model_set", "context_usage", "tasks", "server_info", "interrupt", "composer_modes", "effort_set", "thinking_set") if path[-1] == "sdk" else ("model_set", "effort_set"))}})
+                {key: {"status": "native"} for key in keys}})
         if instance.endswith("00000000-0000-4000-8000-000000000003") and len(path) >= 2 and path[0] == "claudes":
             if path[1] == "runner-models":
                 time.sleep(8)
@@ -719,6 +760,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         chat = chats[path[1]]
         action = "/".join(path[2:])
+        if hasattr(chat, "menu_freq"):
+            if action == "freq":
+                return self.reply(200, chat.menu_freq)
+            if action == "fixture-menu-status":
+                return self.reply(200, {"keep": chat.menu_keep, "freq": chat.menu_freq,
+                    "share_count": chat.menu_shares, "title": chat.title, "runner": chat.runner})
+            if action == "export":
+                data = b"# Synthetic transcript\n\nThis is a test only."
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
         if instance.endswith("00000000-0000-4000-8000-000000000094") and action in ("memory", "timeline", "reports"):
             # Let the contents arrive while the user is paging.
             time.sleep(2.5)
@@ -1119,6 +1174,48 @@ class Handler(BaseHTTPRequestHandler):
         if len(path) < 2 or path[0] != "claudes" or path[1] not in chats:
             return self.reply(404, {})
         chat = chats[path[1]]
+        if hasattr(chat, "menu_freq"):
+            action = "/".join(path[2:])
+            if self.command == "POST" and action == "share":
+                chat.menu_shares += 1
+                return self.reply(200, {"token":"0123456789abcdef","url":"/share/0123456789abcdef",
+                    "turns": 3, "size": 196})
+            if self.command == "POST" and action == "auto-title":
+                if parse_qs(urlsplit(self.path).query) != {"force": ["1"]} or chat.title_locked:
+                    return self.reply(409, {})
+                chat.title = "Generated fixture title"
+                chat.menu_updated += 1
+                return self.reply(200, {"title": chat.title, "rounds": 3})
+            if self.command == "POST" and action == "kill":
+                if parse_qs(urlsplit(self.path).query) != {"sig": ["TERM"]}:
+                    return self.reply(400, {})
+                chat.menu_keep = False
+                chat.running = False
+                chat.replying = False
+                return self.reply(200, {"killed": True, "signal": "SIGTERM"})
+            if self.command == "DELETE" and not action:
+                chats.pop(chat.sid)
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.command == "PUT" and action == "freq":
+                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if set(payload) != {"enabled", "interval_seconds", "message", "skip_while_replying", "ignore_past_conversation"}:
+                    return self.reply(400, {})
+                chat.menu_freq.update(payload)
+                chat.menu_freq["next_fire_at"] = 2000000000 if payload["enabled"] else None
+                return self.reply(200, chat.menu_freq)
+            if self.command == "PATCH" and not action:
+                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                if set(payload) == {"keep_running"} and type(payload["keep_running"]) is bool:
+                    chat.menu_keep = payload["keep_running"]
+                elif set(payload) == {"runner"} and not chat.running and not chat.menu_keep:
+                    chat.runner = payload["runner"]
+                else:
+                    return self.reply(400, {})
+                chat.menu_updated += 1
+                return self.reply(200, chat.state())
         if self.command == "POST" and chat.sid == "pi-question" and path[2:] == ["runner", "ui-answer"]:
             size = int(self.headers.get("Content-Length", 0))
             fields = json.loads(self.rfile.read(size))
@@ -1273,6 +1370,29 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"detail": "Invalid thinking budget"})
                 chat.max_thinking = "" if budget is None else str(budget)
                 return self.reply(200, {"ok": True, "max_thinking_tokens": budget})
+            if self.command == "POST" and chat.sid == "sample" and instance.endswith("-000000000382") and path[2:] == ["spawn-subagent"]:
+                expected = {"fork_from_sid": "00000000-0000-4000-8000-000000009001", "prompt": "Ask"}
+                if payload != expected or 52 in chat.test_workers:
+                    return self.reply(400, {"detail": "Wrong or duplicate mention worker request"})
+                snap = {"id": 52, "parent_sid": "sample", "branched_from_sid": expected["fork_from_sid"],
+                        "status": "done", "title": "Mention worker fixture", "runner": "sdk",
+                        "final_summary": "Independent mention result"}
+                chat.test_workers[52] = snap
+                result = chat.turn("assistant", "Mention worker created exactly once")
+                chat.turns.append(result)
+                chat.frames.append({"type": "jsonl", "events": [result]})
+                chat.condition.notify_all()
+                return self.reply(201, snap)
+            if self.command == "POST" and chat.sid == "sample" and instance.endswith("-000000000383") and path[2:] == ["fork"]:
+                if payload != {} or "mention-branch" in chats:
+                    return self.reply(400, {"detail": "Wrong or duplicate self-fork"})
+                branch = Chat("mention-branch")
+                branch.title = "Mention branch"
+                branch.group_id = chat.group_id
+                branch.mention_metadata = {"claude_session_id": "fixture-history-branch", "forked_from_sid": "sample"}
+                branch.turns = [Chat.turn("assistant", "Inherited source context")]
+                chats[branch.sid] = branch
+                return self.reply(201, branch.state())
             if self.command == "POST" and chat.sid == "fork-recovery" and path[2:] == ["spawn-subagent"]:
                 if payload != {"fork_from_sid": chat.sid, "fork_up_to_message_id": chat.turns[0]["uuid"],
                                "prompt": "[mode:ask] Why?", "title": "Ask: Why?", "inject_result": False}:
@@ -1308,6 +1428,17 @@ class Handler(BaseHTTPRequestHandler):
                 msg = payload.get("message", "").strip()
                 if not msg:
                     return self.reply(400, {})
+                if instance.endswith("-000000000385"):
+                    try:
+                        frame, question = msg.split("\n</tm-artifact-context>\n", 1)
+                        ref = json.loads(frame.removeprefix("<tm-artifact-context>\n"))
+                        exact = ref["artifacts"][0]
+                        if (ref["sid"] != "sample" or exact["id"] != "sample-art" or
+                                exact["source"] != "explicit-mention" or exact["revision"] != "fixture-r1" or
+                                question not in ("Inspect", "Inspect carefully")):
+                            return self.reply(400, {"detail": "Wrong queued artifact reference"})
+                    except (ValueError, KeyError, IndexError, json.JSONDecodeError):
+                        return self.reply(400, {"detail": "Missing queued artifact reference"})
                 chat.queue.append(msg)
                 return self.reply(200, {"count": len(chat.queue), "queue": chat.queue})
             if self.command == "POST" and path[2:] == ["pins"]:
@@ -1320,6 +1451,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"ok": True, "runner": chat.runner})
             if self.command == "POST" and path[2:] == ["sdk", "message"]:
                 message = payload.get("text", "")
+                if instance.endswith("-000000000381") and "Inspect" in message:
+                    try:
+                        frame, question = message.split("\n</tm-artifact-context>\n", 1)
+                        context = json.loads(frame.removeprefix("<tm-artifact-context>\n"))
+                    except (ValueError, json.JSONDecodeError):
+                        return self.reply(400, {"detail": "Missing verified artifact envelope"})
+                    expected = {"protocol": 1, "sid": "sample", "artifacts": [
+                        {"id": "sample-art", "title": "Sample notes", "type": "markdown",
+                         "path": "tm_data/artifacts/sample-art", "revision": "fixture-r1", "source": "explicit-mention"}]}
+                    if context != expected or question != "Inspect":
+                        return self.reply(400, {"detail": "Wrong artifact metadata or body"})
+                if instance.endswith(("-000000000381", "-000000000382", "-000000000383", "-000000000384", "-000000000385")) and "@[" in message:
+                    return self.reply(400, {"detail": "Raw mention token must not reach normal send"})
                 if message == "fixture accepted before response was lost":
                     # Canonical history is the only evidence of receipt for this case.
                     chat.turns.append(chat.turn("user", message))

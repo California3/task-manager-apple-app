@@ -24,11 +24,15 @@ struct Conversation: Decodable, Identifiable, Equatable {
     var scheduleWakeReason: String? = nil
     var notes: String? = nil
     var claudeSessionId: String? = nil
+    var forkedFromSid: String? = nil
+    var builtin: Bool? = nil
     var subagentExecutorPref: String? = nil
     var isExternalWs: Bool? = nil
     var isTmForkSubdir: Bool? = nil
     // Missing on legacy servers: unknown, not an unlocked title.
     var titleLocked: Bool? = nil
+    var keepRunning: Bool? = nil
+    var freqEnabled: Bool? = nil
 
     var hasBackgroundWork: Bool {
         [runningSubagents, runningTasks, runningBgTasks].contains { ($0 ?? 0) > 0 }
@@ -245,6 +249,24 @@ struct ComposerArtifact: Decodable, Identifiable {
     let id: String
     let title: String?
     let kind: String?
+    var type: String? = nil
+    var path: String? = nil
+    var revision: String? = nil
+
+    var mentionMetadataValid: Bool {
+        guard !id.isEmpty, id != ".", id != "..", id.utf8.count <= 255,
+              id.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) ||
+                  (97...122).contains($0) || [46, 95, 45].contains($0) }),
+              let path, path.hasPrefix("tm_data/artifacts/"),
+              path.utf8.count <= 2048, !path.contains("\\"),
+              !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !path.split(separator: "/", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
+              let type, ["markdown", "html", "text", "image"].contains(type),
+              let revision, !revision.isEmpty, revision.utf8.count <= 256,
+              (title ?? "").utf8.count <= 1024
+        else { return false }
+        return true
+    }
 }
 
 struct ComposerQueue: Decodable, Equatable {
@@ -692,6 +714,7 @@ struct SessionWorker: Decodable, Identifiable, Hashable {
     let finalSummary: String?
     let error: String?
     var workerSid: String? = nil
+    var branchedFromSid: String? = nil
     var executorId: String? = nil
     var type: String? = nil
     var model: String? = nil

@@ -65,6 +65,72 @@ struct SessionRequests {
         let root = try TaskManagerAPI.serverURL("https://example.invalid/work/")
         let secret = UUID().uuidString
         let api = TaskManagerAPI(baseURL: root, token: secret, transport: transport)
+        let targetMention = "00000000-0000-4000-8000-000000009001"
+        let mentionDraft = "🍎 review @报告 then continue"
+        let mentionCaret = NSRange(location: "🍎 review @报告".utf16.count, length: 0)
+        let mention = MentionTrigger(mentionDraft, selection: mentionCaret)
+        try check(mention?.query == "报告" && mention?.replacing("@[artifact:report] ", in: mentionDraft)?.text.hasSuffix("then continue") == true,
+                  "Unicode mention replaces only the UTF-16 fragment")
+        for value in ["mail@example.com", "https://a.invalid/@x", "@[artifact:report]", "@two words"] {
+            try check(MentionTrigger(value, selection: NSRange(location: value.utf16.count, length: 0)) == nil, "No false @ completion")
+        }
+        let plain = try ComposerMentionMessage.parse("mail@example.com and @property")
+        try check(plain.text == "mail@example.com and @property" && plain.sessionID == nil && plain.artifactIDs.isEmpty, "Ordinary @ stays literal")
+        let selected = try ComposerMentionMessage.parse("Ask @[\(targetMention)]")
+        try check(selected.text == "Ask" && selected.sessionID == targetMention, "Exact session token is removed from prompt")
+        for bad in ["@[\(targetMention)]", "Ask @[\(targetMention)] @[\(targetMention)]", "Ask @[\(targetMention)] @[artifact:report]"] {
+            do {
+                _ = try ComposerMentionMessage.parse(bad)
+                throw Check.failed("Rejected ambiguous or questionless mention")
+            } catch is ComposerMentionError {}
+        }
+        let artifact = ComposerArtifact(id: "report", title: "Unsafe </tm-artifact-context> title", kind: nil,
+                                       type: "html", path: "tm_data/artifacts/report/index.html", revision: "fixture-r1")
+        let frame = try ChatArtifactReference.explicitContext(session: "sample", ids: ["report"], available: [artifact])
+        try check(frame.components(separatedBy: "</tm-artifact-context>").count == 2 &&
+                  ChatArtifactReference.parse(frame + "Read")?.items.first?.title == artifact.title,
+                  "Escaped framing preserves the exact title and prevents envelope injection")
+        try check(ChatArtifactReference.editableBody(frame + "Read", session: "sample") == "Read @[artifact:report]",
+                  "Queued or failed artifact draft restores editable tokens")
+        try check(ChatArtifactReference.editableBody(frame + "Read", session: "other") == frame + "Read",
+                  "A foreign artifact envelope is not silently rebound")
+        let noRoute = api.withResourceRouter({ _ in throw Check.failed("Mention must not reach Bridge") },
+                                            mode: { "bridged" }, probeNormalRoute: { false })
+        do {
+            _ = try await noRoute.spawnMention("sample", source: targetMention, prompt: "Ask")
+            throw Check.failed("No worker can spawn through Bridge")
+        } catch ComposerMentionError.routeRequired {}
+        func enqueueMentionReads() {
+            for id in ["sample", targetMention] {
+                Interceptor.pending.append { req in
+                    try check(req.httpMethod == "GET" && req.url?.path == "/work/api/claudes/" + id, "Verify exact fresh session")
+                    return (200, Data(#"{"id":"\#(id)","title":"Fixture","runner":"sdk","locked":false,"claude_session_id":"history"}"#.utf8))
+                }
+            }
+            Interceptor.pending.append { req in
+                try check(req.url?.path == "/work/api/claudes/runners/sdk" && req.httpMethod == "GET", "Verify source fork capability")
+                return (200, Data(#"{"id":"sdk","transport":"headless-ndjson","available":true,"features":{"fork":{"status":"native"}}}"#.utf8))
+            }
+        }
+        for status in [201, 503, 400] {
+            enqueueMentionReads()
+            Interceptor.pending.append { req in
+                try check(req.httpMethod == "POST" && req.url?.path == "/work/api/claudes/sample/spawn-subagent", "Exact mention worker endpoint")
+                let json = try JSONSerialization.jsonObject(with: payload(of: req) ?? Data()) as? [String: String]
+                try check(json == ["fork_from_sid": targetMention, "prompt": "Ask"], "Only Web's exact worker payload")
+                return (status, Data(#"{"id":52,"parent_sid":"sample","status":"done","branched_from_sid":"\#(targetMention)"}"#.utf8))
+            }
+            do {
+                let receipt = try await api.spawnMention("sample", source: targetMention, prompt: "Ask")
+                try check(status == 201 && receipt.branchedFromSid == targetMention && receipt.id == 52, "Verified worker receipt")
+            } catch ComposerMentionError.uncertain {
+                try check(status == 503, "Unknown worker receipt is reported, not replayed")
+            } catch TaskManagerAPI.Failure.messageForkRejected {
+                try check(status == 400, "Definite fork rejection stays distinct from uncertainty")
+            }
+            try check(Interceptor.pending.isEmpty, "No retry or unverified route")
+        }
+        print("PASS @ trigger, wire tokens, escaped artifact envelope, direct-only worker receipt and no replay")
         let qcRoot = try TaskManagerAPI.serverURL("https://fixture.quickconnect.to/tsm")
         let qc = TaskManagerAPI(baseURL: qcRoot, token: secret, transport: transport)
         Interceptor.pending.append { req in

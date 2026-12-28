@@ -91,6 +91,7 @@ struct HomeDashboardView: View {
     let api: TaskManagerAPI
     let isVisible: Bool
     @Binding var usesReadingSurface: Bool
+    @Binding var requestedSearch: Bool
     let open: (HomeDestination) -> Void
     let openSettings: () -> Void
 
@@ -111,6 +112,7 @@ struct HomeDashboardView: View {
     @State private var detailShowsMailSettings = false
     @AppStorage("tm-home-card-order-v1") private var savedLayout = ""
     @State private var layoutEdit: LayoutEdit?
+    @State private var searchingWorkspace = false
     private struct LayoutEdit: Identifiable {
         let id = UUID()
         let cards: [Section]
@@ -354,6 +356,10 @@ struct HomeDashboardView: View {
                     DuoHorizontalDivisionProbe(observesHinge: partiallyOpen) { horizontalDivision = $0 }
                 }
             }
+            .navigationDestination(isPresented: $searchingWorkspace) {
+                HomeSearchView(api: api, isVisible: isVisible, usesReadingSurface: $usesReadingSurface,
+                               open: openSearchResult, openSettings: openSettings)
+            }
             .navigationDestination(item: $openedMail) { target in
                 NativeMailView(api: api, showsMailSettings: $detailShowsMailSettings, homeMessage: target)
                     .background(palette.detail.ignoresSafeArea(.container))
@@ -394,14 +400,17 @@ struct HomeDashboardView: View {
         .fullScreenCover(item: $openedNote) { target in
             NotebookWorkspace(api: api, homeTarget: target) { openedNote = nil }
         }
+        .onChange(of: isVisible && requestedSearch && openedMail == nil && openedNote == nil && openedInspector == nil && layoutEdit == nil, initial: true) { _, ready in
+            if ready { requestedSearch = false; searchingWorkspace = true }
+        }
         .onChange(of: openedMail != nil && !detailShowsMailSettings, initial: true) { _, reading in
             usesReadingSurface = reading
         }
         .onChange(of: openedMail) { _, route in
             if route == nil { detailShowsMailSettings = false }
         }
-        .task(id: isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil) {
-            guard isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil else { return }
+        .task(id: isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil && !searchingWorkspace) {
+            guard isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil && !searchingWorkspace else { return }
             // Lifecycle-bound, read-only polling. Other tabs and background
             // scenes do not keep the dashboard querying the server.
             while !Task.isCancelled {
@@ -546,6 +555,22 @@ struct HomeDashboardView: View {
                 Spacer(minLength: 0)
                 if running { ProgressView().controlSize(.small).accessibilityLabel("Refreshing") }
             }
+            Button {
+                searchingWorkspace = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").font(.body.weight(.medium))
+                    Text("Search workspace").font(.body)
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(.secondary)
+                .padding(12)
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 14))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("home-global-search-entry")
             let columns = typeSize.isAccessibilitySize || width < 295 ? 1 : (width >= 650 ? 4 : 2)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 0), spacing: 10), count: columns), spacing: 10) {
                 summaryTile("Awaiting", count: slices[.chats]?.primaryCount,
@@ -705,6 +730,18 @@ struct HomeDashboardView: View {
         .background(palette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
+    private func openSearchResult(_ target: HomeSearchTarget) {
+        switch target {
+        case .entity(let entity):
+            searchingWorkspace = false
+            open(.entity(entity))
+        case .todo(let id): openedInspector = .todo(id)
+        case .file(let id): openedInspector = .file(id)
+        case .mail(let value): openedMail = value
+        case .notebook(let target): openedNote = target
+        }
+    }
+
     private func activityRow(_ entry: Entry) -> some View {
         Button {
             if let mail = entry.mailTarget { openedMail = mail }
@@ -838,7 +875,7 @@ struct HomeDashboardView: View {
     }
 
     @MainActor private func refresh(force: Bool) async {
-        guard !running, isVisible, scenePhase == .active, openedMail == nil, openedNote == nil, !Task.isCancelled else { return }
+        guard !running, isVisible, scenePhase == .active, openedMail == nil, openedNote == nil, !searchingWorkspace, !Task.isCancelled else { return }
         running = true
         defer { running = false }
 

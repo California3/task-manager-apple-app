@@ -1038,6 +1038,12 @@ struct TaskManagerAPI {
         return state
     }
 
+    func mentionRunnerCatalog() async throws -> [RunnerControls] {
+        struct Catalog: Decodable { let runners: [RunnerControls] }
+        let catalog: Catalog = try await request(["api", "claudes", "runners"])
+        return catalog.runners
+    }
+
     func controls(for runner: String) async throws -> RunnerControls {
         let descriptor: RunnerControls = try await request(["api", "claudes", "runners", runner])
         guard descriptor.id == runner else { throw Failure.invalidResponse }
@@ -1323,6 +1329,111 @@ struct TaskManagerAPI {
         let branch: Conversation = try await request(["api", "claudes", sid, "fork"], body: JSONEncoder().encode(payload))
         guard !branch.id.isEmpty, branch.id != sid else { throw Failure.invalidResponse }
         return branch
+    }
+
+    /// A reference can create a distinct conversation or worker. Never
+    /// dispatch these mutations via iCloud, and never replay unknown receipts.
+    private func mentionRoute() async throws -> TaskManagerAPI {
+        let route = await materializedNormalRoute() ?? self
+        guard !route.hasDeferredNormalRoute, await route.currentRouteMode() == "connected",
+              await route.normalRouteAvailable(), await route.currentRouteMode() == "connected" else {
+            throw ComposerMentionError.routeRequired
+        }
+        return route
+    }
+
+    private func directMentionRead<Value: Decodable>(_ segments: [String]) async throws -> Value {
+        let response = try await directResourceResponse(.init(segments: segments, query: [],
+            method: "GET", body: nil, contentType: nil, headers: [:], rawText: false,
+            timeout: 15, includeToken: true))
+        return try decode(Value.self, from: response.data, status: response.status)
+    }
+
+    private func mentionSession(_ sid: String, requiresFork: Bool) async throws -> Conversation {
+        let value: Conversation = try await directMentionRead(["api", "claudes", sid])
+        guard value.id == sid, value.locked == false, value.builtin != true,
+              value.id != "agents", !value.id.hasPrefix("agents:") else { throw ComposerMentionError.unsupportedSource }
+        if requiresFork {
+            guard let runner = value.runner, !(value.claudeSessionId ?? "").isEmpty else {
+                throw ComposerMentionError.unsupportedSource
+            }
+            let controls: RunnerControls = try await directMentionRead(["api", "claudes", "runners", runner])
+            guard controls.id == runner, controls.available != false,
+                  (controls.features?["fork"] ?? controls.capabilities?["fork"])?.supported == true else {
+                throw ComposerMentionError.unsupportedSource
+            }
+        }
+        return value
+    }
+
+    func forkMention(_ sid: String) async throws -> Conversation {
+        let route = try await mentionRoute()
+        _ = try await route.mentionSession(sid, requiresFork: true)
+        guard await route.currentRouteMode() == "connected", !Task.isCancelled else {
+            throw ComposerMentionError.routeRequired
+        }
+        do {
+            let response = try await route.directResourceResponse(.init(
+                segments: ["api", "claudes", sid, "fork"], query: [], method: "POST",
+                body: Data("{}".utf8), contentType: nil, headers: [:], rawText: false,
+                timeout: 30, includeToken: true))
+            let result = try route.decode(Conversation.self, from: response.data, status: response.status)
+            guard !result.id.isEmpty, result.id != sid, result.forkedFromSid == sid else {
+                throw ComposerMentionError.uncertain
+            }
+            return result
+        } catch {
+            if Self.sendResultIsUncertain(error) { throw ComposerMentionError.uncertain }
+            throw error
+        }
+    }
+
+    func spawnMention(_ sid: String, source target: String, prompt: String) async throws -> SessionWorker {
+        guard UUID(uuidString: target) != nil, sid != target, !prompt.isEmpty, prompt.count <= 16_000 else {
+            throw ComposerMentionError.unsupportedSource
+        }
+        let route = try await mentionRoute()
+        _ = try await route.mentionSession(sid, requiresFork: false)
+        _ = try await route.mentionSession(target, requiresFork: true)
+        guard await route.currentRouteMode() == "connected", !Task.isCancelled else {
+            throw ComposerMentionError.routeRequired
+        }
+        let body = try JSONEncoder().encode(["fork_from_sid": target, "prompt": prompt])
+        do {
+            let response = try await route.directResourceResponse(.init(
+                segments: ["api", "claudes", sid, "spawn-subagent"], query: [], method: "POST",
+                body: body, contentType: nil, headers: [:], rawText: false, timeout: 30, includeToken: true))
+            if [400, 404, 409, 422].contains(response.status) {
+                throw Self.messageForkRejection(status: response.status, data: response.data)
+            }
+            let worker = try route.decode(SessionWorker.self, from: response.data, status: response.status)
+            guard worker.parentSid == sid, worker.branchedFromSid == target, worker.id > 0 else {
+                throw ComposerMentionError.uncertain
+            }
+            return worker
+        } catch {
+            // A structured 4xx is a definite rejection, not an ambiguous
+            // transport outcome. Preserve its bounded actionable explanation.
+            if let failure = error as? Failure {
+                switch failure {
+                case .messageForkRejected, .messageForkRequiresLocalExecutor: throw failure
+                default: break
+                }
+            }
+            if Self.sendResultIsUncertain(error) { throw ComposerMentionError.uncertain }
+            throw error
+        }
+    }
+
+    func verifiedMentionArtifacts(_ sid: String, ids: [String]) async throws -> String {
+        struct Plugin: Decodable { let running: Bool; let hasHttp: Bool }
+        struct List: Decodable { let artifacts: [ComposerArtifact] }
+        let route = try await mentionRoute()
+        _ = try await route.mentionSession(sid, requiresFork: false)
+        let plugin: Plugin = try await route.directMentionRead(["api", "plugins", "artifacts"])
+        guard plugin.running, plugin.hasHttp else { throw ComposerMentionError.unknownArtifact }
+        let result: List = try await route.directMentionRead(["plugins", "artifacts", "api", "sessions", sid, "artifacts"])
+        return try ChatArtifactReference.explicitContext(session: sid, ids: ids, available: result.artifacts)
     }
 
     struct NoContent: Decodable {}

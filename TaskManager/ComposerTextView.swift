@@ -78,6 +78,7 @@ final class CompletionTextView: UITextView {
         switch ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] {
         case "00000000-0000-4000-8000-000000000358": return "中文排队"
         case "00000000-0000-4000-8000-000000000359": return "中文分支"
+        case "00000000-0000-4000-8000-000000000386": return String(repeating: "中文长文本", count: 20)
         default: return nil
         }
     }
@@ -328,7 +329,11 @@ struct ComposerTextView: UIViewRepresentable {
         }
         let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
         if !expanded {
-            context.coordinator.reportMultiline(measured.height > ceil(lineHeight + insets) + 1)
+            // UIKit can measure its one-line minimum (44pt) slightly
+            // taller than font metrics plus insets. Only genuine wrapped
+            // or explicit extra lines should expose the expand control.
+            let oneLine = max(44, ceil(lineHeight + insets))
+            context.coordinator.reportMultiline(measured.height > oneLine + 1)
         }
         let fourLines = ceil(lineHeight * 4 + insets)
         return CGSize(width: width, height: min(max(44, measured.height), fourLines))

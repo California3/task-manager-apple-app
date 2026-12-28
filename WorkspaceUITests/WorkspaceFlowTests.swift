@@ -2593,6 +2593,147 @@ final class WorkspaceFlowTests: XCTestCase {
         #endif
     }
 
+    @MainActor private func prepareMentionEditor(_ app: XCUIApplication) {
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        waitUntil("The keyboard and native editor are visibly docked before selecting completion.") {
+            keyboard.frame.height > 100 && keyboard.frame.minY < app.windows.firstMatch.frame.maxY - 100
+                && editor.frame.maxY < keyboard.frame.minY - 50
+        }
+    }
+
+    @MainActor private func waitForMentionOption(_ option: XCUIElement, in app: XCUIApplication) {
+        XCTAssertTrue(option.waitForExistence(timeout: 10))
+        // On iPad the accessibility snapshot can expose the new picker before
+        // keyboard safe-area layout finishes. Test a real, visible touch target
+        // after the transition rather than transient covered coordinates.
+        let keyboard = app.keyboards.firstMatch
+        waitUntil("The mention option is hittable above the keyboard.") {
+            option.isEnabled && option.isHittable && option.frame.midY < keyboard.frame.minY - 50
+        }
+    }
+
+    @MainActor
+    func testMentionArtifactUsesVerifiedMetadata() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000381")
+        prepareMentionEditor(app)
+        let editor = app.textViews["chat-composer"]
+        editor.typeText("Inspect @Sample")
+        let option = app.buttons["completion-@[artifact:sample-art]"]
+        waitForMentionOption(option, in: app)
+        capture("Native artifact @ suggestions")
+        option.tap()
+        waitForValue("Inspect @[artifact:sample-art] ", in: editor)
+        XCTAssertFalse(chatRows(app, containing: "Inspect").firstMatch.exists, "Selection does not send")
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(chatRows(app, containing: "Inspect").firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["chat-artifact-reference-sample-art"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(chatRows(app, containing: "@[artifact:sample-art]").firstMatch.exists)
+        // A normal email address must never trigger @ or launch a worker.
+        editor.tap()
+        editor.typeText("mail@example.com")
+        waitForValue("mail@example.com", in: editor)
+        XCTAssertFalse(option.exists)
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(chatRows(app, containing: "Received mail@example.com").firstMatch.waitForExistence(timeout: 12))
+    }
+
+    @MainActor
+    func testMentionOtherSessionCreatesExactWorker() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000382")
+        prepareMentionEditor(app)
+        let editor = app.textViews["chat-composer"]
+        editor.typeText("Ask @Source")
+        let source = "00000000-0000-4000-8000-000000009001"
+        let option = app.buttons["completion-@[\(source)]"]
+        let noHistory = app.buttons["completion-@[00000000-0000-4000-8000-000000009002]"]
+        waitForMentionOption(option, in: app)
+        XCTAssertTrue(noHistory.exists)
+        XCTAssertFalse(noHistory.isEnabled)
+        capture("Native conversation @ suggestions")
+        option.tap()
+        waitForValue("Ask @[\(source)] ", in: editor)
+        XCTAssertFalse(chatRows(app, containing: "Mention worker created exactly once").firstMatch.exists)
+        app.buttons["chat-send"].tap()
+        XCTAssertTrue(chatRows(app, containing: "Mention worker created exactly once").firstMatch.waitForExistence(timeout: 12))
+        XCTAssertFalse(chatRows(app, containing: "@[\(source)]").firstMatch.exists)
+    }
+
+    @MainActor
+    func testMentionSelfForkCarriesUnsentDraft() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000383")
+        prepareMentionEditor(app)
+        let editor = app.textViews["chat-composer"]
+        editor.typeText("Carry this draft @Sample")
+        let option = app.buttons["completion-@[sample]"]
+        waitForMentionOption(option, in: app)
+        option.tap()
+        XCTAssertTrue(chatRows(app, containing: "Inherited source context").firstMatch.waitForExistence(timeout: 15))
+        waitForValue("Carry this draft", in: app.textViews["chat-composer"])
+        XCTAssertFalse(chatRows(app, containing: "Received Carry this draft").firstMatch.exists, "Fork does not auto-send")
+        capture("Self branch with carried native draft")
+    }
+
+    @MainActor
+    func testMentionArtifactQueueRestoresEditableReference() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000385")
+        prepareMentionEditor(app)
+        let editor = app.textViews["chat-composer"]
+        editor.typeText("Inspect @Sample")
+        let option = app.buttons["completion-@[artifact:sample-art]"]
+        waitForMentionOption(option, in: app)
+        option.tap()
+        waitForValue("Inspect @[artifact:sample-art] ", in: editor)
+        let queue = app.buttons["chat-queue-send"]
+        XCTAssertTrue(queue.waitForExistence(timeout: 8))
+        queue.tap()
+        let chip = app.buttons["composer-queue"]
+        waitUntil("Exactly one referenced message is queued.") { chip.exists && badgeCount(of: chip) == 1 }
+        chip.tap()
+        XCTAssertTrue(app.staticTexts["Queued messages"].firstMatch.waitForExistence(timeout: 8))
+        let edit = app.buttons["chat-queue-edit-last"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 8))
+        edit.tap()
+        waitForValue("Inspect @[artifact:sample-art]", in: app.textViews["chat-composer"])
+        XCTAssertFalse(chip.exists)
+        capture("Editable queued artifact token")
+    }
+
+    @MainActor
+    func testMentionUnknownArtifactDoesNotSendOrEraseDraft() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000384")
+        prepareMentionEditor(app)
+        let editor = app.textViews["chat-composer"]
+        let draft = "Inspect @[artifact:missing]"
+        editor.typeText(draft)
+        waitForValue(draft, in: editor)
+        // This case tests reference rejection, not a moving keyboard hit
+        // target. Dismiss the software keyboard with the existing transcript
+        // gesture and verify the exact token still exists before actual Send.
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let keyboard = app.keyboards.firstMatch
+        let send = app.buttons["chat-send"]
+        waitUntil("The keyboard is dismissed and the actual send control is visible.") {
+            !keyboard.exists && send.isHittable && send.isEnabled
+        }
+        waitForValue(draft, in: editor)
+        send.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@",
+                     "An artifact reference is no longer available")).firstMatch.waitForExistence(timeout: 10))
+        waitForValue(draft, in: editor)
+        XCTAssertFalse(chatRows(app, containing: "Inspect").firstMatch.exists)
+    }
+
     @MainActor
     func testExpandedComposerKeepsNativeDraftAndCursor() throws {
         let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
@@ -2606,8 +2747,17 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertFalse(expand.exists, "An empty one-line composer has no expansion control.")
         editor.tap()
         XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
-        let original = "Expand this draft\nKeep my cursor\nThird line\nFourth line"
-        editor.typeText(original)
+        let firstLine = "Expand this draft"
+        editor.typeText(firstLine)
+        waitForValue(firstLine + " [\(firstLine.utf16.count),0]", in: editor)
+        XCTAssertLessThanOrEqual(editor.frame.height, 49)
+        let unexpectedExpansion = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true"), object: expand)
+        unexpectedExpansion.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [unexpectedExpansion], timeout: 1), .completed,
+                       "A real one-line draft must not show an expansion control.")
+        let additionalLines = "\nKeep my cursor\nThird line\nFourth line"
+        let original = firstLine + additionalLines
+        editor.typeText(additionalLines)
         let count = original.utf16.count
         waitForValue(original + " [\(count),0]", in: editor)
         XCTAssertTrue(expand.waitForExistence(timeout: 8))
@@ -2635,6 +2785,22 @@ final class WorkspaceFlowTests: XCTestCase {
         waitUntil("A consumed draft returns to the compact editor.") {
             !collapse.exists && editor.frame.height <= 49
         }
+    }
+
+    @MainActor
+    func testWrappedCJKComposerOffersExpansion() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000386")
+        let editor = app.textViews["chat-composer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        let wrapped = String(repeating: "中文长文本", count: 20)
+        let expand = app.buttons["composer-expand"]
+        waitUntil("Native wrapped CJK marked text grows and offers expansion.") {
+            (editor.value as? String)?.contains(wrapped + " [IME HELD]") == true
+                && editor.frame.height > 65 && expand.exists
+        }
+        capture("Wrapped CJK native composer")
     }
 
     @MainActor
@@ -6221,6 +6387,104 @@ final class WorkspaceFlowTests: XCTestCase {
         if !older.exists || !older.isHittable { history.swipeDown(velocity: .slow) }
         XCTAssertTrue(older.waitForExistence(timeout: 8))
         XCTAssertTrue(older.isHittable)
+    }
+
+
+    @MainActor
+    func testSessionOverflowKeepTitleAndShareReview() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000386"
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false)
+        func choose(_ id: String) {
+            let menu = app.buttons["Conversation actions"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10), app.debugDescription)
+            menu.tap()
+            let item = app.buttons[id].firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 8), app.debugDescription)
+            // The compact native UIMenu has a shorter scrollable viewport
+            // than its AX tree. Bring lower actions visibly inside it.
+            if UIDevice.current.userInterfaceIdiom == .phone && id == "chat-menu-info" {
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.78, dy: 0.52))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.78, dy: 0.22))
+                start.press(forDuration: 0.12, thenDragTo: end)
+            }
+            // Wait for the native menu's opening animation, then hit the
+            // actual row rather than trusting its transient AX hit point.
+            Thread.sleep(forTimeInterval: 0.5)
+            XCTAssertTrue(item.isHittable, app.debugDescription)
+            item.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5)).tap()
+        }
+        choose("chat-menu-keep-running")
+        let keep = app.buttons["session-keep-running-apply"]
+        XCTAssertTrue(keep.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(keep.label, "Turn on Keep Running")
+        keep.tap()
+        let confirm = app.buttons["Confirm"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 6))
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["session-menu-notice"].waitForExistence(timeout: 8))
+        XCTAssertEqual(keep.label, "Turn off Keep Running")
+        app.buttons["Done"].firstMatch.tap()
+
+        choose("chat-menu-auto-title")
+        let title = app.buttons["session-auto-title-apply"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        title.tap()
+        let generate = app.buttons["Confirm title generation"].firstMatch
+        XCTAssertTrue(generate.waitForExistence(timeout: 6))
+        generate.tap()
+        XCTAssertTrue(app.staticTexts["session-menu-notice"].waitForExistence(timeout: 8))
+        app.buttons["Done"].firstMatch.tap()
+
+        choose("chat-menu-share")
+        let create = app.buttons["session-share-create"]
+        XCTAssertTrue(create.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertFalse(app.staticTexts["session-share-url"].exists)
+        create.tap()
+        XCTAssertTrue(app.buttons["Create link"].waitForExistence(timeout: 6))
+        app.buttons["Cancel"].firstMatch.tap()
+        XCTAssertFalse(app.staticTexts["session-share-url"].exists)
+        create.tap()
+        app.buttons["Create link"].tap()
+        XCTAssertTrue(app.staticTexts["session-share-url"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["session-share-copy"].exists)
+        capture("Session read-only snapshot review and explicit-copy action")
+        app.buttons["Done"].firstMatch.tap()
+
+        choose("chat-menu-info")
+        XCTAssertTrue(app.staticTexts["Task Manager session ID"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["sample"].exists)
+        XCTAssertTrue(app.staticTexts["/fixture/menu"].exists)
+        capture("Session info identifiers and workspace")
+    }
+
+    @MainActor
+    func testSessionOverflowFrequentSendExplicitSave() throws {
+        let fixture = String(UUID().uuidString.prefix(23)) + "-000000000387"
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false)
+        let menu = app.buttons["Conversation actions"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 10)); menu.tap()
+        let item = app.buttons["chat-menu-frequent-send"].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 8)); item.tap()
+        let enabled = app.switches["session-freq-enabled"].firstMatch
+        XCTAssertTrue(enabled.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(enabled.value as? String, "0")
+        enabled.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        XCTAssertEqual(enabled.value as? String, "1")
+        let message = app.textViews["session-freq-message"]
+        XCTAssertTrue(message.waitForExistence(timeout: 8))
+        message.tap(); message.typeText("Review fixture notes")
+        app.staticTexts["Schedule"].firstMatch.tap()
+        let save = app.buttons["session-freq-save"]
+        if !save.isHittable { app.swipeUp() }
+        XCTAssertTrue(save.waitForExistence(timeout: 8)); save.tap()
+        let confirm = app.buttons["Confirm schedule"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 8), app.debugDescription)
+        confirm.tap()
+        XCTAssertTrue(app.staticTexts["session-menu-notice"].waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["Next send"].exists)
+        capture("Server-confirmed recurring message schedule")
     }
 
 }

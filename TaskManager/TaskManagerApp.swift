@@ -73,6 +73,7 @@ private enum WorkspaceTab: String, CaseIterable {
 private struct CatalystWorkspaceActions {
     let canNavigate: Bool
     let openTab: (WorkspaceTab) -> Void
+    let openGlobalSearch: () -> Void
     let openSettings: () -> Void
 }
 
@@ -97,6 +98,9 @@ private struct CatalystWorkspaceMenu: Commands {
                     .disabled(actions?.canNavigate != true)
             }
             Divider()
+            Button("Global Search…") { actions?.openGlobalSearch() }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+                .disabled(actions?.canNavigate != true)
             Button("Connection Settings…") { actions?.openSettings() }
                 .keyboardShortcut(",", modifiers: .command)
                 .disabled(actions?.canNavigate != true)
@@ -170,6 +174,7 @@ private struct AppWindow: View {
     @State private var moreUsesReadingSurface = false
     @State private var requestedNotification: WorkspaceNotification?
     @State private var requestedHomeModule: HomeModuleShortcut?
+    @State private var requestedHomeSearch = false
     @State private var requestedEntity: WorkspaceNotificationNavigation?
     @State private var notificationWebPage: WorkspaceWebPresentation?
     @State private var workspaceArtifactPage: WorkspaceArtifactPresentation?
@@ -286,6 +291,11 @@ private struct AppWindow: View {
         .focusedSceneValue(\.catalystWorkspaceActions, CatalystWorkspaceActions(
             canNavigate: api != nil && !showingSettings && notificationWebPage == nil,
             openTab: { tab in guard api != nil, !showingSettings, notificationWebPage == nil else { return }; selectedTab = tab },
+            openGlobalSearch: {
+                guard api != nil, !showingSettings, notificationWebPage == nil, workspaceArtifactPage == nil else { return }
+                requestedHomeSearch = true
+                selectedTab = .home
+            },
             openSettings: { guard api != nil, !showingSettings, notificationWebPage == nil else { return }; showingSettings = true }
         ))
         #endif
@@ -500,6 +510,7 @@ private struct AppWindow: View {
         api = nil
         requestedNotification = nil
         requestedHomeModule = nil
+        requestedHomeSearch = false
         requestedEntity = nil
         notificationWebPage = nil
         restoringTailnet = false
@@ -599,7 +610,8 @@ private struct AppWindow: View {
         switch tab {
         case .home:
             HomeDashboardView(api: api, isVisible: selectedTab == .home && !showingSettings,
-                              usesReadingSurface: $homeUsesReadingSurface, open: { openHomeDestination($0, api: api) },
+                              usesReadingSurface: $homeUsesReadingSurface, requestedSearch: $requestedHomeSearch,
+                              open: { openHomeDestination($0, api: api) },
                               openSettings: { showingSettings = true })
         case .chats:
             ConversationsView(
@@ -640,6 +652,7 @@ private struct AppWindow: View {
             api = client
             requestedNotification = nil
             requestedHomeModule = nil
+            requestedHomeSearch = false
             requestedEntity = nil
             notificationWebPage = nil
             workspaceID = UUID()
@@ -654,6 +667,7 @@ private struct AppWindow: View {
             api = nil
             requestedNotification = nil
             requestedHomeModule = nil
+            requestedHomeSearch = false
             requestedEntity = nil
             notificationWebPage = nil
             workspaceID = UUID()

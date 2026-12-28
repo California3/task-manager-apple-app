@@ -88,6 +88,7 @@ struct SessionInfoView: View {
                     reasoningSection
                     SessionUsageSections(usage: usage, context: context, showsContext: state?.running == true && controls?.supports("context_usage") == true,
                                          loading: loadingUsage, usageError: usageError, contextError: contextError)
+                    SessionDiagnosticsSection(api: api, session: conversation, active: state?.running == true && state?.locked == false)
                 }
                 .widePageRail(.settings, paneOwnsBackground: embedded)
                 .scrollDismissesKeyboard(.interactively)

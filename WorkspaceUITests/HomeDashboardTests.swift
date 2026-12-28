@@ -3,6 +3,158 @@ import UIKit
 
 final class HomeDashboardTests: XCTestCase {
     @MainActor
+    func testGlobalSearchNativeGroupedResultsAndExactNavigation() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires isolated Home global search fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18553"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let entry = app.buttons["home-global-search-entry"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 12), app.debugDescription)
+        entry.tap()
+        let field = app.textFields["home-global-search-field"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        let submit = app.buttons["home-global-search-submit"].firstMatch
+        XCTAssertFalse(submit.isEnabled)
+        field.tap(); field.typeText("slow")
+        submit.tap()
+        // Replacing a submitted query invalidates the entire old generation.
+        field.tap()
+        let clear = app.buttons["Clear search"].firstMatch
+        if clear.exists { clear.tap() }
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
+        field.tap(); field.typeText("needle")
+        submit.tap()
+        let list = app.descendants(matching: .any)["home-global-search-results"].firstMatch
+        XCTAssertTrue(list.waitForExistence(timeout: 12))
+        func hit(_ suffix: String) -> XCUIElement { app.buttons["home-search-hit-" + suffix].firstMatch }
+        func reveal(_ element: XCUIElement) {
+            for _ in 0..<16 {
+                if element.exists && element.isHittable { return }
+                if element.exists && element.frame.midY < list.frame.minY { list.swipeDown(velocity: .slow) }
+                else { list.swipeUp(velocity: .slow) }
+            }
+            XCTAssertTrue(element.isHittable, app.debugDescription)
+        }
+        let chat = hit("chats-sample")
+        XCTAssertTrue(chat.waitForExistence(timeout: 18), app.debugDescription)
+        XCTAssertTrue(hit("messages-sample:needle-event").exists)
+        XCTAssertTrue(hit("pins-sample:needle-event").exists)
+        XCTAssertFalse(app.staticTexts["LOCKED PRIVATE SNIPPET"].exists)
+        XCTAssertFalse(app.staticTexts["MISSING PRIVATE SNIPPET"].exists)
+        XCTAssertFalse(app.staticTexts["STALE QUERY RESULT"].exists)
+        for suffix in ["wiki-needle-wiki", "tasks-job-sample", "todos-needle-todo", "files-needle-file", "mail-needle-primary:shared:opaque", "mail-needle-archive:shared:opaque", "notebook-needle-note"] {
+            reveal(hit(suffix))
+        }
+        let evidence = XCTAttachment(screenshot: app.screenshot())
+        evidence.name = "Home global search categories"
+        evidence.lifetime = .keepAlways; add(evidence)
+        // Same opaque provider ID in two mail accounts, with different
+        // change keys. The chosen account must open the exact message.
+        let archive = hit("mail-needle-archive:shared:opaque")
+        reveal(archive); archive.tap()
+        let subject = app.staticTexts["mail-message-subject"].firstMatch
+        XCTAssertTrue(subject.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertEqual(subject.label, "Needle archive message")
+        XCTAssertTrue(app.staticTexts["Exact needle-archive mail body"].firstMatch.exists)
+        XCTAssertFalse(app.staticTexts["Exact needle-primary mail body"].firstMatch.exists)
+        #endif
+    }
+
+    @MainActor
+    func testGlobalSearchOpensExactMessageEventAndNativeFile() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires isolated Home global search fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18553"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let entry = app.buttons["home-global-search-entry"].firstMatch
+        func start() {
+            XCTAssertTrue(entry.waitForExistence(timeout: 12)); entry.tap()
+            let field = app.textFields["home-global-search-field"].firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 8))
+            if !app.keyboards.firstMatch.exists { field.tap() }
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
+            // A single native keyboard Search action avoids two XCTest
+            // quiescence waits while the keyboard is still animating.
+            field.typeText("needle\n")
+        }
+        start()
+        let list = app.descendants(matching: .any)["home-global-search-results"].firstMatch
+        let file = app.buttons["home-search-hit-files-needle-file"].firstMatch
+        for _ in 0..<12 {
+            if file.isHittable { break }
+            if file.exists && file.frame.midY < list.frame.minY { list.swipeDown(velocity: .slow) }
+            else { list.swipeUp(velocity: .slow) }
+        }
+        XCTAssertTrue(file.isHittable, app.debugDescription); file.tap()
+        XCTAssertTrue(app.staticTexts["Exact global-search file metadata"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        let back = app.navigationBars.firstMatch.buttons.firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 8)); back.tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 12), app.debugDescription)
+        let message = app.buttons["home-search-hit-messages-sample:needle-event"].firstMatch
+        for _ in 0..<12 { if message.isHittable { break }; list.swipeDown(velocity: .slow) }
+        XCTAssertTrue(message.isHittable, app.debugDescription); message.tap()
+        XCTAssertTrue(app.staticTexts["Exact global-search message content"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        #endif
+    }
+    @MainActor
+    func testGlobalSearchMailBackRetainsSearchOnCompactScreen() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires isolated Home global search fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = UUID().uuidString
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18553"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        defer { app.terminate() }
+        let entry = app.buttons["home-global-search-entry"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 12)); entry.tap()
+        let field = app.textFields["home-global-search-field"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        if !app.keyboards.firstMatch.exists { field.tap() }
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
+        field.typeText("needle\n")
+        let list = app.descendants(matching: .any)["home-global-search-results"].firstMatch
+        XCTAssertTrue(list.waitForExistence(timeout: 10))
+        let archive = app.buttons["home-search-hit-mail-needle-archive:shared:opaque"].firstMatch
+        for _ in 0..<14 {
+            if archive.isHittable { break }
+            if archive.exists && archive.frame.midY < list.frame.minY { list.swipeDown(velocity: .slow) }
+            else { list.swipeUp(velocity: .slow) }
+        }
+        XCTAssertTrue(archive.isHittable, app.debugDescription); archive.tap()
+        let subject = app.staticTexts["mail-message-subject"].firstMatch
+        XCTAssertTrue(subject.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertEqual(subject.label, "Needle archive message")
+        XCTAssertTrue(app.staticTexts["Exact needle-archive mail body"].firstMatch.exists)
+        let back = app.buttons.matching(identifier: "BackButton").allElementsBoundByIndex.first(where: \.isHittable)
+            ?? app.navigationBars.firstMatch.buttons.firstMatch
+        XCTAssertTrue(back.waitForExistence(timeout: 8)); back.tap()
+        XCTAssertTrue(list.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertEqual(field.value as? String, "needle")
+        #endif
+    }
+
+    @MainActor
     func testHomeAggregatesReadOnlyModulesAndRoutesToTasks() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires the isolated loopback chat host.")

@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 struct ChatComposer: View {
     let api: TaskManagerAPI
     let conversation: Conversation
+    let mentionSessions: [Conversation]
+    let mentionArtifacts: [ComposerArtifact]
+    let branchMention: (String, String) -> Void
     @Binding var draft: String
     @Binding var selection: NSRange
     @Binding var attachments: [DraftChatAttachment]
@@ -53,12 +56,14 @@ struct ChatComposer: View {
     @State private var uploadURL: URL?
     @State private var canInterrupt = false
     @State private var requestedStop = false
-    @State private var dismissed: SlashTrigger?
-    @State private var options: [SlashOption] = []
-    @State private var displayed: SlashTrigger?
+    @State private var dismissed: ComposerCompletionTrigger?
+    @State private var options: [ComposerCompletionChoice] = []
+    @State private var displayed: ComposerCompletionTrigger?
     @State private var selected = 0
     @State private var lookupError: String?
     @State private var loaded: (at: Date, descriptor: RunnerControls, commands: [RunnerCommand])?
+    @State private var mentionCapabilities: (at: Date, allowed: Set<String>)?
+    @State private var refreshedMentions: (at: Date, items: [ComposerArtifact])?
     @State private var retry = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
@@ -161,16 +166,17 @@ struct ChatComposer: View {
             return sendsToQueue && !requestedStop ? "\(livePhaseTitle)… type to queue" : "\(livePhaseTitle)…"
         }
         if sendsToQueue { return "Message… sends when ready" }
-        return focused ? "Message…  / for skills" : "Message…"
+        return focused ? "Message…  / for skills, @ for references" : "Message…"
     }
 
-    private var trigger: SlashTrigger? {
-        guard focused, !composing, let active = SlashTrigger(draft, selection: selection), active != dismissed else { return nil }
+    private var trigger: ComposerCompletionTrigger? {
+        guard focused, !composing, !sending,
+              let active = ComposerCompletionTrigger(draft, selection: selection), active != dismissed else { return nil }
         return active
     }
     private var hasChoices: Bool { trigger != nil && trigger == displayed && !options.isEmpty }
     private struct Request: Equatable {
-        let trigger: SlashTrigger?
+        let trigger: ComposerCompletionTrigger?
         let retry: Int
     }
 
@@ -187,7 +193,13 @@ struct ChatComposer: View {
                                     accept(option, for: offer)
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(verbatim: option.token).font(.body.weight(.medium))
+                                        if let icon = option.icon {
+                                            Label { Text(verbatim: option.title) } icon: { Image(systemName: icon) }
+                                                .font(.body.weight(.medium))
+                                                .lineLimit(1)
+                                        } else {
+                                            Text(verbatim: option.title).font(.body.weight(.medium))
+                                        }
                                         if !option.detail.isEmpty {
                                             Text(verbatim: option.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                                         }
@@ -197,6 +209,8 @@ struct ChatComposer: View {
                                     .background(index == selected ? Color.accentColor.opacity(0.12) : .clear)
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(option.disabled)
+                                .opacity(option.disabled ? 0.55 : 1)
                                 .accessibilityIdentifier("completion-" + option.token)
                                 .accessibilityAddTraits(index == selected ? .isSelected : [])
                                 .id(option.id)
@@ -731,14 +745,19 @@ struct ChatComposer: View {
         catch { requestedStop = false; toolError = error.localizedDescription }
     }
 
-    @MainActor private func lookup(_ request: SlashTrigger?) async {
+    @MainActor private func lookup(_ request: ComposerCompletionTrigger?) async {
         options = []
         displayed = nil
         lookupError = nil
-        guard let request, let runner = conversation.runner else { return }
+        guard let request else { return }
+        if case .mention(let mention) = request {
+            await lookupMention(mention, request: request)
+            return
+        }
+        guard case .slash(let slash) = request, let runner = conversation.runner else { return }
         do {
             try await Task.sleep(for: .milliseconds(140))
-            async let skillRequest = api.skills(matching: request.query)
+            async let skillRequest = api.skills(matching: slash.query)
             var commands: [RunnerCommand] = []
             var warning: String?
             let descriptor: RunnerControls
@@ -760,8 +779,9 @@ struct ChatComposer: View {
             try Task.checkCancellation()
             guard trigger == request else { return }
             selected = 0
-            options = SlashOption.options(request, commands: commands, skills: skills,
+            options = SlashOption.options(slash, commands: commands, skills: skills,
                                           prefix: descriptor.metadata?.skillCommandPrefix, runner: runner)
+                .map(ComposerCompletionChoice.init)
             lookupError = warning
             displayed = request
         } catch {
@@ -771,19 +791,72 @@ struct ChatComposer: View {
         }
     }
 
+    @MainActor private func lookupMention(_ mention: MentionTrigger, request: ComposerCompletionTrigger) async {
+        // Existing roster contains all groups. Fetch only Runner capability
+        // metadata (cached) and current session artifacts; never history bodies.
+        do { try await Task.sleep(for: .milliseconds(140)) } catch { return }
+        let cachedCapabilities = mentionCapabilities.flatMap { Date.now.timeIntervalSince($0.at) < 30 ? $0.allowed : nil }
+        let cachedItems = refreshedMentions.flatMap { Date.now.timeIntervalSince($0.at) < 5 ? $0.items : nil }
+        // Catalog and artifact list are independent. Do not issue a request per
+        // runner or per keystroke; reuse recent completed lookups.
+        async let catalog: [RunnerControls]? = cachedCapabilities == nil ? try? api.mentionRunnerCatalog() : nil
+        async let freshItems: [ComposerArtifact]? = cachedItems == nil ? try? api.composerArtifacts(conversation.id) : nil
+        let (descriptors, refreshed) = await (catalog, freshItems)
+        guard !Task.isCancelled, trigger == request else { return }
+        let forkable: Set<String>
+        if let cachedCapabilities { forkable = cachedCapabilities }
+        else if let descriptors {
+            forkable = Set(descriptors.filter {
+                $0.available != false && ($0.features?["fork"] ?? $0.capabilities?["fork"])?.supported == true
+            }.map(\.id))
+            mentionCapabilities = (.now, forkable)
+        } else { forkable = [] }
+        let items: [ComposerArtifact]
+        if let cachedItems { items = cachedItems }
+        else if let refreshed {
+            refreshedMentions = (.now, refreshed)
+            items = refreshed
+        } else { items = mentionArtifacts }
+        options = ComposerCompletionChoice.mentionOptions(mention.query, current: conversation.id,
+                                                           sessions: mentionSessions, artifacts: items,
+                                                           forkableRunners: forkable)
+        selected = options.firstIndex { !$0.disabled } ?? 0
+        displayed = request
+    }
+
     private func handle(_ key: ComposerKey) {
         guard let offer = displayed, !options.isEmpty else { return }
         switch key {
-        case .next: selected = (selected + 1) % options.count
-        case .previous: selected = (selected + options.count - 1) % options.count
+        case .next, .previous:
+            let step = key == .next ? 1 : -1
+            for offset in 1...options.count {
+                let index = (selected + step * offset + options.count) % options.count
+                if !options[index].disabled { selected = index; break }
+            }
         case .choose: if options.indices.contains(selected) { accept(options[selected], for: offer) }
         case .dismiss: dismissed = trigger
         }
     }
 
-    private func accept(_ option: SlashOption, for offer: SlashTrigger) {
-        // A picker tap may move focus before its action. Recheck the original fragment in the current draft.
-        guard let result = offer.inserting(option.token, in: draft) else { return }
+    private func accept(_ option: ComposerCompletionChoice, for offer: ComposerCompletionTrigger) {
+        guard !option.disabled, !composing, !sending else { return }
+        let result: (text: String, selection: NSRange)?
+        switch offer {
+        case .slash(let slash):
+            result = slash.inserting(option.token, in: draft)
+        case .mention(let mention):
+            if option.selfBranch {
+                // Selection is the explicit fork action in Web. Keep the source
+                // draft until the branch creation is confirmed.
+                guard let carried = mention.replacing("", in: draft) else { return }
+                options = []
+                dismissed = offer
+                branchMention(draft, carried.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                return
+            }
+            result = mention.replacing(option.token + " ", in: draft)
+        }
+        guard let result else { return }
         options = []
         replaceDraft(with: result.text, selection: result.selection)
         focused = true
