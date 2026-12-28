@@ -753,6 +753,15 @@ struct ConversationsView: View {
         .contentShape(Rectangle())
     }
 
+    // With Groups collapsed, Catalyst combines the traffic lights, sidebar
+    // toggle, directory title and both list actions into the first native
+    // toolbar segment. Give that segment enough room instead of letting its
+    // actions leak across the split divider. The covered Artifact uses the
+    // same effective split width regardless of the saved Groups state.
+    private var usesLeadingDesktopSessionColumn: Bool {
+        WorkspaceDesktopHost.isCatalyst && effectiveSplitVisibility.wrappedValue == .doubleColumn
+    }
+
     private var sessionList: some View {
         List(selection: isCompactNavigation || usesDuoBookLayout ? nil : splitSessionSelection) {
             if bridgeCached { BridgeCachedListNotice() }
@@ -815,7 +824,11 @@ struct ConversationsView: View {
         .task(id: MessageSearchRequest(term: searchTerm, retry: messageSearchRetry, server: api.baseURL)) {
             await runMessageSearch(searchTerm)
         }
-        .navigationSplitViewColumnWidth(min: 270, ideal: 310, max: 380)
+        .navigationSplitViewColumnWidth(
+            min: usesLeadingDesktopSessionColumn ? 400 : 270,
+            ideal: usesLeadingDesktopSessionColumn ? 420 : 310,
+            max: usesLeadingDesktopSessionColumn ? 500 : 380
+        )
     }
 
     private var messageSearchSection: some View {
