@@ -349,7 +349,7 @@ struct SessionMemoryPreviewScreen: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             if let document, document.exists, !document.content.isEmpty {
-                ToolbarItem(placement: .secondaryAction) {
+                ToolbarItem(placement: WorkspaceDesktopHost.isCatalyst ? .primaryAction : .secondaryAction) {
                     Button("Copy Markdown", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = document.content
                     }

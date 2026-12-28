@@ -43,6 +43,17 @@ account holder must authorize automatic signing before using
   Tasks and More; Command-comma opens connection settings. Bottom search
   fields receive focus directly on Mac; desktop input uses the existing
   physical-key handling.
+- Mac Catalyst initially permits one workspace window; independent scenes
+  cannot safely share a single embedded Tailscale state directory. Normal
+  resize and fullscreen are supported without creating additional nodes.
+- Plain directory section titles are ordinary, nonselectable scrolling
+  heading rows on Catalyst. They use the directory background rather than
+  the native pinned-header white strip; iOS sections and sidebar/Forms
+  retain their existing system behavior.
+- Chats uses its existing three-column headers with redundant native window
+  title/toolbar removed, keeping Mac window controls. Other tabs keep native
+  window chrome. Tasks secondary actions stay in a trailing native menu on
+  Catalyst instead of appearing as a standalone title-bar item.
 - The Mac target uses its own sandbox entitlement file. It keeps the
   existing iCloud container and Keychain groups and adds the outbound
   network and inbound listener capabilities necessary for the app-scoped

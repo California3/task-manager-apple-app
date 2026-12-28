@@ -131,7 +131,7 @@ struct NativeSkillsView: View {
             } else if !loading && skills.isEmpty {
                 ContentUnavailableView("No matching skills", systemImage: "sparkles")
             } else {
-                Section {
+                WorkspaceDirectorySection(plainOnCatalyst: split && page != nil) {
                     ForEach(skills) { skill in
                         if split {
                             let active = selected?.id == skill.id

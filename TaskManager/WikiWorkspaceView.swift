@@ -130,7 +130,7 @@ struct WikiWorkspaceView: View {
                     .listRowBackground(Color.clear)
             }
             if api != nil {
-                Section {
+                WorkspaceDirectorySection {
                     Button {
                         presentsSearch = false
                         selectedPage = nil
@@ -164,7 +164,8 @@ struct WikiWorkspaceView: View {
                     .workspaceSplitDirectoryRow()
                     .accessibilityIdentifier("wiki-deleted-pages-entry")
                 } header: {
-                    Text("Tools").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    Text("Tools").font(.subheadline.weight(.semibold))
+                        .foregroundStyle(WorkspaceDesktopHost.isCatalyst ? .secondary : .primary)
                         .textCase(nil).padding(.horizontal, 2)
                 }
             }
@@ -184,7 +185,7 @@ struct WikiWorkspaceView: View {
                                            systemImage: "doc.text.magnifyingglass")
                         .listRowBackground(Color.clear)
                 } else {
-                    Section {
+                    WorkspaceDirectorySection {
                         ForEach(pages.rows) { page in
                             let active = isSplit && !showsAsk && selectedPage?.id == page.id
                             Button {
@@ -204,7 +205,7 @@ struct WikiWorkspaceView: View {
                     } header: {
                         HStack {
                             Text(query.isEmpty ? "Pages" : "Search results").font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(WorkspaceDesktopHost.isCatalyst ? .secondary : .primary)
                             Spacer(minLength: 8)
                             Text(pages.rows.count, format: .number).font(.caption.monospacedDigit())
                         }
@@ -544,7 +545,7 @@ private struct WikiInputQueueScreen: View {
     private func index(isSplit: Bool) -> some View {
         List {
             if let counts {
-                Section {
+                WorkspaceDirectorySection {
                     ViewThatFits(in: .horizontal) {
                         VStack(spacing: 6) {
                             HStack(spacing: 6) { metric(.pending, counts); metric(.processing, counts) }
@@ -559,7 +560,7 @@ private struct WikiInputQueueScreen: View {
                     .workspaceSplitDirectoryRow()
                 } header: { sectionHeading("Queue") }
             }
-            Section {
+            WorkspaceDirectorySection {
                 ForEach(rows) { item in
                     inputRow(item, isSplit: isSplit)
                         .workspaceSplitDirectoryRow()
@@ -590,7 +591,8 @@ private struct WikiInputQueueScreen: View {
     }
 
     private func sectionHeading(_ title: String) -> some View {
-        Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+        Text(title).font(.subheadline.weight(.semibold))
+            .foregroundStyle(WorkspaceDesktopHost.isCatalyst ? .secondary : .primary)
             .textCase(nil).padding(.horizontal, 2).accessibilityAddTraits(.isHeader)
     }
 

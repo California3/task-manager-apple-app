@@ -224,7 +224,7 @@ struct NativeGlobalFilesView: View {
             }
             if split, query == GlobalFileQuery(), let homeFile,
                !catalog.files.contains(where: { $0.id == homeFile.id }) {
-                Section("Opened from Home") {
+                WorkspaceDirectorySection("Opened from Home") {
                     splitRow(homeFile)
                 }
             }

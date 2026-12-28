@@ -269,7 +269,7 @@ struct NativeWorkspaceSettingsView: View {
         List {
             ForEach(["Runtime", "Agents", "Providers"], id: \.self) { group in
                 if pages.contains(where: { $0.section == group }) {
-                Section(group) {
+                WorkspaceDirectorySection(plainOnCatalyst: split) {
                     ForEach(pages.filter { $0.section == group }, id: \.self) { page in
                     if split {
                         Button {
@@ -304,7 +304,7 @@ struct NativeWorkspaceSettingsView: View {
                         .adminPaletteRow(palette.card, enabled: split || isWideWorkspace)
                     }
                     }
-                }
+                } header: { Text(group) }
                 }
             }
         }

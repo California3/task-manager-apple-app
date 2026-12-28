@@ -645,7 +645,7 @@ struct NativeMailView: View {
                 }
             }
             ForEach(accounts) { account in
-                Section {
+                WorkspaceDirectorySection {
                     mailboxRow(MailMailbox(account: account), inDrawer: inDrawer)
                     ForEach(rules.filter { $0.accountID == account.id && $0.enabled }) { rule in
                         mailboxRow(MailMailbox(account: account, rule: rule), inDrawer: inDrawer)
@@ -930,7 +930,7 @@ private struct MailSettingsOverview: View {
                 .accessibilityIdentifier("mail-settings-webhook-endpoints")
                 .workspaceSplitDirectoryRow(split)
             }
-            Section {
+            WorkspaceDirectorySection(plainOnCatalyst: split) {
                 if rules.isEmpty {
                     Text("No rules yet").foregroundStyle(.secondary)
                         .workspaceSplitDirectoryRow(split)

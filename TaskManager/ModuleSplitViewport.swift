@@ -101,6 +101,52 @@ extension View {
     }
 }
 
+/// Catalyst's plain List pins native section headers in an opaque, outlined
+/// toolbar-like strip. A directory heading is instead a normal nonselectable
+/// row in the same Section. It scrolls with its content and keeps the
+/// directory canvas, row gutters, footers and accessibility semantics.
+struct WorkspaceDirectorySection<Content: View, Header: View, Footer: View>: View {
+    let plainOnCatalyst: Bool
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let header: () -> Header
+    @ViewBuilder let footer: () -> Footer
+
+    var body: some View {
+        if WorkspaceDesktopHost.isCatalyst && plainOnCatalyst {
+            Section {
+                header()
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .accessibilityAddTraits(.isHeader)
+                content()
+            } footer: {
+                footer()
+            }
+        } else {
+            Section(content: content, header: header, footer: footer)
+        }
+    }
+}
+
+extension WorkspaceDirectorySection where Footer == EmptyView {
+    init(plainOnCatalyst: Bool = true,
+         @ViewBuilder content: @escaping () -> Content,
+         @ViewBuilder header: @escaping () -> Header) {
+        self.init(plainOnCatalyst: plainOnCatalyst, content: content, header: header, footer: { EmptyView() })
+    }
+}
+
+extension WorkspaceDirectorySection where Header == Text, Footer == EmptyView {
+    init(_ title: LocalizedStringKey, plainOnCatalyst: Bool = true,
+         @ViewBuilder content: @escaping () -> Content) {
+        self.init(plainOnCatalyst: plainOnCatalyst, content: content, header: { Text(title) })
+    }
+}
+
 /// Non-scrolling title and summary for split directories. Keeping this outside
 /// List prevents a pinned section header from sitting beneath the navigation glass.
 struct WorkspaceDirectoryHeading<Actions: View>: View {

@@ -712,7 +712,7 @@ struct ConversationsView: View {
                                   confirmedAwaiting: isAwaitingOnRoster($0.id)) == status
                 }
                 if !rows.isEmpty {
-                    Section {
+                    WorkspaceDirectorySection {
                         ForEach(rows) { session in sessionRow(session) }
                     } header: {
                         HStack(spacing: 6) {
@@ -768,7 +768,7 @@ struct ConversationsView: View {
     }
 
     private var messageSearchSection: some View {
-        Section("Messages") {
+        WorkspaceDirectorySection("Messages") {
             if let state = messageSearch, state.term == searchTerm, state.server == api.baseURL {
                 switch state.result {
                 case .success(let hits):

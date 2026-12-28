@@ -18,9 +18,6 @@ struct TaskManagerApp: App {
     var body: some Scene {
         WindowGroup {
             AppWindow()
-                #if targetEnvironment(macCatalyst)
-                .background(CatalystWindowSizeProbe().allowsHitTesting(false))
-                #endif
         }
         #if targetEnvironment(macCatalyst)
         .commands { CatalystWorkspaceMenu() }
@@ -234,6 +231,11 @@ private struct AppWindow: View {
         .environment(\.workspaceUsesSideTabs, usesSideTabs)
         .environment(\.workspacePanePalette, panePalette)
         #if targetEnvironment(macCatalyst)
+        // Chats already has a separate header for every column. The other
+        // tabs still own their system title bar and native window toolbar.
+        .background(CatalystWindowChromeProbe(hidesTitlebar: selectedTab == .chats &&
+                    api != nil && !showingSettings && notificationWebPage == nil)
+                    .allowsHitTesting(false))
         .focusedSceneValue(\.catalystWorkspaceActions, CatalystWorkspaceActions(
             canNavigate: api != nil && !showingSettings && notificationWebPage == nil,
             openTab: { tab in guard api != nil, !showingSettings, notificationWebPage == nil else { return }; selectedTab = tab },

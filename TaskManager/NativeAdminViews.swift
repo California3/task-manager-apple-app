@@ -571,7 +571,7 @@ struct NativeExecutorsView: View {
     private func directoryList(split: Bool) -> some View {
         List {
             if locked {
-                Section("Executor access") {
+                WorkspaceDirectorySection("Executor access", plainOnCatalyst: split) {
                     if api.baseURL.scheme == "http" {
                         Label("HTTP is not encrypted. The tab password and access token can be read on the network.",
                               systemImage: "exclamationmark.shield")

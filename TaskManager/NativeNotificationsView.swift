@@ -148,7 +148,7 @@ struct NativeNotificationsView: View {
                     }
                     .workspaceSplitDirectoryRow(split)
                 } else {
-                    Section {
+                    WorkspaceDirectorySection(plainOnCatalyst: split) {
                         ForEach(filtered) { item in
                             if split {
                                 Button { selectedID = item.id } label: {
@@ -216,7 +216,7 @@ struct NativeNotificationsView: View {
     private func filters(_ notifications: [WorkspaceNotification], split: Bool) -> some View {
         let keys = Set(notifications.map(\.event).filter { !$0.isEmpty })
         let retainingSelected = eventFilter.map { keys.union([$0]) } ?? keys
-        return Section {
+        return WorkspaceDirectorySection(plainOnCatalyst: split) {
             Picker("Event", selection: $eventFilter) {
                 Text("All events").tag(nil as String?)
                 ForEach(retainingSelected.sorted(), id: \.self) { event in

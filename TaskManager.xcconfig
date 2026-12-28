@@ -31,6 +31,10 @@ DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO
 TARGETED_DEVICE_FAMILY[sdk=macosx*] = 6
 ARCHS[sdk=macosx*] = arm64 x86_64
 MACOSX_DEPLOYMENT_TARGET = 15.0
+// Each window currently owns an independent Tailscale controller; a shared
+// state directory must never be used by two active nodes.
+INFOPLIST_FILE[sdk=macosx*] = AppInfoCatalyst.plist
+INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=macosx*] = NO
 CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = TaskManagerCatalyst.entitlements
 ENABLE_HARDENED_RUNTIME[sdk=macosx*] = YES
 LD_RUNPATH_SEARCH_PATHS[sdk=macosx*] = $(inherited) @executable_path/../Frameworks

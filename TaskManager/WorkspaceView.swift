@@ -383,7 +383,7 @@ struct WorkspaceView: View {
                 ForEach(RowGroup.allCases.indices, id: \.self) { index in
                     let group = RowGroup.allCases[index]
                     if let groupItems = groups[group], !groupItems.isEmpty {
-                        Section {
+                        WorkspaceDirectorySection(plainOnCatalyst: usesBottomSearch) {
                             ForEach(groupItems) { item in
                                 workRow(item, splitEmbedded: splitEmbedded, splitTasks: splitTasks)
                             }
@@ -448,33 +448,54 @@ struct WorkspaceView: View {
                     }
                     Button("New Todo", systemImage: "plus") { showingNewTodo = true }
                 }
-            }
-            ToolbarItem(placement: .secondaryAction) {
-                if kind == .tasks, api != nil {
-                    if !bulkResults.isEmpty {
-                        Button("Last archive results", systemImage: "list.bullet.rectangle") {
-                            showsBulkResults = true
-                        }
-                        .disabled(bulkRunning)
-                        .accessibilityIdentifier("tasks-bulk-last-results")
+                // Catalyst maps secondaryAction to title-bar positions rather
+                // than iPad's overflow menu. Keep the same actions grouped with
+                // primary controls at the trailing edge in a native Menu.
+                if WorkspaceDesktopHost.isCatalyst && hasWorkSecondaryActions {
+                    Menu {
+                        workSecondaryActions
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                     }
-                    Button(showsArchivedTasks ? "Show main list" : "Show archived tasks",
-                           systemImage: showsArchivedTasks ? "tray" : "archivebox") {
-                        selection = nil
-                        embeddedDetail = nil
-                        clearBulkSelection()
-                        preferredColumn = .sidebar
-                        rows = []
-                        listError = nil
-                        showsArchivedTasks.toggle()
-                    }
-                    .disabled(bulkRunning)
-                    .accessibilityIdentifier("tasks-toggle-archive")
-                }
-                if !embedded {
-                    Button("Connection Settings", systemImage: "link", action: openSettings)
+                    .accessibilityIdentifier("work-toolbar-more")
                 }
             }
+            if !WorkspaceDesktopHost.isCatalyst {
+                ToolbarItem(placement: .secondaryAction) {
+                    workSecondaryActions
+                }
+            }
+        }
+    }
+
+    private var hasWorkSecondaryActions: Bool {
+        (kind == .tasks && api != nil) || !embedded
+    }
+
+    @ViewBuilder private var workSecondaryActions: some View {
+        if kind == .tasks, api != nil {
+            if !bulkResults.isEmpty {
+                Button("Last archive results", systemImage: "list.bullet.rectangle") {
+                    showsBulkResults = true
+                }
+                .disabled(bulkRunning)
+                .accessibilityIdentifier("tasks-bulk-last-results")
+            }
+            Button(showsArchivedTasks ? "Show main list" : "Show archived tasks",
+                   systemImage: showsArchivedTasks ? "tray" : "archivebox") {
+                selection = nil
+                embeddedDetail = nil
+                clearBulkSelection()
+                preferredColumn = .sidebar
+                rows = []
+                listError = nil
+                showsArchivedTasks.toggle()
+            }
+            .disabled(bulkRunning)
+            .accessibilityIdentifier("tasks-toggle-archive")
+        }
+        if !embedded {
+            Button("Connection Settings", systemImage: "link", action: openSettings)
         }
     }
 
