@@ -534,6 +534,12 @@ extension EnvironmentValues {
     }
 }
 
+/// Shared cancellation control for independent native web page toolbars.
+struct WorkspaceWebCloseButton: View {
+    let action: () -> Void
+    var body: some View { Button("Close", systemImage: "xmark", action: action) }
+}
+
 struct FullPageWebViewport: ViewModifier {
     let canvas: UIColor
     let title: String
@@ -811,7 +817,7 @@ struct PluginWebPage: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close", systemImage: "xmark") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { WorkspaceWebCloseButton { dismiss() } }
                 ToolbarItem(placement: .primaryAction) {
                     if route.supportsAdminAuthentication && (!api.hasResourceRouter || bridgeWebReady) {
                         Button("Admin Authentication", systemImage: "lock.shield") { showAdminUnlock = true }

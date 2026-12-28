@@ -33,7 +33,10 @@ final class TranscriptTitleMotion {
     func rebase(at offset: CGFloat) { extremum = offset }
 
     func visibility(after offset: CGFloat, distanceFromBottom: CGFloat,
-                    isDirect: Bool, currentlyVisible: Bool) -> Bool? {
+                    isDirect: Bool, currentlyVisible: Bool, keepsVisible: Bool = false) -> Bool? {
+        // A desktop toolbar owns a fixed native slot; hiding only its
+        // contents leaves a blank glass capsule and loses the Details entry.
+        if keepsVisible { return currentlyVisible ? nil : true }
         // Once a fling reaches the tail or the finger stretches past it,
         // the rest of that gesture is settling, not a new trip into history.
         // A fresh gesture can still take the reader away from the tail.

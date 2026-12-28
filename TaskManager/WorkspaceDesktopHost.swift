@@ -47,21 +47,17 @@ struct CatalystWindowSizeProbe: UIViewRepresentable {
 /// Unlike an overlay or UINavigationItem.titleView, it can receive mouse events.
 struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresentable {
     let active: Bool
-    var centersInWindow = false
     let content: Content
 
     func makeUIViewController(context: Context) -> Probe { Probe() }
     func updateUIViewController(_ controller: Probe, context: Context) {
-        controller.update(active: active, centersInWindow: centersInWindow, content: content)
+        controller.update(active: active, content: content)
     }
     static func dismantleUIViewController(_ controller: Probe, coordinator: ()) { controller.restore() }
 
     final class Probe: UIViewController {
         private var active = false
         private var appeared = false
-        private var centersInWindow = false
-        private var restoreWindowTitle: (() -> Void)?
-        private var restoreToolbarCenter: (() -> Void)?
         private var currentContent: Content?
         private weak var installedItem: UINavigationItem?
         private var previousStyle: UINavigationItem.ItemStyle = .navigator
@@ -83,9 +79,8 @@ struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresent
         override func viewDidLayoutSubviews() { super.viewDidLayoutSubviews(); schedule() }
         override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); appeared = false; restore() }
 
-        func update(active: Bool, centersInWindow: Bool, content: Content) {
+        func update(active: Bool, content: Content) {
             self.active = active
-            self.centersInWindow = centersInWindow
             currentContent = content
             guard active else { restore(); return }
             if let hostedView {
@@ -117,13 +112,11 @@ struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresent
             let item = top.navigationItem
             if installedItem === item, let installedGroup,
                item.centerItemGroups.contains(where: { $0 === installedGroup }) {
-                centerWindowItemIfAvailable()
                 return
             }
             restore()
             let config = UIHostingConfiguration { content }.margins(.all, 0)
             let customView = config.makeContentView()
-            if centersInWindow { customView.accessibilityIdentifier = "artifact-native-toolbar-host" }
             let button = UIBarButtonItem(customView: customView)
             let group = button.creatingFixedGroup()
             previousStyle = item.style
@@ -133,35 +126,8 @@ struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresent
             hostedView = customView
             item.style = .editor
             item.centerItemGroups = previousGroups + [group]
-            if centersInWindow, let titlebar = view.window?.windowScene?.titlebar {
-                let previous = titlebar.titleVisibility
-                titlebar.titleVisibility = .hidden
-                restoreWindowTitle = { [weak titlebar] in
-                    guard let titlebar, titlebar.titleVisibility == .hidden else { return }
-                    titlebar.titleVisibility = previous
-                }
-            }
-            centerWindowItemIfAvailable()
-        }
-        private func centerWindowItemIfAvailable() {
-            guard centersInWindow, restoreToolbarCenter == nil, let hostedView,
-                  let toolbar = view.window?.windowScene?.titlebar?.toolbar else { return }
-            guard let item = toolbar.items.compactMap({ $0 as? NSUIViewToolbarItem }).first(where: {
-                $0.uiView === hostedView || $0.uiView.accessibilityIdentifier == "artifact-native-toolbar-host"
-            }) else { return }
-            let previous = toolbar.centeredItemIdentifiers
-            let centered: Set<NSToolbarItem.Identifier> = [item.itemIdentifier]
-            toolbar.centeredItemIdentifiers = centered
-            restoreToolbarCenter = { [weak toolbar] in
-                guard let toolbar, toolbar.centeredItemIdentifiers == centered else { return }
-                toolbar.centeredItemIdentifiers = previous
-            }
         }
         func restore() {
-            restoreToolbarCenter?()
-            restoreToolbarCenter = nil
-            restoreWindowTitle?()
-            restoreWindowTitle = nil
             if let item = installedItem, let group = installedGroup,
                item.centerItemGroups.contains(where: { $0 === group }) {
                 item.centerItemGroups = item.centerItemGroups.filter { $0 !== group }

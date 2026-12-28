@@ -1638,7 +1638,14 @@ private struct SessionTitleGlass: ViewModifier {
         if reduceTransparency {
             content.background(Color(uiColor: .systemBackground), in: Capsule())
         } else if #available(iOS 26.0, *) {
-            content.glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.18)).interactive(), in: Capsule())
+            if WorkspaceDesktopHost.isMac {
+                // Match the composer’s regular glass, rather than adding a
+                // second opaque system-color wash to the native toolbar.
+                content.glassEffect(.regular.interactive(), in: Capsule())
+                    .overlay { Capsule().strokeBorder(Color.secondary.opacity(0.10)).allowsHitTesting(false) }
+            } else {
+                content.glassEffect(.regular.tint(Color(uiColor: .systemBackground).opacity(0.18)).interactive(), in: Capsule())
+            }
         } else {
             content.background(.regularMaterial, in: Capsule())
         }
@@ -3456,7 +3463,9 @@ private struct TranscriptView: View {
     private var sessionTitleControl: some View {
         ZStack {
             sessionTitleLabel.hidden().accessibilityHidden(true).allowsHitTesting(false)
-            if showsSessionTitle {
+            // Native Mac toolbar slots do not disappear with SwiftUI's
+            // content. Keep their actual title/status and hit target visible.
+            if WorkspaceDesktopHost.isMac || showsSessionTitle {
                 Button(action: openSessionSettings) {
                     sessionTitleLabel.modifier(SessionTitleGlass())
                 }
@@ -3484,14 +3493,16 @@ private struct TranscriptView: View {
 
     private func updateSessionTitle(at sample: TitleScrollSample, isDirect: Bool) {
         if let visible = titleMotion.visibility(after: sample.offset, distanceFromBottom: sample.distanceFromBottom,
-                                                isDirect: isDirect, currentlyVisible: showsSessionTitle) {
+                                                isDirect: isDirect, currentlyVisible: showsSessionTitle,
+                                                keepsVisible: WorkspaceDesktopHost.isMac) {
             setSessionTitleVisibility(visible)
         }
     }
 
     private func setSessionTitleVisibility(_ visible: Bool) {
-        guard visible != showsSessionTitle else { return }
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { showsSessionTitle = visible }
+        let resolved = WorkspaceDesktopHost.isMac || visible
+        guard resolved != showsSessionTitle else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { showsSessionTitle = resolved }
     }
 
     private func jumpToLatest(userInitiated: Bool = false) {

@@ -116,38 +116,25 @@ struct ArtifactFullPage: View {
             ArtifactWebView(api: api, sessionID: sessionID, artifactID: artifactID, title: title)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationBarTitleDisplayMode(.inline)
-                .modifier(ArtifactReaderTitleAlignment(title: title))
                 .toolbar {
+                    #if targetEnvironment(macCatalyst)
+                    // Use the very same native title and cancellation slot
+                    // as PluginWebPage; do not synthesize a title capsule or
+                    // position a Done action inside the old split column.
+                    ToolbarItem(placement: .cancellationAction) {
+                        WorkspaceWebCloseButton(action: dismiss)
+                            .accessibilityIdentifier(dismissIdentifier)
+                    }
+                    #else
                     ToolbarItem(placement: .topBarLeading) {
                         Button("Done", action: dismiss)
                             .accessibilityIdentifier(dismissIdentifier)
                     }
+                    #endif
                 }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
-    }
-}
-
-private struct ArtifactReaderTitleAlignment: ViewModifier {
-    let title: String
-    func body(content: Content) -> some View {
-        #if targetEnvironment(macCatalyst)
-        // Like the session island, the full-page title needs a native center
-        // item rather than the split host's leading window-title field.
-        content.navigationTitle("")
-            .navigationBarBackButtonHidden(true)
-            .background(CatalystSessionTitleToolbarHost(active: true, centersInWindow: true, content:
-                Text(verbatim: title)
-                    .font(.headline)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: 440)
-                    .accessibilityIdentifier("artifact-reader-title"))
-                .allowsHitTesting(false).accessibilityHidden(true))
-        #else
-        content
-        #endif
     }
 }
 
@@ -201,7 +188,7 @@ struct ArtifactWebView: View {
             }
         }
         }
-        .modifier(FullPageWebViewport(canvas: canvas, title: WorkspaceDesktopHost.isCatalyst ? "" : title))
+        .modifier(FullPageWebViewport(canvas: canvas, title: title))
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("artifact-viewer")
         .fullScreenCover(item: $linkedPage) { page in

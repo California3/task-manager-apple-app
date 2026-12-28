@@ -34,6 +34,12 @@ struct TranscriptChromeCheck {
         motion.beginGesture(at: 1000)
         precondition(motion.visibility(after: 994, distanceFromBottom: 6, isDirect: true, currentlyVisible: true) == nil)
         precondition(motion.visibility(after: 944, distanceFromBottom: 56, isDirect: true, currentlyVisible: true) == false)
-        print("Jump hysteresis, title direction, bottom rebound, and new gesture passed")
+        // Mac toolbar stays readable and interactive throughout a scroll.
+        motion.beginGesture(at: 1000)
+        precondition(motion.visibility(after: 500, distanceFromBottom: 500, isDirect: true, currentlyVisible: true, keepsVisible: true) == nil)
+        precondition(motion.visibility(after: 450, distanceFromBottom: 550, isDirect: false, currentlyVisible: true, keepsVisible: true) == nil)
+        precondition(motion.visibility(after: 450, distanceFromBottom: 550, isDirect: true, currentlyVisible: false, keepsVisible: true) == true)
+        precondition(motion.visibility(after: 1000, distanceFromBottom: 0, isDirect: true, currentlyVisible: true, keepsVisible: true) == nil)
+        print("Jump hysteresis, mobile title direction, bottom rebound, new gesture and fixed Mac title passed")
     }
 }

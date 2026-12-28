@@ -68,7 +68,13 @@ account holder must authorize automatic signing before using
   pointer clicks on the overlay. Use a public UIKit custom `UIBarButtonItem`
   in the navigation item's center group, which Catalyst hosts in NSToolbar.
   Retain the shared SwiftUI capsule and restore the affected navigation item
-  on exit; neither the window toolbar nor other columns are replaced.
+  on exit; neither the window toolbar nor other columns are replaced. On
+  Mac the island always shows the session name and status while scrolling,
+  using the same regular glass as the composer; mobile scroll behavior
+  stays unchanged. The full-window artifact reader uses the same native
+  navigation title and Close cancellation control as PluginWebPage, not
+  the session island or a custom centered toolbar item; the artifact list
+  remains its original sheet.
   The original conversation actions and composer Session settings buttons
   also reach the same destination. Do not treat accessibility activation
   alone as a successful physical click.
