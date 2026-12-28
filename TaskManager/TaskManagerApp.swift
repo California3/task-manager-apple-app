@@ -156,6 +156,7 @@ private struct AppWindow: View {
     @State private var notificationWebPage: WorkspaceWebPresentation?
     @State private var workspaceArtifactPage: WorkspaceArtifactPresentation?
     @State private var artifactDismissal: (() -> Void)?
+    @State private var artifactToolbarIsolation = false
 
     private var wideViewport: Bool {
         viewportSize.width >= 590 && viewportSize.width > viewportSize.height
@@ -206,11 +207,27 @@ private struct AppWindow: View {
                         .environment(\.openWorkspaceArtifact) { presentation in
                             guard workspaceArtifactPage == nil else { return }
                             artifactDismissal = presentation.onDismiss
-                            workspaceArtifactPage = presentation
+                            // The Catalyst window's native title slot follows
+                            // the underlying split even during a full-window
+                            // cover. Project the hidden split to two columns,
+                            // without changing the user's saved Groups state.
+                            if WorkspaceDesktopHost.isCatalyst {
+                                var transaction = Transaction(animation: nil)
+                                transaction.disablesAnimations = true
+                                withTransaction(transaction) {
+                                    artifactToolbarIsolation = true
+                                    workspaceArtifactPage = presentation
+                                }
+                            } else {
+                                workspaceArtifactPage = presentation
+                            }
                         }
                         .fullScreenCover(item: $workspaceArtifactPage, onDismiss: {
                             let finish = artifactDismissal
                             artifactDismissal = nil
+                            var transaction = Transaction(animation: nil)
+                            transaction.disablesAnimations = true
+                            withTransaction(transaction) { artifactToolbarIsolation = false }
                             finish?()
                         }) { page in
                             WorkspaceArtifactPage(presentation: page) { workspaceArtifactPage = nil }
@@ -552,7 +569,8 @@ private struct AppWindow: View {
                 selected: Binding(get: { selections[api.baseURL] }, set: { selections[api.baseURL] = $0 }),
                 readingAnchors: Binding(get: { readingAnchors[api.baseURL] ?? [:] }, set: { readingAnchors[api.baseURL] = $0 }),
                 draftStore: conversationDrafts,
-                usesGroupedSurface: $chatsUsesGroupedSurface, requestedEntity: $requestedEntity
+                usesGroupedSurface: $chatsUsesGroupedSurface, requestedEntity: $requestedEntity,
+                isolatesArtifactToolbar: artifactToolbarIsolation
             )
             .environment(\.chatContextTabVisible, selectedTab == .chats && !showingSettings)
         case .wiki:

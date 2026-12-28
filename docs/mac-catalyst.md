@@ -74,7 +74,11 @@ account holder must authorize automatic signing before using
   stays unchanged. The full-window artifact reader uses the same native
   navigation title and Close cancellation control as PluginWebPage, not
   the session island or a custom centered toolbar item; the artifact list
-  remains its original sheet.
+  remains its original sheet. A covered Catalyst split temporarily projects
+  the native two-column toolbar geometry while the artifact reader is open.
+  Keep the user's Groups visibility unchanged as the persisted preference,
+  restore it only after the reader dismisses, and verify the reader title
+  starts at the same native position from expanded and collapsed Groups.
   The original conversation actions and composer Session settings buttons
   also reach the same destination. Do not treat accessibility activation
   alone as a successful physical click.

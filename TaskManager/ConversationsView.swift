@@ -147,6 +147,7 @@ struct ConversationsView: View {
     let draftStore: ConversationDraftStore
     @Binding var usesGroupedSurface: Bool
     @Binding var requestedEntity: WorkspaceNotificationNavigation?
+    var isolatesArtifactToolbar = false
     @State private var notificationOpenError = false
     @Environment(\.workspacePanePalette) private var palette
     @State private var groupedSurfaceSession: String?
@@ -192,6 +193,19 @@ struct ConversationsView: View {
         let updatedAt: Double?
     }
     @State private var visibility = NavigationSplitViewVisibility.all
+    private var effectiveSplitVisibility: Binding<NavigationSplitViewVisibility> {
+        guard WorkspaceDesktopHost.isCatalyst else { return $visibility }
+        return Binding(get: {
+            guard isolatesArtifactToolbar else { return visibility }
+            // A full-window Artifact must use the same native title slot
+            // whether Groups was shown or hidden. Preserve the original
+            // visibility as the source of truth and ignore temporary writes
+            // from the covered native split during the reader's lifetime.
+            return visibility == .detailOnly ? .detailOnly : .doubleColumn
+        }, set: { value in
+            if !isolatesArtifactToolbar { visibility = value }
+        })
+    }
     @State private var preferredColumn = NavigationSplitViewColumn.sidebar
     @State private var duoHingeClosed: Bool?
     @State private var duoFullyOpen = false
@@ -259,7 +273,7 @@ struct ConversationsView: View {
                     conversationDetail(id)
                 }
             } else {
-                NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $preferredColumn) {
+                NavigationSplitView(columnVisibility: effectiveSplitVisibility, preferredCompactColumn: $preferredColumn) {
                     groupDirectory
                 } content: {
                     sessionList
