@@ -193,6 +193,25 @@ struct ConversationsView: View {
         let updatedAt: Double?
     }
     @State private var visibility = NavigationSplitViewVisibility.all
+    #if targetEnvironment(macCatalyst)
+    @Environment(\.chatContextTabVisible) private var desktopChatsVisible
+    @State private var appliedDesktopGroupsDefault = false
+
+    private var initialDesktopGroups: some View {
+        CatalystInitialChatGroups(
+            active: desktopChatsVisible && !isolatesArtifactToolbar && !appliedDesktopGroupsDefault,
+            claim: {
+                guard desktopChatsVisible, !isolatesArtifactToolbar, !appliedDesktopGroupsDefault else { return false }
+                appliedDesktopGroupsDefault = true
+                visibility = .all
+                return true
+            }
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+    #endif
+
     private var effectiveSplitVisibility: Binding<NavigationSplitViewVisibility> {
         guard WorkspaceDesktopHost.isCatalyst else { return $visibility }
         return Binding(get: {
@@ -277,11 +296,17 @@ struct ConversationsView: View {
                     groupDirectory
                 } content: {
                     sessionList
+                        #if targetEnvironment(macCatalyst)
+                        .background(initialDesktopGroups)
+                        #endif
                 } detail: {
                     // The detail column owns push navigation independently
                     // of the group and session selection columns.
                     NavigationStack {
                         conversationDetail(selected)
+                            #if targetEnvironment(macCatalyst)
+                            .background(initialDesktopGroups)
+                            #endif
                     }
                 }
                 .navigationSplitViewStyle(.balanced)

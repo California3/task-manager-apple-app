@@ -43,6 +43,61 @@ struct CatalystWindowSizeProbe: UIViewRepresentable {
     }
 }
 
+/// Catalyst can restore the window's previous collapsed split after SwiftUI
+/// initializes its visibility to .all. Apply the initial desktop preference
+/// once, after the native split is attached, without overriding later toggles.
+struct CatalystInitialChatGroups: UIViewControllerRepresentable {
+    let active: Bool
+    let claim: () -> Bool
+
+    func makeUIViewController(context: Context) -> Probe { Probe() }
+    func updateUIViewController(_ controller: Probe, context: Context) {
+        controller.active = active
+        controller.claim = claim
+        controller.schedule()
+    }
+
+    final class Probe: UIViewController {
+        var active = false
+        var claim: (() -> Bool)?
+        private var appeared = false
+        private var pending = false
+
+        override func loadView() {
+            let anchor = UIView(frame: .zero)
+            anchor.isUserInteractionEnabled = false
+            view = anchor
+        }
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            appeared = true
+            schedule()
+        }
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            appeared = false
+        }
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            schedule()
+        }
+        func schedule() {
+            guard active, appeared, !pending else { return }
+            pending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending = false
+                guard self.active, self.appeared, self.viewIfLoaded?.window != nil,
+                      let split = self.splitViewController, split.style == .tripleColumn,
+                      !split.isCollapsed, self.claim?() == true else { return }
+                if split.displayMode != .twoBesideSecondary {
+                    split.show(.primary)
+                }
+            }
+        }
+    }
+}
+
 /// Custom UIBarButtonItem content is hosted by NSToolbar on Catalyst.
 /// Unlike an overlay or UINavigationItem.titleView, it can receive mouse events.
 struct CatalystSessionTitleToolbarHost<Content: View>: UIViewControllerRepresentable {
