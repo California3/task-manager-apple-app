@@ -52,6 +52,7 @@ class Chat:
         self.condition = threading.Condition()
         self.group_id = "alpha" if sid == "sample" else None
         self.title = "Sample chat" if sid == "sample" else sid.title()
+        self.title_locked = False
         self.starred = False
         self.model = "orbit"
         self.queue = []
@@ -182,7 +183,8 @@ class Chat:
         return {"uuid": str(uuid.uuid4()), "type": role, "message": {"content": text}}
 
     def state(self):
-        return {"id": self.sid, "title": self.title, "group_id": self.group_id, "starred": self.starred,
+        return {"id": self.sid, "title": self.title, "title_locked": self.title_locked,
+                "group_id": self.group_id, "starred": self.starred,
                 "created_at": time.time(), "updated_at": time.time(),
                 "model": self.model, "runner": self.runner, "running": self.running,
                 "replying": self.replying, "locked": False,
@@ -350,10 +352,24 @@ class Handler(BaseHTTPRequestHandler):
                 if instance.endswith("-000000000055"):
                     self.server.instances[instance] = {"latency-drop": Chat("latency-drop")}
                     self.server.instances[instance]["latency-drop"].ui_drop_timing = True
-                if instance.endswith(("-000000000057", "-000000000358", "-000000000359", "-000000000363")):
+                if instance.endswith(("-000000000057", "-000000000358", "-000000000359", "-000000000363", "-000000000364")):
                     self.server.instances[instance] = {"working": Chat("working")}
                 if instance.endswith("-000000000056"):
                     self.server.instances[instance] = {"scroll-stress": Chat("scroll-stress")}
+                if instance.endswith("-000000000378"):
+                    chat = Chat("fold-anchor")
+                    chat.turns = [dict(chat.turn("assistant", f"Anchor history note {n:02d}"),
+                                       uuid=f"fold-note-{n:02d}") for n in range(1, 24)]
+                    chat.turns.append(dict(chat.turn("assistant", [
+                        {"type": "thinking", "thinking": "\n".join(f"Folded reasoning line {n:02d}" for n in range(1, 31))},
+                        {"type": "tool_use", "id": "fold-anchor-bash", "name": "Bash",
+                         "input": {"command": "printf anchor-fixture"}},
+                        {"type": "text", "text": "Fold anchor latest"},
+                    ]), uuid="fold-anchor-tail"))
+                    chat.turns.append(chat.turn("user", [{"type": "tool_result", "tool_use_id": "fold-anchor-bash",
+                        "content": "\n".join(f"Folded output line {n:02d}" for n in range(1, 31))}]))
+                    chat.announce_ready = False
+                    self.server.instances[instance] = {chat.sid: chat}
                 if instance.startswith("/test-relaunch-") or instance.endswith((
                     "-000000000095", "-000000000096", "-000000000097", "-000000000098",
                 )):
@@ -1081,15 +1097,21 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "POST" and path in (["claudes"], ["claudes", "import"]):
             size = int(self.headers.get("Content-Length", 0))
             options = json.loads(self.rfile.read(size))
-            if options.get("group_id") != "alpha" or options.get("model") != "harbor[1m]" or options.get("env_profile") != "Lab fixture":
-                return self.reply(400, {"detail": "Wrong new-session options"})
-            if options.get("title"):
-                return self.reply(400, {"detail": "Expected a blank title"})
+            title_test = instance.endswith("000000000364")
+            if title_test:
+                if options.get("title") != "Fresh title" or options.get("title_locked") is not False:
+                    return self.reply(400, {"detail": "Expected the manually unlocked new title"})
+            else:
+                if options.get("group_id") != "alpha" or options.get("model") != "harbor[1m]" or options.get("env_profile") != "Lab fixture":
+                    return self.reply(400, {"detail": "Wrong new-session options"})
+                if options.get("title"):
+                    return self.reply(400, {"detail": "Expected a blank title"})
             created = Chat("created")
             if instance.endswith("000000000113"):
                 created.running = False
                 created.turns = []
-            created.title = "Untitled session"
+            created.title = options.get("title") or "Untitled session"
+            created.title_locked = bool(options.get("title_locked"))
             created.group_id = options.get("group_id")
             created.model = options.get("model", "")
             chats[created.sid] = created
@@ -1209,11 +1231,17 @@ class Handler(BaseHTTPRequestHandler):
         with chat.condition:
             # Session metadata stays writable while a reply is running; the
             # same exact endpoint must be usable from Mac and mobile menus.
-            if self.command == "PATCH" and path[2:] == [] and set(payload) == {"title"}:
-                title = payload["title"]
-                if not isinstance(title, str) or not title.strip() or len(title) > 200:
-                    return self.reply(400, {"detail": "Invalid title"})
-                chat.title = title
+            if self.command == "PATCH" and path[2:] == [] and payload and set(payload) <= {"title", "title_locked"}:
+                if "title" in payload:
+                    title = payload["title"]
+                    if not isinstance(title, str) or not title.strip() or len(title) > 200:
+                        return self.reply(400, {"detail": "Invalid title"})
+                if "title_locked" in payload and type(payload["title_locked"]) is not bool:
+                    return self.reply(400, {"detail": "Invalid title keep"})
+                if "title" in payload:
+                    chat.title = title
+                if "title_locked" in payload:
+                    chat.title_locked = payload["title_locked"]
                 return self.reply(200, chat.state())
             if self.command == "PATCH" and path[2:] == ["star"]:
                 if set(payload) != {"starred"} or type(payload["starred"]) is not bool:

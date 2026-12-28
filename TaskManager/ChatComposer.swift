@@ -10,6 +10,7 @@ struct ChatComposer: View {
     @Binding var selection: NSRange
     @Binding var attachments: [DraftChatAttachment]
     @Binding var focused: Bool
+    @Binding var expanded: Bool
     @Binding var mode: ComposerMode
     @Binding var toolError: String?
     let canChooseMode: Bool
@@ -43,6 +44,7 @@ struct ChatComposer: View {
 
     @State private var replacement: ComposerReplacement?
     @State private var composing = false
+    @State private var multiline = false
     @State private var nativeDraftAccess = ComposerNativeDraftAccess()
     @State private var choosingFile = false
     @State private var choosingPhoto = false
@@ -173,7 +175,9 @@ struct ChatComposer: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        let outer = expanded ? AnyLayout(ComposerStretchStack(spacing: 4)) : AnyLayout(VStackLayout(spacing: 4))
+        let card = expanded ? AnyLayout(ComposerStretchStack(spacing: 2)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+        return outer {
             if hasChoices, let offer = displayed {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -225,13 +229,15 @@ struct ChatComposer: View {
                 // while the transcript is still scrolling to its tail.
                 .frame(minHeight: 44)
             }
-            VStack(alignment: .leading, spacing: 2) {
+            card {
                 if !attachments.isEmpty {
                     attachmentPreviews
                 }
-                ComposerTextView(text: $draft, selection: $selection, focused: $focused, composing: $composing,
+                HStack(alignment: .top, spacing: 0) {
+                    ComposerTextView(text: $draft, selection: $selection, focused: $focused, composing: $composing,
                                  replacement: replacement, confirmedSend: confirmedSend, choices: hasChoices,
-                                 hardwareSubmit: submitDraftFromKeyboard, nativeDraftAccess: nativeDraftAccess, handle: handle)
+                                 hardwareSubmit: submitDraftFromKeyboard, nativeDraftAccess: nativeDraftAccess,
+                                 expanded: expanded, onMultiline: { multiline = $0 }, handle: handle)
                     .overlay(alignment: .topLeading) {
                         if draft.isEmpty && !composing {
                             Text(placeholder)
@@ -243,7 +249,12 @@ struct ChatComposer: View {
                                 .accessibilityIdentifier("composer-reply-phase")
                         }
                     }
-                    .padding(.horizontal, 12)
+                    .frame(maxHeight: expanded ? .infinity : nil)
+                    if showsExpandControl { expandControl }
+                }
+                .frame(maxHeight: expanded ? .infinity : nil)
+                .padding(.horizontal, 12)
+                .layoutValue(key: ComposerStretchKey.self, value: true)
                 HStack(spacing: 1) {
                     attachmentMenu
                     bottomTool("Session settings", icon: "gearshape", id: "composer-settings", action: openSettings)
@@ -292,8 +303,10 @@ struct ChatComposer: View {
                 .padding(.horizontal, 4)
             }
             .padding(.vertical, 2)
-            .background { ChatComposerSurface() }
+            .background { ChatComposerSurface(expanded: expanded) }
+            .layoutValue(key: ComposerStretchKey.self, value: true)
         }
+        .frame(maxHeight: expanded ? .infinity : nil, alignment: .bottom)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hasChoices)
         .task(id: Request(trigger: trigger, retry: retry)) { await lookup(trigger) }
         .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.data]) { result in
@@ -358,6 +371,26 @@ struct ChatComposer: View {
             selection = restoredDraft.selection
             replacement = restoredDraft
         }
+    }
+
+    private var showsExpandControl: Bool { expanded || (multiline && hasDraft) }
+
+    private var expandControl: some View {
+        Button {
+            // Change only geometry: don't recreate the native view, replace
+            // the draft, move the caret, or treat a marked candidate as sent.
+            expanded.toggle()
+            if expanded { focused = true }
+        } label: {
+            Image(systemName: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "Collapse message editor" : "Expand message editor")
+        .accessibilityIdentifier(expanded ? "composer-collapse" : "composer-expand")
     }
 
     private var attachmentPreviews: some View {
@@ -865,9 +898,17 @@ struct SessionWorkspaceFilesView: View {
 
 /// The common background for session and worker message entry.
 struct ChatComposerSurface: View {
+    var expanded = false
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        if #available(iOS 26.0, *) {
+        if expanded {
+            // A full-height editor is a reading surface rather than glass
+            // chrome. Keep underlying transcript text from showing through.
+            shape.fill(Color(uiColor: .systemBackground))
+                .overlay { shape.strokeBorder(Color.secondary.opacity(0.17)) }
+                .allowsHitTesting(false)
+        } else if #available(iOS 26.0, *) {
             shape.fill(.clear).glassEffect(.regular, in: shape)
                 .overlay { shape.strokeBorder(Color.secondary.opacity(0.10)) }
                 .allowsHitTesting(false)
@@ -878,4 +919,40 @@ struct ChatComposerSurface: View {
         }
     }
 
+}
+
+/// Allocate the expanded editor the remaining finite height after its real
+/// tool rows, without replacing the native text view or its marked text.
+struct ComposerStretchKey: LayoutValueKey {
+    static let defaultValue = false
+}
+
+struct ComposerStretchStack: Layout {
+    let spacing: CGFloat
+
+    private func sizes(_ subviews: Subviews, width: CGFloat?, height: CGFloat?) -> [CGSize] {
+        var values = subviews.map { $0.sizeThatFits(.init(width: width, height: nil)) }
+        guard let height, height.isFinite,
+              let index = subviews.firstIndex(where: { $0[ComposerStretchKey.self] }) else { return values }
+        let fixed = values.enumerated().filter { $0.offset != index }.reduce(CGFloat(0)) { $0 + $1.element.height }
+        let remaining = max(44, height - fixed - spacing * CGFloat(max(0, subviews.count - 1)))
+        values[index].height = remaining
+        return values
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let values = sizes(subviews, width: proposal.width, height: proposal.height)
+        return CGSize(width: proposal.width ?? values.map(\.width).max() ?? 0,
+                      height: values.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, values.count - 1)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let values = sizes(subviews, width: bounds.width, height: bounds.height)
+        var y = bounds.minY
+        for (index, subview) in subviews.enumerated() {
+            subview.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading,
+                          proposal: .init(width: bounds.width, height: values[index].height))
+            y += values[index].height + spacing
+        }
+    }
 }

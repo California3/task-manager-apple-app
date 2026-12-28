@@ -11,25 +11,26 @@ enum ConversationEditorMode: Identifiable {
         }
     }
 
-    var initialTitle: String {
-        if case .rename(let session) = self { return session.title }
-        return ""
+    var initialDraft: ConversationTitleDraft {
+        if case .rename(let session) = self { return .init(conversation: session) }
+        return .init()
     }
 }
 
 struct ConversationEditor: View {
     let mode: ConversationEditorMode
-    let save: @MainActor (String) async throws -> Void
+    let save: @MainActor (ConversationTitlePatch) async throws -> Void
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
-    @State private var title: String
+    @State private var draft: ConversationTitleDraft
     @State private var saving = false
     @State private var problem: String?
+    @State private var requiresReopen = false
 
-    init(mode: ConversationEditorMode, save: @escaping @MainActor (String) async throws -> Void) {
+    init(mode: ConversationEditorMode, save: @escaping @MainActor (ConversationTitlePatch) async throws -> Void) {
         self.mode = mode
         self.save = save
-        _title = State(initialValue: mode.initialTitle)
+        _draft = State(initialValue: mode.initialDraft)
     }
 
     private var creating: Bool {
@@ -37,22 +38,38 @@ struct ConversationEditor: View {
         return false
     }
 
-    private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanTitle: String { draft.cleanTitle }
+    private var canSave: Bool {
+        !saving && !requiresReopen && cleanTitle.unicodeScalars.count <= 200 &&
+            (creating ? !cleanTitle.isEmpty : draft.renamePatch.hasChanges)
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Conversation name", text: $title)
+                    TextField("Conversation name", text: Binding(get: { draft.title }, set: { draft.editTitle($0) }))
                         .accessibilityIdentifier("chat-rename-name")
                         .focused($focused)
                         .disabled(saving)
                         .onSubmit { Task { await submit() } }
+                    if draft.keep != nil {
+                        Toggle("Keep this title", isOn: Binding(get: { draft.keep == true }, set: { draft.keep = $0 }))
+                            .disabled(saving)
+                            .accessibilityIdentifier("chat-rename-title-lock")
+                    } else {
+                        Text("Title keep setting is unavailable on this server.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 } footer: {
                     if cleanTitle.unicodeScalars.count > 200 {
                         Text("Use at most 200 characters.")
                     } else if creating {
                         Text("Starts a conversation with the server’s SDK runner.")
+                    } else if cleanTitle.isEmpty {
+                        Text("Leave blank to retain the current title.")
+                    } else if draft.keep != nil {
+                        Text("Prevents automatic title changes. You can still rename the session.")
                     }
                 }
                 if let problem { Text(problem).foregroundStyle(.red) }
@@ -65,7 +82,7 @@ struct ConversationEditor: View {
                 }
             }
             .pagePrimaryAction(creating ? "Create" : "Save", identifier: creating ? "chat-create-save" : "chat-rename-save",
-                               enabled: !saving && !cleanTitle.isEmpty && cleanTitle.unicodeScalars.count <= 200) {
+                               enabled: canSave) {
                 Task { await submit() }
             }
             .interactiveDismissDisabled(saving)
@@ -74,14 +91,21 @@ struct ConversationEditor: View {
     }
 
     @MainActor private func submit() async {
-        guard !saving, !cleanTitle.isEmpty, cleanTitle.unicodeScalars.count <= 200 else { return }
+        guard canSave else { return }
         saving = true
+        problem = nil
         defer { saving = false }
+        let patch = creating ? ConversationTitlePatch(title: cleanTitle, titleLocked: draft.keep) : draft.renamePatch
         do {
-            try await save(cleanTitle)
+            try await save(patch)
             dismiss()
         } catch {
-            problem = error.localizedDescription
+            if !creating, patch.titleLocked != nil {
+                requiresReopen = true
+                problem = "Keep this title could not be confirmed: \(error.localizedDescription) If using iCloud Bridge, reconnect directly or update Mac Bridge. Close and reopen Rename chat to check the setting before trying again."
+            } else {
+                problem = error.localizedDescription
+            }
         }
     }
 }
@@ -90,17 +114,18 @@ struct ConversationEditor: View {
 struct NewSessionEditor: View {
     let api: TaskManagerAPI
     let groups: [ConversationGroup]
-    let save: @MainActor (NewConversationOptions) async throws -> Void
+    let save: @MainActor (NewConversationOptions) async throws -> Conversation
     @Environment(\.dismiss) private var dismiss
-    @State private var title = ""
+    @State private var draft = ConversationTitleDraft()
     @State private var runner = "sdk"
     @State private var model = SessionModelChoice("")
     @State private var choosingModel = false
     @State private var profile = ""
     @State private var group: String
     @State private var workspace = ""
-    @State private var titleLocked = false
     @State private var saving = false
+    @State private var didCreate = false
+    @State private var keepNotConfirmed = false
     @State private var browsing = false
     @State private var runners: [RunnerControls] = []
     @State private var profiles: [String] = []
@@ -109,14 +134,14 @@ struct NewSessionEditor: View {
     @State private var modelFetchFailed = false
     @State private var problem: String?
 
-    init(api: TaskManagerAPI, groups: [ConversationGroup], group: String?, save: @escaping @MainActor (NewConversationOptions) async throws -> Void) {
+    init(api: TaskManagerAPI, groups: [ConversationGroup], group: String?, save: @escaping @MainActor (NewConversationOptions) async throws -> Conversation) {
         self.api = api
         self.groups = groups
         self.save = save
         _group = State(initialValue: group ?? "")
     }
 
-    private var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var cleanTitle: String { draft.cleanTitle }
     private var cleanWorkspace: String { workspace.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var supportedRunners: [RunnerControls] {
         runners.filter { $0.available != false && ["sdk", "codex"].contains($0.id) }
@@ -126,11 +151,14 @@ struct NewSessionEditor: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Title (optional)", text: $title).accessibilityIdentifier("new-session-title")
-                    Toggle("Keep this title", isOn: $titleLocked).disabled(cleanTitle.isEmpty)
+                    TextField("Title (optional)", text: Binding(get: { draft.title }, set: { draft.editTitle($0) }))
+                        .accessibilityIdentifier("new-session-title")
+                    Toggle("Keep this title", isOn: Binding(get: { draft.keep == true }, set: { draft.keep = $0 }))
                         .accessibilityIdentifier("new-session-title-lock")
                 } footer: {
-                    Text(cleanTitle.unicodeScalars.count > 200 ? "Use at most 200 characters." : "Leave the title blank to name the session from its first message.")
+                    Text(cleanTitle.unicodeScalars.count > 200 ? "Use at most 200 characters." :
+                        (cleanTitle.isEmpty && draft.keep == true ? "Keeps the server’s initial title." :
+                            "Leave the title blank to name the session from its first message."))
                 }
                 Section("Runner and model") {
                     Picker("Runner", selection: $runner) {
@@ -167,10 +195,15 @@ struct NewSessionEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
             }
-            .pagePrimaryAction("Create", enabled: !saving && cleanTitle.unicodeScalars.count <= 200) {
+            .pagePrimaryAction("Create", enabled: !saving && !didCreate && cleanTitle.unicodeScalars.count <= 200) {
                 Task { await submit() }
             }
             .interactiveDismissDisabled(saving)
+            .alert("Title keep not confirmed", isPresented: $keepNotConfirmed) {
+                Button("Done") { dismiss() }
+            } message: {
+                Text("Your session was created, but the server did not confirm the Keep this title setting. Check Rename chat before trying to set it again.")
+            }
             .task {
                 async let available = try? api.newSessionRunners()
                 async let names = try? api.environmentProfileNames()
@@ -233,17 +266,25 @@ struct NewSessionEditor: View {
     }
 
     @MainActor private func submit() async {
-        guard !saving else { return }
+        guard !saving, !didCreate, cleanTitle.unicodeScalars.count <= 200 else { return }
         saving = true
         problem = nil
         defer { saving = false }
         let modelName: String? = model.base.isEmpty ? nil : model.value
         let options = NewConversationOptions(runner: runner, title: cleanTitle.isEmpty ? nil : cleanTitle,
-            titleLocked: titleLocked && !cleanTitle.isEmpty, model: modelName,
+            titleLocked: draft.keep == true, model: modelName,
             envProfile: profile.isEmpty || !cleanWorkspace.isEmpty ? nil : profile,
             groupId: group.isEmpty ? nil : group, workspaceDir: cleanWorkspace.isEmpty ? nil : cleanWorkspace)
-        do { try await save(options); dismiss() }
-        catch { problem = error.localizedDescription }
+        do {
+            let created = try await save(options)
+            didCreate = true
+            // A missing or different pin receipt must not invite a second
+            // create. The session already exists; report it as such.
+            if created.titleLocked != options.titleLocked &&
+                (options.titleLocked || options.title != nil || created.titleLocked != nil) {
+                keepNotConfirmed = true
+            } else { dismiss() }
+        } catch { problem = error.localizedDescription }
     }
 }
 

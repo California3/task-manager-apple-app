@@ -8,6 +8,14 @@ import Foundation
         }
         precondition(match("POST", ["api","claudes","sid","queue"], #"{"message":"hello"}"#)?.resource == .enqueue)
         precondition(match("PATCH", ["api","todos","tod"], #"{"title":"new"}"#)?.fenceID == "todos:tod")
+        let titlePath = ["api","claudes","sid"]
+        precondition(match("PATCH", titlePath, #"{"title":"new","title_locked":true}"#)?.resource == .renameSession)
+        precondition(match("PATCH", titlePath, #"{"title_locked":false}"#)?.resource == .renameSession)
+        precondition(match("PATCH", titlePath, #"{"title":"new"}"#)?.resource == .renameSession)
+        precondition(match("PATCH", titlePath, #"{"title_locked":0}"#) == nil)
+        precondition(match("PATCH", titlePath, #"{"title_locked":null}"#) == nil)
+        precondition(match("PATCH", titlePath, #"{"title":"new","keep_running":true}"#) == nil)
+        precondition(match("PATCH", titlePath, #"{"title":" "}"#) == nil)
         precondition(match("POST", ["api","tasks","task","archive"], nil, [.init(name:"archived", value:"false")])?.resource == .archiveTask)
         precondition(match("POST", ["api","tasks","task","feedbacks"], #"{"action":"cancel","note":"","payload":{}}"#)?.resource == .feedbackTask)
         precondition(match("POST", ["api","tasks","task","feedbacks"], #"{"action":"exec","note":"","payload":{}}"#) == nil)

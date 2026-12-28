@@ -1,5 +1,34 @@
 import SwiftUI
 
+// Surface a user-initiated disclosure change *before* its size changes.
+// Other uses (for example the worker detail page) keep their native behavior
+// unless their containing transcript explicitly installs an anchor callback.
+private struct TranscriptDisclosureChangeKey: EnvironmentKey {
+    static let defaultValue: ((Bool) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var transcriptDisclosureChange: ((Bool) -> Void)? {
+        get { self[TranscriptDisclosureChangeKey.self] }
+        set { self[TranscriptDisclosureChangeKey.self] = newValue }
+    }
+}
+
+struct TranscriptDisclosureGroup<Content: View, Header: View>: View {
+    @Binding var isExpanded: Bool
+    @Environment(\.transcriptDisclosureChange) private var willChange
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let label: () -> Header
+
+    var body: some View {
+        DisclosureGroup(isExpanded: Binding(get: { isExpanded }, set: { value in
+            guard value != isExpanded else { return }
+            willChange?(value)
+            isExpanded = value
+        }), content: content, label: label)
+    }
+}
+
 struct ChatToolRecordView: View {
     let call: ChatToolCall
     let result: ChatToolResult?
@@ -93,7 +122,7 @@ struct ChatToolRecordView: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        TranscriptDisclosureGroup(isExpanded: $expanded) {
             if expanded {
                 VStack(alignment: .leading, spacing: 8) {
                     if let input = call.input, input != .null {
@@ -145,7 +174,7 @@ struct ChatThinkingRecord: View {
     @State private var expanded = false
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        TranscriptDisclosureGroup(isExpanded: $expanded) {
             if expanded {
                 Text(verbatim: text)
                     .font(.footnote)

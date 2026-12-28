@@ -567,6 +567,68 @@ struct SessionRequests {
         try check(try await api.newConversation(title: "Example").id == sid, "create")
         expect("PATCH", "/session-1", body: ["title":"Edited"], reply: row.replacingOccurrences(of: "Example", with: "Edited"))
         try check(try await api.rename(sid, to: "Edited").title == "Edited", "rename")
+        var creation = ConversationTitleDraft()
+        try check(creation.keep == false, "new blank title stays unlocked")
+        creation.editTitle("First")
+        try check(creation.keep == true, "nonblank input automatically keeps title")
+        creation.keep = false
+        try check(creation.keep == false, "explicit new title unlock")
+        creation.editTitle("First title")
+        try check(creation.keep == true, "next input restores Web default")
+        creation.editTitle("   ")
+        try check(creation.keep == false, "clearing title releases auto pin")
+        let current = try JSONDecoder().decode(Conversation.self, from: Data(row.utf8))
+        var known = current
+        known.titleLocked = false
+        var titleDraft = ConversationTitleDraft(conversation: known)
+        try check(!titleDraft.renamePatch.hasChanges && titleDraft.keep == false, "rename initially uses current pin")
+        titleDraft.editTitle("Renamed")
+        try check(titleDraft.renamePatch == .init(title: "Renamed", titleLocked: true), "renaming automatically keeps changed title")
+        titleDraft.keep = false
+        try check(titleDraft.renamePatch == .init(title: "Renamed", titleLocked: nil), "manual override preserves unlocked state with title-only patch for older Bridge")
+        titleDraft.editTitle(known.title)
+        try check(!titleDraft.renamePatch.hasChanges, "reverting title doesn't pin unchanged title")
+        titleDraft.keep = true
+        try check(titleDraft.renamePatch == .init(title: nil, titleLocked: true), "keep-only change doesn't reset title or ai_titled")
+        titleDraft.editTitle("")
+        try check(!titleDraft.renamePatch.hasChanges, "clearing a rename retains the original title")
+        titleDraft.keep = true
+        try check(titleDraft.renamePatch == .init(title: nil, titleLocked: true), "explicit pin with blank rename still keeps original title")
+        var older = ConversationTitleDraft(conversation: current)
+        older.editTitle("Legacy")
+        try check(older.renamePatch == .init(title: "Legacy", titleLocked: nil), "old servers still allow rename without claiming pin")
+        let locked = #"{"id":"session-1","title":"Edited","title_locked":true}"#
+        let unlocked = #"{"id":"session-1","title":"Edited","title_locked":false}"#
+        expect("POST", "", body: ["runner":"sdk", "title":"Edited", "title_locked":true], status: 201, reply: locked)
+        let createdPinned = try await api.newConversation(.init(runner: "sdk", title: "Edited", titleLocked: true,
+            model: nil, envProfile: nil, groupId: nil, workspaceDir: nil))
+        try check(createdPinned.titleLocked == true, "new pin payload and receipt")
+        expect("POST", "", body: ["runner":"sdk", "title":"Edited", "title_locked":false], status: 201, reply: unlocked)
+        let createdUnlocked = try await api.newConversation(.init(runner: "sdk", title: "Edited", titleLocked: false,
+            model: nil, envProfile: nil, groupId: nil, workspaceDir: nil))
+        try check(createdUnlocked.titleLocked == false, "manual new-title override payload and receipt")
+        expect("PATCH", "/session-1", body: ["title_locked": true], reply: locked)
+        try check(try await api.updateConversationTitle(sid, patch: .init(title: nil, titleLocked: true)).titleLocked == true, "pin-only receipt")
+        expect("PATCH", "/session-1", body: ["title_locked": false], reply: unlocked)
+        try check(try await api.updateConversationTitle(sid, patch: .init(title: nil, titleLocked: false)).titleLocked == false, "unpin-only receipt")
+        expect("PATCH", "/session-1", body: ["title":"Edited", "title_locked":false], reply: unlocked)
+        try check(try await api.updateConversationTitle(sid, patch: .init(title: "Edited", titleLocked: false)).titleLocked == false, "atomic renamed and unpinned receipt")
+        expect("PATCH", "/session-1", body: ["title_locked":true], reply: row)
+        do {
+            _ = try await api.updateConversationTitle(sid, patch: .init(title: nil, titleLocked: true))
+            throw Check.failed("missing keep acknowledgment accepted")
+        } catch ConversationTitleIssue.keepNotConfirmed {}
+        expect("PATCH", "/session-1", body: ["title_locked":true], reply: unlocked)
+        do {
+            _ = try await api.updateConversationTitle(sid, patch: .init(title: nil, titleLocked: true))
+            throw Check.failed("wrong keep acknowledgement accepted")
+        } catch ConversationTitleIssue.keepNotConfirmed {}
+        expect("PATCH", "/session-1", body: ["title_locked":true], reply: #"{"id":"other","title":"Edited","title_locked":true}"#)
+        do {
+            _ = try await api.updateConversationTitle(sid, patch: .init(title: nil, titleLocked: true))
+            throw Check.failed("wrong target acknowledged")
+        } catch TaskManagerAPI.Failure.invalidResponse {}
+        print("PASS title draft automatic keep, manual override, lock-only updates, legacy server and exact receipts")
         expect("PATCH", "/session-1/star", body: ["starred": true], reply: #"{"ok":true,"id":"session-1","starred":true}"#)
         try check(try await api.setStarred(true, for: sid), "star")
         expect("DELETE", "/session-1/pins/turn%2F1", reply: #"{"ok":true}"#)
@@ -976,7 +1038,24 @@ extension SessionRequests {
         state.jumpToLatest()
         state.updateDrag(nearBottom: false, ended: true)
         try check(state.tracksBottom, "deceleration ending after a send cannot steal the viewport")
-        print("PASS transcript navigation, resize, drag, cancelled lookup and send precedence")
+        try check(state.beginDisclosureExpansion() && !state.tracksBottom && state.readingDisclosure,
+                  "manual disclosure detaches the tail before the height changes")
+        try check(!state.settleDisclosure(nearBottom: false) && !state.followsLatest,
+                  "expanded long block must not auto-follow the new bottom")
+        try check(state.settleDisclosure(nearBottom: true) && state.tracksBottom,
+                  "collapse returning to the bottom resumes follow")
+        _ = state.beginDisclosureExpansion()
+        state.beginDrag()
+        state.updateDrag(nearBottom: false, ended: true)
+        try check(!state.settleDisclosure(nearBottom: true) && !state.followsLatest,
+                  "a later deliberate drag defeats a stale disclosure settle")
+        try check(!state.beginDisclosureExpansion(), "off-bottom expansion preserves reading intent")
+        state.jumpToLatest()
+        _ = state.beginDisclosureExpansion()
+        state.jumpToLatest()
+        try check(!state.readingDisclosure && state.tracksBottom,
+                  "explicit jump clears disclosure mode and resumes follow")
+        print("PASS transcript navigation, resize, drag, cancelled lookup, disclosure expansion and send precedence")
     }
 
     private static func verifyTranscript() async throws {

@@ -394,6 +394,7 @@ struct ConversationsView: View {
                 // conversation; revisiting an old stopped session is not.
                 newSessionStart = created.id
                 open(created)
+                return created
             }
         }
         .fullScreenCover(item: $rowPanel) { panel in
@@ -450,17 +451,26 @@ struct ConversationsView: View {
             ChatGroupManagementEditor(api: api, intent: intent, apply: applyGroupManagement)
         }
         .sheet(item: $editor) { mode in
-            ConversationEditor(mode: mode) { title in
+            ConversationEditor(mode: mode) { patch in
                 switch mode {
                 case .create:
-                    let created = try await api.newConversation(title: title)
+                    guard let title = patch.title else { throw TaskManagerAPI.Failure.invalidResponse }
+                    let created = try await api.newConversation(.init(runner: "sdk", title: title,
+                        titleLocked: patch.titleLocked == true, model: nil, envProfile: nil, groupId: nil, workspaceDir: nil))
                     open(created)
+                    if patch.titleLocked == true && created.titleLocked != true {
+                        error = "Session created, but the server did not confirm Keep this title."
+                    }
                 case .rename(let session):
-                    let updated = try await api.rename(session.id, to: title)
+                    let updated = try await api.updateConversationTitle(session.id, patch: patch)
+                    // Reject pre-mutation in-flight roster updates so the
+                    // editor always reopens with the confirmed server pin.
+                    rosterPollID = UUID()
                     listRevision = UUID()
                     if let index = sessions.firstIndex(where: { $0.id == updated.id }) {
                         sessions[index] = updated
                     }
+                    error = nil
                 }
             }
         }
@@ -1657,6 +1667,7 @@ private struct ConversationDirectorySearch: ViewModifier {
 private struct BottomAnchoredChatLayout: Layout {
     let spacing: CGFloat
     var overlaysFooter = false
+    var expandedFooterTopClearance: CGFloat? = nil
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let measured = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
@@ -1667,7 +1678,10 @@ private struct BottomAnchoredChatLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 2 else { return }
         let footer = subviews[1]
-        let footerHeight = min(bounds.height, footer.sizeThatFits(.init(width: bounds.width, height: nil)).height)
+        // The expanded editor consumes the keyboard-adjusted pane, leaving
+        // a small edge gutter. The normal footer still uses its intrinsic size.
+        let expandedHeight = expandedFooterTopClearance.map { max(0, bounds.height - $0) }
+        let footerHeight = min(bounds.height, expandedHeight ?? footer.sizeThatFits(.init(width: bounds.width, height: nil)).height)
         let contentHeight = overlaysFooter ? bounds.height : min(bounds.height, max(0, bounds.height - footerHeight - spacing))
         subviews[0].place(at: bounds.origin, anchor: .topLeading,
                           proposal: .init(width: bounds.width, height: contentHeight))
@@ -1889,6 +1903,7 @@ private struct TranscriptView: View {
     private static let transcriptEnd = "chat-transcript-end"
     @State private var transcriptPosition = ScrollPosition(idType: String.self)
     @State private var composerFocused = false
+    @State private var composerExpanded = false
     @State private var panel: ConversationPanel?
     @State private var inlineArtifactReference: ChatArtifactReference.Item?
     @State private var desktopArtifactOpen = false
@@ -1896,6 +1911,8 @@ private struct TranscriptView: View {
     @State private var artifactListReturnAnchor: String?
     @State private var pendingInlineArtifactReference: ChatArtifactReference.Item?
     @State private var navigation = TranscriptNavigation()
+    @State private var disclosureLayoutRequest: UUID?
+    @State private var disclosureTailVisible = false
     @State private var pendingReveal: TranscriptNavigation.Target?
     @State private var deferredPanel: ConversationPanel?
     @State private var pins = SessionPins()
@@ -2129,12 +2146,14 @@ private struct TranscriptView: View {
     private struct ReadingOffset: Equatable {
         let width: CGFloat
         let y: CGFloat
+        let distanceFromBottom: CGFloat
 
         init(_ geometry: ScrollGeometry) {
             width = geometry.containerSize.width.rounded()
             let extent = max(0, geometry.contentSize.height + geometry.contentInsets.top
                              + geometry.contentInsets.bottom - geometry.containerSize.height)
             y = min(extent, max(0, geometry.contentOffset.y + geometry.contentInsets.top)).rounded()
+            distanceFromBottom = max(0, extent - y)
         }
     }
 
@@ -2160,7 +2179,7 @@ private struct TranscriptView: View {
     private var tailLayoutPass: TailLayoutPass {
         TailLayoutPass(viewport: TailViewport(request: tailRequest, revision: viewportRevision,
                                               keyboardFocused: composerFocused),
-                       canAnchor: scenePhase == .active && historyIdle && navigation.tracksBottom && !historyTrackingPull
+                       canAnchor: !composerExpanded && scenePhase == .active && historyIdle && navigation.tracksBottom && !historyTrackingPull
                            && !settlingInitialTail && (!history.turns.isEmpty || !livePreview.isEmpty))
     }
 
@@ -2479,7 +2498,26 @@ private struct TranscriptView: View {
             }
             .padding(.bottom, 8)
         }
-        Color.clear.frame(height: 17 + glassOverlap).id(Self.transcriptEnd)
+        Color.clear.frame(height: 17 + glassOverlap)
+            .overlay(alignment: .bottom) {
+                // SwiftUI can keep the previous disclosure's estimated
+                // content size after its collapse. Observe the rendered
+                // terminal pixel as well, independently of that estimate.
+                Color.clear.frame(width: 1, height: 1)
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        guard let viewport = proxy.bounds(of: .scrollView) else { return false }
+                        let end = proxy.frame(in: .scrollView).maxY
+                        return end > 0 && end <= viewport.height + 2
+                    } action: { visible in
+                        disclosureTailVisible = visible
+                        if disclosureLayoutRequest == nil, let current = sceneViewport.current {
+                            settleTranscriptDisclosure(current)
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .id(Self.transcriptEnd)
     }
 
     private func updateTranscriptLayout() {
@@ -2492,6 +2530,52 @@ private struct TranscriptView: View {
         tailRequest += 1
     }
 
+    @ViewBuilder
+    private func transcriptNotice(showsLookup: Bool, initialFailure: Bool, separateActionError: String?,
+                                  routeFailed: Bool, floating: Bool) -> some View {
+        if !initialFailure && (showsLookup || menuNotice != nil || separateActionError != nil || routeFailed || bridgePolling) {
+            VStack(alignment: .leading, spacing: 6) {
+                if showsLookup, let target = navigation.target {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityHidden(true)
+                        Text(lookupTitle(target))
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("chat-reveal-status")
+                        Button("Cancel") {
+                            if case .restore = target { readingAnchor = nil }
+                            navigation.cancelLookup()
+                        }
+                        .font(.footnote.weight(.semibold))
+                        .buttonStyle(.borderless)
+                        .frame(minHeight: 44)
+                        .accessibilityIdentifier("chat-reveal-cancel")
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .modifier(WorkspaceNoticeSurface())
+                } else if let separateActionError {
+                    WorkspaceStatusNotice(separateActionError, icon: "exclamationmark.circle")
+                } else if routeFailed {
+                    WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
+                                          identifier: "chat-stream-error", actionTitle: "Retry now",
+                                          actionIdentifier: "chat-stream-reconnect", action: retryConversationConnection)
+                } else if let menuNotice {
+                    WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
+                } else if bridgePolling {
+                    WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
+                                          identifier: "chat-bridge-sync")
+                }
+            }
+            .padding(.horizontal, floating ? (wideWorkspace ? 22 : 14) : 0)
+            .padding(.top, floating ? 8 : 0)
+            .frame(maxWidth: floating ? 760 : .infinity)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
     private func transcript(usesDuoOuterToolbar: Bool) -> some View {
         // The scroll viewport never changes when a status notice arrives.
         // Only the terminal clearance follows the measured floating footer;
@@ -2499,6 +2583,7 @@ private struct TranscriptView: View {
         // physical hinge split independent when a device is half-folded.
         let showsLookup = history.loaded && navigation.target != nil && hasTranscriptContent
         let immersive = tabletopDivision == nil
+        let expandedEditor = composerExpanded && !paused && supportsComposer
         let glassOverlap = immersive ? floatingFooterHeight : 0
         let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
         let initialFailure = initialHistoryError != nil && !history.loaded && !hasTranscriptContent
@@ -2509,12 +2594,17 @@ private struct TranscriptView: View {
         if let tabletopDivision {
             layout = AnyLayout(DuoTabletopChatLayout(division: tabletopDivision))
         } else {
-            layout = AnyLayout(BottomAnchoredChatLayout(spacing: 0, overlaysFooter: true))
+            // The Mac split intentionally extends under its native title
+            // bar. Do not put editable controls and their hit targets there.
+            let clearance: CGFloat = WorkspaceDesktopHost.isCatalyst ? 56 : 8
+            layout = AnyLayout(BottomAnchoredChatLayout(spacing: 0, overlaysFooter: true,
+                                                      expandedFooterTopClearance: expandedEditor ? clearance : nil))
         }
         return layout {
             ScrollView {
                 transcriptStack(glassOverlap: glassOverlap)
-                .opacity(settlingInitialTail ? 0 : 1)
+                .environment(\.transcriptDisclosureChange, prepareTranscriptDisclosureChange)
+                .opacity(settlingInitialTail || (expandedEditor && immersive) ? 0 : 1)
                 .accessibilityHidden(settlingInitialTail)
                 .allowsHitTesting(!settlingInitialTail)
                 .padding(.horizontal, wideWorkspace ? 22 : 16)
@@ -2525,11 +2615,14 @@ private struct TranscriptView: View {
                 .frame(maxWidth: .infinity)
             }
             .id(transcriptViewportID)
+            .allowsHitTesting(!expandedEditor || !immersive)
+            .accessibilityHidden(expandedEditor && immersive)
             .onChange(of: canMeasureEntireTranscript(history.turns)) { _, _ in updateTranscriptLayout() }
             .onChange(of: navigation.tracksBottom) { _, _ in updateTranscriptLayout() }
             .accessibilityIdentifier("chat-history")
 #if DEBUG
             .modifier(TranscriptExtentTestProbe())
+
 #endif
             .contentShape(Rectangle())
             .simultaneousGesture(TapGesture().onEnded {
@@ -2555,7 +2648,10 @@ private struct TranscriptView: View {
                 guard scenePhase == .active else { return }
                 if phase == .tracking || phase == .interacting {
                     // A new finger gesture always takes precedence over a
-                    // pending foreground correction.
+                    // pending foreground correction. A tap on the disclosure
+                    // itself also emits .tracking, so only a real drag may
+                    // cancel the separate disclosure settle.
+                    if phase == .interacting { disclosureLayoutRequest = nil }
                     sceneViewport.suspended = nil
                     restoringSceneReadingPosition = false
                 }
@@ -2583,6 +2679,7 @@ private struct TranscriptView: View {
                 case .idle:
                     if navigation.dragging { updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: false) }
                     updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry), ended: true)
+                    if disclosureLayoutRequest == nil { settleTranscriptDisclosure(ReadingOffset(context.geometry)) }
                 default: break
                 }
                 switch phase {
@@ -2707,49 +2804,11 @@ private struct TranscriptView: View {
                 initialProgressVisible = waitingForInitialHistory
             }
             .overlay(alignment: .top) {
-                // Transient notices do not participate in the composer or
-                // transcript layout. Keep the bottom reading anchor and
-                // glass controls exactly where they were before the notice.
-                if !initialFailure && (showsLookup || menuNotice != nil || separateActionError != nil || routeFailed || bridgePolling) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if showsLookup, let target = navigation.target {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .accessibilityHidden(true)
-                                Text(lookupTitle(target))
-                                    .font(.footnote.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityIdentifier("chat-reveal-status")
-                                Button("Cancel") {
-                                    if case .restore = target { readingAnchor = nil }
-                                    navigation.cancelLookup()
-                                }
-                                .font(.footnote.weight(.semibold))
-                                .buttonStyle(.borderless)
-                                .frame(minHeight: 44)
-                                .accessibilityIdentifier("chat-reveal-cancel")
-                            }
-                            .padding(.horizontal, 12)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .modifier(WorkspaceNoticeSurface())
-                        } else if let separateActionError {
-                            WorkspaceStatusNotice(separateActionError, icon: "exclamationmark.circle")
-                        } else if routeFailed {
-                            WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
-                                                  identifier: "chat-stream-error", actionTitle: "Retry now",
-                                                  actionIdentifier: "chat-stream-reconnect", action: retryConversationConnection)
-                        } else if let menuNotice {
-                            WorkspaceStatusNotice(menuNotice, icon: "info.circle", identifier: "chat-message-action-notice")
-                        } else if bridgePolling {
-                            WorkspaceStatusNotice("iCloud Bridge · replies sync periodically", icon: "icloud.and.arrow.up",
-                                                  identifier: "chat-bridge-sync")
-                        }
-                    }
-                    .padding(.horizontal, wideWorkspace ? 22 : 14)
-                    .padding(.top, 8)
-                    .frame(maxWidth: 760)
-                    .frame(maxWidth: .infinity)
+                // Expanded mode renders the same notice on the editing
+                // foreground, rather than under the editor or twice.
+                if !expandedEditor || !immersive {
+                    transcriptNotice(showsLookup: showsLookup, initialFailure: initialFailure,
+                                     separateActionError: separateActionError, routeFailed: routeFailed, floating: true)
                 }
             }
             .overlay(alignment: .top) {
@@ -2782,6 +2841,9 @@ private struct TranscriptView: View {
                 sceneViewport.current = current
                 if scenePhase == .active && sceneViewport.suspended == nil {
                     sceneViewport.lastActive = current
+                    // Geometry is authoritative if the final native animation
+                    // arrives after the initial quiet layout interval.
+                    if disclosureLayoutRequest == nil { settleTranscriptDisclosure(current) }
                 }
             }
             .onChange(of: scenePhase) { old, new in
@@ -2799,6 +2861,16 @@ private struct TranscriptView: View {
             .task(id: scenePhase) {
                 guard scenePhase == .active, history.loaded else { return }
                 await restoreForegroundViewport()
+            }
+            .task(id: disclosureLayoutRequest) {
+                guard let request = disclosureLayoutRequest else { return }
+                // The native DisclosureGroup animates its height. Resume
+                // following only after it has settled and the tail still fits.
+                do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+                guard !Task.isCancelled, disclosureLayoutRequest == request,
+                      scenePhase == .active else { return }
+                disclosureLayoutRequest = nil
+                if let current = sceneViewport.current { settleTranscriptDisclosure(current) }
             }
             .task(id: suppressHistoryIndicator) {
                 guard suppressHistoryIndicator else { return }
@@ -2818,7 +2890,7 @@ private struct TranscriptView: View {
                 if scenePhase == .active { updateReadingIntent(nearBottom: nearBottom) }
             }
             .defaultScrollAnchor(navigation.tracksBottom ? .bottom : nil, for: .sizeChanges)
-            .onScrollGeometryChange(for: Viewport.self) { Viewport($0) } action: { _, _ in
+            .onScrollGeometryChange(for: Viewport.self) { Viewport($0) } action: { _, viewport in
                 if navigation.tracksBottom { viewportRevision += 1 }
             }
             .task(id: initialTailPass) {
@@ -2879,8 +2951,14 @@ private struct TranscriptView: View {
                 await reveal(target)
             }
             .frame(maxHeight: .infinity)
-            DuoTabletopComposerArea(active: tabletopDivision != nil) {
-                VStack(alignment: .leading, spacing: 8) {
+            DuoTabletopComposerArea(active: tabletopDivision != nil, expanded: expandedEditor) {
+                let footer = expandedEditor ? AnyLayout(ComposerStretchStack(spacing: 8)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                footer {
+                    if expandedEditor && immersive {
+                        transcriptNotice(showsLookup: showsLookup, initialFailure: false,
+                                         separateActionError: separateActionError ?? (initialFailure ? initialHistoryError : nil),
+                                         routeFailed: routeFailed, floating: false)
+                    }
                     if paused {
                         VStack(spacing: 7) {
                             Label(chatPhase, systemImage: "pause.circle")
@@ -2906,7 +2984,7 @@ private struct TranscriptView: View {
                         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
                     } else if supportsComposer {
                         ChatComposer(api: api, conversation: conversation, draft: $draft, selection: $draftSelection,
-                                     attachments: $draftFiles, focused: $composerFocused,
+                                     attachments: $draftFiles, focused: $composerFocused, expanded: $composerExpanded,
                                      mode: $composerMode, toolError: $composerActionError, canChooseMode: canChooseMode,
                                      supportsContextUsage: supportsContextUsage && canLoadAuxiliary && !showsSessionDetails
                                          && !showsWorkspaceFiles && detailPage == .chat && panel == nil
@@ -2928,22 +3006,29 @@ private struct TranscriptView: View {
                                      } : nil,
                                      forkBusyDraft: busyForkPoint == nil ? nil : { Task { await forkBusyComposerDraft() } },
                                      send: { Task { await send() } })
+                        .layoutValue(key: ComposerStretchKey.self, value: true)
                     } else {
                         Text(conversation.locked == true ? "This conversation is locked." : "Message sending is available for SDK and Codex sessions.").font(.footnote)
                     }
                 }
                 .padding(.horizontal, wideWorkspace ? 22 : 14)
                 .padding(.bottom, composerBottomGutter(usesDuoOuterToolbar: usesDuoOuterToolbar))
-                .frame(maxWidth: 760)
+                .frame(maxWidth: expandedEditor ? .infinity : 760)
                 .frame(maxWidth: .infinity)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { height in
-                    guard immersive, floatingFooterHeight != height else { return }
+                    // Expanding is a foreground editing overlay, not a
+                    // transcript resize. Retain the last compact clearance;
+                    // only the collapsed measurements affect reading anchors.
+                    guard immersive, !expandedEditor, floatingFooterHeight != height else { return }
                     floatingFooterHeight = height
                     // Only tail following is permitted to correct the end.
                     // Never scroll a reader away from an older message.
                     if navigation.tracksBottom { viewportRevision += 1 }
                 }
             }
+        }
+        .onChange(of: paused || !supportsComposer) { _, unavailable in
+            if unavailable { composerExpanded = false }
         }
         .task(id: scenePhase) {
             guard scenePhase == .active, api.hasResourceRouter else { return }
@@ -2996,7 +3081,7 @@ private struct TranscriptView: View {
                 reduceTransparency: titleReduceTransparency), content: sessionTitleControl)
             .allowsHitTesting(false).accessibilityHidden(true))
         #endif
-        .onChange(of: panel == nil && inlineArtifactReference == nil && !desktopArtifactOpen && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
+        .onChange(of: !composerExpanded && panel == nil && inlineArtifactReference == nil && !desktopArtifactOpen && !showsSessionDetails && !showsWorkspaceFiles && !showsNotebook
                   && messageFork == nil && selectionMessage == nil && history.loaded
                   && visibleCompletionRow != nil && visibleCompletionRow == completionRow
                   && navigation.target == nil && !restoringSceneReadingPosition && scenePhase == .active,
@@ -3446,6 +3531,29 @@ private struct TranscriptView: View {
         distanceFromBottom(geometry) <= 24
     }
 
+    private func prepareTranscriptDisclosureChange(_ expanding: Bool) {
+        guard scenePhase == .active else { return }
+        if expanding, navigation.beginDisclosureExpansion() {
+            disclosureTailVisible = false
+            // Replace the former bottom-row scroll target with the current
+            // pixel offset before adding the disclosure's content. The top
+            // remains exactly where the reader tapped as the block grows down.
+            if let current = sceneViewport.current {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { transcriptPosition.scrollTo(y: current.y) }
+            }
+        }
+        if navigation.readingDisclosure { disclosureLayoutRequest = UUID() }
+    }
+
+    private func settleTranscriptDisclosure(_ current: ReadingOffset) {
+        guard historyIdle, scenePhase == .active,
+              navigation.settleDisclosure(nearBottom: current.distanceFromBottom <= 24 || disclosureTailVisible) else { return }
+        readingAnchor = nil
+        lastAnchoredViewport = tailLayoutPass.viewport
+    }
+
     private func updateReadingIntent(nearBottom: Bool, ended: Bool = false) {
         guard navigation.dragging else { return }
         if ended || navigation.followsLatest != nearBottom {
@@ -3570,6 +3678,7 @@ private struct TranscriptView: View {
     }
 
     private func jumpToLatest(userInitiated: Bool = false) {
+        disclosureLayoutRequest = nil
         sceneViewport.suspended = nil
         restoringSceneReadingPosition = false
         setSessionTitleVisibility(true)
@@ -4583,6 +4692,7 @@ private struct TranscriptView: View {
                 draft = ""
                 draftSelection = NSRange(location: 0, length: 0)
                 confirmedSend = ConfirmedChatSend(submitted: submittedDraft)
+                composerExpanded = false
             }
             let submittedIDs = Set(submittedFiles.map(\.id))
             draftFiles.removeAll { submittedIDs.contains($0.id) }
@@ -4623,6 +4733,7 @@ private struct TranscriptView: View {
                 draft = ""
                 draftSelection = NSRange(location: 0, length: 0)
                 confirmedSend = ConfirmedChatSend(submitted: submittedDraft)
+                composerExpanded = false
             }
             draftFiles.removeAll { sentIDs.contains($0.id) }
         }

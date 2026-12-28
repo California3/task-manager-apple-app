@@ -1727,9 +1727,22 @@ struct TaskManagerAPI {
     }
 
     func rename(_ sid: String, to title: String) async throws -> Conversation {
+        try await updateConversationTitle(sid, patch: .init(title: title, titleLocked: nil))
+    }
+
+    func updateConversationTitle(_ sid: String, patch: ConversationTitlePatch) async throws -> Conversation {
+        guard patch.hasChanges,
+              patch.title.map({ !$0.isEmpty && $0.unicodeScalars.count <= 200 &&
+                  $0.trimmingCharacters(in: .whitespacesAndNewlines) == $0 }) != false else {
+            throw Failure.invalidResponse
+        }
         let updated: Conversation = try await request(["api", "claudes", sid], method: "PATCH",
-                                                       body: JSONEncoder().encode(["title": title]))
-        guard updated.id == sid, updated.title == title else { throw Failure.invalidResponse }
+                                                      body: JSONEncoder().encode(patch))
+        guard updated.id == sid,
+              patch.title.map({ updated.title == $0 }) != false else { throw Failure.invalidResponse }
+        if let keep = patch.titleLocked, updated.titleLocked != keep {
+            throw ConversationTitleIssue.keepNotConfirmed
+        }
         return updated
     }
 

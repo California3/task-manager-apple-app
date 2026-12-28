@@ -342,6 +342,7 @@ private struct TaskTranscriptCardView: View {
     var openWorker: ((Int) -> Void)?
     var openFullMessage: ((String) -> Void)?
     @State private var expanded: Bool
+    @State private var outputExpanded = false
 
     init(card: TaskTranscriptCard, openWorker: ((Int) -> Void)? = nil, openFullMessage: ((String) -> Void)? = nil) {
         self.card = card
@@ -386,7 +387,7 @@ private struct TaskTranscriptCardView: View {
             }
             if !card.output.isEmpty {
                 if card.detailInitiallyExpanded == nil {
-                    DisclosureGroup("Output") { output }
+                    TranscriptDisclosureGroup(isExpanded: $outputExpanded) { output } label: { Text("Output") }
                         .font(.caption.weight(.medium))
                 } else {
                     output
@@ -406,7 +407,7 @@ private struct TaskTranscriptCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 7) {
                 if card.detailInitiallyExpanded != nil && card.hasDetails {
-                    DisclosureGroup(isExpanded: $expanded) { details.padding(.top, 5) } label: { header }
+                    TranscriptDisclosureGroup(isExpanded: $expanded) { details.padding(.top, 5) } label: { header }
                 } else {
                     header
                     details
@@ -443,7 +444,7 @@ private struct SubagentResultTurnView: View {
     }
 
     var body: some View {
-        DisclosureGroup(isExpanded: $expanded) {
+        TranscriptDisclosureGroup(isExpanded: $expanded) {
             VStack(alignment: .leading, spacing: 7) {
                 Text("Query").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 if ChatBubble.needsPreview(turn.query), let openFullMessage {
@@ -567,7 +568,7 @@ private struct GenericTranscriptNodeView: View {
         if node.items.isEmpty && node.attributes.isEmpty {
             label
         } else {
-            DisclosureGroup(isExpanded: $expanded) {
+            TranscriptDisclosureGroup(isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(Array(node.attributes.enumerated()), id: \.offset) { _, attribute in
                         VStack(alignment: .leading, spacing: 2) {

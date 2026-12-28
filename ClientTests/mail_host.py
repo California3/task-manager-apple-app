@@ -158,7 +158,24 @@ class MailHandler(Handler):
             if not tool:
                 return self.reply(400, {})
             print("Mail fixture AI dispatch", tool_id, flush=True)
-            return self.reply(200, dict(result="Fixture AI summary: report ready for review.",
+            if tool_id == "fixture-summary":
+                # Let the UI regression observe the actual centered loading state.
+                time.sleep(3)
+            summary = """## 邮件摘要 · Fixture AI summary
+
+**Report ready for review.**
+
+- First review item
+- [Review details](http://127.0.0.1:18457/tracking-probe)
+
+| 状态 | 数量 | Details | Long description | Owner |
+| --- | ---: | --- | --- | --- |
+| Ready | 17 | Scoped native result | Long wrap-safe detail for horizontal overflow | Fixture Owner |
+
+![Remote image](http://127.0.0.1:18457/tracking-probe)
+<img src="http://127.0.0.1:18457/tracking-probe" />
+"""
+            return self.reply(200, dict(result=summary,
                             tool={"id": tool_id if tool_id != "fixture-receipt" else "wrong-id", "name": tool["name"]},
                             model="fixture-model", elapsed_ms=700, truncated=False))
         if resource in ("accounts/archive/test", "webhook-endpoints/fixture-endpoint/test", "rule-webhooks/fixture-binding/test"):

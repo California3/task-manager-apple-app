@@ -1735,6 +1735,7 @@ private struct MailMessageDetail: View {
                 if aiRunning {
                     ProgressView("Running AI tool…")
                         .accessibilityIdentifier("mail-ai-running")
+                        .frame(maxWidth: .infinity, minHeight: 80, alignment: .center)
                 }
                 if let aiIssue {
                     Label(aiIssue.localizedDescription, systemImage: "exclamationmark.circle")
@@ -1754,14 +1755,20 @@ private struct MailMessageDetail: View {
                         Label("The server truncated the input body.", systemImage: "info.circle")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    // Treat model output as inert selectable text, never as HTML
-                    // or as a link or action to execute.
-                    Text(verbatim: result.result).font(.body).textSelection(.enabled)
+                    // The same native Markdown layout as chat, but Mail model
+                    // output is untrusted: no remote assets, HTML or tappable URLs.
+                    ChatMarkdown(source: result.result, allowsLinks: false)
+                        .equatable()
+                        .environment(\.openURL, OpenURLAction { _ in .discarded })
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("mail-ai-result")
                 }
             }
             .padding(12)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("mail-ai-card")
         }
     }
 

@@ -595,14 +595,36 @@ final class NativeMailTests: XCTestCase {
         XCTAssertTrue(alert.waitForExistence(timeout: 4))
         XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Fixture weekly report")).firstMatch.exists)
         alert.buttons["Cancel"].tap()
-        XCTAssertFalse(app.staticTexts["mail-ai-result"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["mail-ai-result"].firstMatch.exists)
         menu.tap()
         app.buttons["mail-ai-tool-fixture-summary"].firstMatch.tap()
         XCTAssertTrue(alert.waitForExistence(timeout: 4))
         alert.buttons["Run AI tool"].tap()
-        let result = app.staticTexts["mail-ai-result"].firstMatch
-        XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
-        XCTAssertEqual(result.label, "Fixture AI summary: report ready for review.")
+        let card = app.descendants(matching: .any)["mail-ai-card"].firstMatch
+        let loading = app.descendants(matching: .any)["mail-ai-running"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertTrue(loading.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertEqual(loading.frame.midX, card.frame.midX, accuracy: 12,
+                       "Loading should be centered within the AI Tools card")
+        let loadingScreenshot = XCTAttachment(screenshot: app.screenshot())
+        loadingScreenshot.name = "Centered Mail AI loading"
+        loadingScreenshot.lifetime = .keepAlways
+        add(loadingScreenshot)
+        let result = app.descendants(matching: .any)["mail-ai-result"].firstMatch
+        XCTAssertTrue(result.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["邮件摘要 · Fixture AI summary"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["Report ready for review."].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["First review item"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["Review details"].firstMatch.exists)
+        XCTAssertFalse(app.links["Review details"].firstMatch.exists)
+        let mdTable = app.scrollViews["chat-markdown-table"].firstMatch
+        XCTAssertTrue(mdTable.exists, app.debugDescription)
+        let status = mdTable.staticTexts["状态"].firstMatch
+        let count = mdTable.staticTexts["数量"].firstMatch
+        XCTAssertTrue(status.exists && count.exists)
+        XCTAssertLessThan(status.frame.midX, count.frame.midX)
+        XCTAssertEqual(status.frame.minY, count.frame.minY, accuracy: 2)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "## 邮件摘要")).firstMatch.exists)
         let screenshot = XCTAttachment(screenshot: app.screenshot())
         screenshot.name = "Mail AI tool result"
         screenshot.lifetime = .keepAlways

@@ -86,7 +86,9 @@ final class CompletionTextView: UITextView {
 
     #if DEBUG && targetEnvironment(simulator)
     // XCUITest exposes text but not UITextView's selected UTF-16 range.
-    private let inspectSelection = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000006"
+    private let inspectSelection = ["00000000-0000-4000-8000-000000000006",
+                                    "00000000-0000-4000-8000-000000000377"]
+        .contains(ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] ?? "")
     let inspectIME = ProcessInfo.processInfo.environment["TM_UI_FIXTURE"] == "00000000-0000-4000-8000-000000000095"
     var imeProbeSummary: String?
     private let inspectKeyboard = ProcessInfo.processInfo.environment["TM_UI_KEYBOARD_GEOMETRY"] == "1"
@@ -259,6 +261,8 @@ struct ComposerTextView: UIViewRepresentable {
     var accessibilityID = "chat-composer"
     var hardwareSubmit: (() -> Void)? = nil
     var nativeDraftAccess: ComposerNativeDraftAccess? = nil
+    var expanded = false
+    var onMultiline: ((Bool) -> Void)? = nil
     let handle: (ComposerKey) -> Void
 
     func makeUIView(context: Context) -> CompletionTextView {
@@ -315,8 +319,18 @@ struct ComposerTextView: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompletionTextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
+        let lineHeight = uiView.font?.lineHeight ?? 22
+        let insets = uiView.textContainerInset.top + uiView.textContainerInset.bottom
+        // Expanded mode takes the finite height from the same footer layout;
+        // UIKit continues owning the buffer, cursor and marked-text range.
+        if expanded, let height = proposal.height, height.isFinite, height >= 44 {
+            return CGSize(width: width, height: height)
+        }
         let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let fourLines = ceil((uiView.font?.lineHeight ?? 22) * 4 + uiView.textContainerInset.top + uiView.textContainerInset.bottom)
+        if !expanded {
+            context.coordinator.reportMultiline(measured.height > ceil(lineHeight + insets) + 1)
+        }
+        let fourLines = ceil(lineHeight * 4 + insets)
         return CGSize(width: width, height: min(max(44, measured.height), fourLines))
     }
 
@@ -329,7 +343,27 @@ struct ComposerTextView: UIViewRepresentable {
         var confirmationID: UUID?
         var initialized = false
         private var pendingFocus: (id: UUID, focused: Bool)?
+        private var measuredMultiline: Bool?
+        private var reportedMultiline: Bool?
+        private var multilineUpdatePending = false
         init(_ owner: ComposerTextView) { self.owner = owner }
+
+        // A layout proposal is not a user interaction. Only publish a changed
+        // multiline state after layout, coalesced across measurement passes.
+        func reportMultiline(_ value: Bool) {
+            guard owner.onMultiline != nil else { return }
+            measuredMultiline = value
+            guard !multilineUpdatePending, reportedMultiline != value else { return }
+            multilineUpdatePending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.multilineUpdatePending = false
+                guard !self.owner.expanded, let measured = self.measuredMultiline,
+                      measured != self.reportedMultiline else { return }
+                self.reportedMultiline = measured
+                self.owner.onMultiline?(measured)
+            }
+        }
 
         func updateFocus(of view: CompletionTextView) {
             let desired = owner.focused

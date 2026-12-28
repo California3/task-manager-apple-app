@@ -514,7 +514,7 @@ enum BridgeMutationResource: String, Codable, CaseIterable, Sendable {
         switch self {
         case .enqueue: ["message"]
         case .interactionAnswer: ["runner", "kind", "id", "tool", "behavior", "mode", "content", "value", "confirmed", "cancelled"]
-        case .renameSession: ["title"]
+        case .renameSession: ["title", "title_locked"]
         case .starSession: ["starred"]
         case .createGroup: ["name"]
         case .moveGroup: ["group_id", "expected_group_id"]
@@ -587,7 +587,17 @@ struct BridgeNativeMutation: Codable, Equatable, Sendable {
             fields["title"] is String && fields["content"] is String
         case .wikiInput: return ["paste","link"].contains(fields["kind"] as? String ?? "") && fields["raw_content"] is String
         case .enqueue: return fields["message"] is String
-        case .renameSession: return fields["title"] is String
+        case .renameSession:
+            // Title and its pin are one metadata fence. A lock-only change
+            // must be a JSON Boolean, never an integer or arbitrary field.
+            if let title = fields["title"] {
+                guard let title = title as? String, !title.isEmpty, title.unicodeScalars.count <= 200,
+                      title.trimmingCharacters(in: .whitespacesAndNewlines) == title else { return false }
+            }
+            if let lock = fields["title_locked"] {
+                guard let lock = lock as? NSNumber, CFGetTypeID(lock) == CFBooleanGetTypeID() else { return false }
+            }
+            return fields["title"] != nil || fields["title_locked"] != nil
         case .createGroup: return fields["name"] is String
         case .todoQuestion: return fields["question"] is String
         default: return true

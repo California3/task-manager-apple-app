@@ -27,6 +27,8 @@ struct Conversation: Decodable, Identifiable, Equatable {
     var subagentExecutorPref: String? = nil
     var isExternalWs: Bool? = nil
     var isTmForkSubdir: Bool? = nil
+    // Missing on legacy servers: unknown, not an unlocked title.
+    var titleLocked: Bool? = nil
 
     var hasBackgroundWork: Bool {
         [runningSubagents, runningTasks, runningBgTasks].contains { ($0 ?? 0) > 0 }
@@ -89,6 +91,80 @@ struct NewConversationOptions: Encodable {
     enum CodingKeys: String, CodingKey {
         case runner, title, model
         case titleLocked = "title_locked", envProfile = "env_profile", groupId = "group_id", workspaceDir = "workspace_dir"
+    }
+}
+
+/// Only explicitly changed title metadata is sent. Clearing the Rename
+/// field preserves the server title, just like the Web session settings.
+struct ConversationTitlePatch: Encodable, Equatable {
+    let title: String?
+    let titleLocked: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case title
+        case titleLocked = "title_locked"
+    }
+
+    var hasChanges: Bool { title != nil || titleLocked != nil }
+}
+
+/// Title editing is shared across native platforms and mirrors Web's
+/// content-driven default while preserving an explicit subsequent toggle.
+struct ConversationTitleDraft: Equatable {
+    let initialTitle: String
+    let initialLocked: Bool?
+    let creating: Bool
+    private(set) var title: String
+    var keep: Bool?
+
+    init() {
+        initialTitle = ""
+        initialLocked = false
+        creating = true
+        title = ""
+        keep = false
+    }
+
+    init(conversation: Conversation) {
+        initialTitle = conversation.title
+        initialLocked = conversation.titleLocked
+        creating = false
+        title = conversation.title
+        keep = conversation.titleLocked
+    }
+
+    var cleanTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    mutating func editTitle(_ value: String) {
+        guard value != title else { return }
+        let previousClean = cleanTitle
+        title = value
+        if creating {
+            // Web re-syncs on every input event, including after a manual
+            // toggle. Clearing the title releases the default pin.
+            keep = !cleanTitle.isEmpty
+        } else if keep != nil, cleanTitle != previousClean {
+            // A genuinely changed manual title is kept by default. Reverting
+            // or clearing it must not accidentally pin the unchanged title.
+            keep = !cleanTitle.isEmpty && cleanTitle != initialTitle ? true : initialLocked
+        }
+    }
+
+    var renamePatch: ConversationTitlePatch {
+        let changedTitle = !cleanTitle.isEmpty && cleanTitle != initialTitle ? cleanTitle : nil
+        // Send only changed fields, preserving older Bridge title-only support.
+        // The backend treats even a redundant title PATCH as ai_titled=1;
+        // a changed title and changed pin are still one atomic PATCH.
+        let changedLock = keep != initialLocked ? keep : nil
+        return .init(title: changedTitle, titleLocked: changedLock)
+    }
+}
+
+enum ConversationTitleIssue: LocalizedError {
+    case keepNotConfirmed
+
+    var errorDescription: String? {
+        "The server did not confirm the title keep setting. Close and reopen Rename chat to check the current title and setting before trying again."
     }
 }
 
@@ -663,8 +739,8 @@ struct NativeTaskOutput: Decodable {
     let truncated: Bool
 }
 
-/// Only a drag or an explicit navigation action changes reading intent.
-/// A keyboard resize, a tap and an incoming delta can all move the visible edge.
+/// Only a drag or an explicit navigation/disclosure action changes reading intent.
+/// Passive keyboard resizes and incoming deltas can move the visible edge.
 struct TranscriptNavigation {
     enum Target: Equatable {
         case restore(String), pin(String), search(String), timeline(Date)
@@ -672,10 +748,12 @@ struct TranscriptNavigation {
 
     private(set) var followsLatest = true
     private(set) var dragging = false
+    private(set) var readingDisclosure = false
     private(set) var target: Target?
     var tracksBottom: Bool { followsLatest && !dragging && target == nil }
 
     mutating func locate(_ destination: Target) {
+        readingDisclosure = false
         dragging = false
         target = destination
     }
@@ -683,17 +761,39 @@ struct TranscriptNavigation {
     mutating func cancelLookup() { target = nil }
 
     mutating func readHistory() {
+        readingDisclosure = false
         target = nil
         followsLatest = false
     }
 
     mutating func jumpToLatest() {
+        readingDisclosure = false
         target = nil
         dragging = false
         followsLatest = true
     }
 
+    // Detach from the tail before the user expands a folded block, not
+    // after its new height has already pulled the reader upwards.
+    @discardableResult
+    mutating func beginDisclosureExpansion() -> Bool {
+        guard tracksBottom else { return false }
+        followsLatest = false
+        readingDisclosure = true
+        return true
+    }
+
+    // If the expanded block fits, or a collapse returned to the tail,
+    // resume following. Ordinary historical reading remains untouched.
+    @discardableResult
+    mutating func settleDisclosure(nearBottom: Bool) -> Bool {
+        guard readingDisclosure, nearBottom, !dragging, target == nil else { return false }
+        jumpToLatest()
+        return true
+    }
+
     mutating func beginDrag() {
+        readingDisclosure = false
         target = nil
         dragging = true
     }

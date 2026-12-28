@@ -107,18 +107,47 @@ struct DuoTabletopChatLayout: Layout {
 /// composer without moving it into the reserved division or hiding the keyboard.
 struct DuoTabletopComposerArea<Content: View>: View {
     let active: Bool
+    var expanded = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
         if active {
-            ScrollView {
-                content()
+            GeometryReader { viewport in
+                ScrollView {
+                    // The ScrollView normally proposes no height to its
+                    // child. Give expansion the lower pane's real height,
+                    // only exceeding it if the natural composer doesn't fit.
+                    // No fixed minimum can strand the collapse button above
+                    // the visible hinge-safe viewport on a short keyboard pane.
+                    DuoTabletopComposerViewport(expansionHeight: expanded ? viewport.size.height : nil) {
+                        content()
+                    }
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollDismissesKeyboard(.never)
+                .accessibilityIdentifier("duo-tabletop-composer-area")
             }
-            .defaultScrollAnchor(.bottom)
-            .scrollBounceBehavior(.basedOnSize)
-            .scrollDismissesKeyboard(.never)
         } else {
             content()
         }
+    }
+}
+
+/// Retains the composer's native view identity during expansion. A tight
+/// keyboard/accessibility viewport can still scroll to the intrinsic controls.
+private struct DuoTabletopComposerViewport: Layout {
+    let expansionHeight: CGFloat?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let natural = content.sizeThatFits(.init(width: proposal.width, height: nil))
+        return CGSize(width: proposal.width ?? natural.width,
+                      height: max(natural.height, expansionHeight ?? 0))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
+                              proposal: .init(width: bounds.width, height: expansionHeight == nil ? nil : bounds.height))
     }
 }

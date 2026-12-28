@@ -10,17 +10,20 @@ struct ChatMarkdown: View, Equatable {
     let selectsText: Bool
     let continuedTable: Bool
     let cacheLayout: Bool
+    let allowsLinks: Bool
 
-    init(source: String, selectsText: Bool = true, continuedTable: Bool = false, cacheLayout: Bool = false) {
+    init(source: String, selectsText: Bool = true, continuedTable: Bool = false, cacheLayout: Bool = false, allowsLinks: Bool = true) {
         self.source = source
         self.selectsText = selectsText
         self.continuedTable = continuedTable
         self.cacheLayout = cacheLayout
+        self.allowsLinks = allowsLinks
     }
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.source == rhs.source && lhs.selectsText == rhs.selectsText
             && lhs.continuedTable == rhs.continuedTable && lhs.cacheLayout == rhs.cacheLayout
+            && lhs.allowsLinks == rhs.allowsLinks
     }
 
     struct Block {
@@ -38,7 +41,7 @@ struct ChatMarkdown: View, Equatable {
         var depth = 0
     }
 
-    static func blocks(_ source: String) -> [Block] {
+    static func blocks(_ source: String, allowsLinks: Bool = true) -> [Block] {
         guard let document = try? AttributedString(markdown: source),
               !document.characters.isEmpty else { return [Block(text: AttributedString(source))] }
         var seenListItems: Set<Int> = []
@@ -46,7 +49,7 @@ struct ChatMarkdown: View, Equatable {
             var block = Block(text: AttributedString(document[range]))
             block.text.presentationIntent = nil
             for run in block.text.runs where run.link != nil {
-                if let scheme = run.link?.scheme?.lowercased(), ["http", "https"].contains(scheme) { continue }
+                if allowsLinks, let scheme = run.link?.scheme?.lowercased(), ["http", "https"].contains(scheme) { continue }
                 block.text[run.range].link = nil
             }
             for run in block.text.runs where run.inlinePresentationIntent?.contains(.code) == true {
@@ -83,9 +86,9 @@ struct ChatMarkdown: View, Equatable {
         var cells: [Block] = []
     }
 
-    private static func layoutBlocks(_ source: String) -> [SectionBlock] {
+    private static func layoutBlocks(_ source: String, allowsLinks: Bool) -> [SectionBlock] {
         var result: [SectionBlock] = []
-        for block in blocks(source) {
+        for block in blocks(source, allowsLinks: allowsLinks) {
             if let tableID = block.tableID, block.tableRow != nil, block.tableColumn != nil {
                 if result.last?.block.tableID == tableID {
                     result[result.count - 1].cells.append(block)
@@ -115,10 +118,10 @@ struct ChatMarkdown: View, Equatable {
         // Stable chat messages are revisited as lazy transcript rows appear
         // and disappear. Cache parsed structure, not resolved view geometry.
         // Keep streaming prefixes and document readers out of this cache.
-        guard cacheLayout else { return Self.layoutBlocks(source) }
+        guard cacheLayout, allowsLinks else { return Self.layoutBlocks(source, allowsLinks: allowsLinks) }
         let key = source as NSString
         if let cached = Self.transcriptLayouts.object(forKey: key) { return cached.sections }
-        let sections = Self.layoutBlocks(source)
+        let sections = Self.layoutBlocks(source, allowsLinks: allowsLinks)
         let blocks = sections.reduce(0) { $0 + 1 + $1.cells.count }
         Self.transcriptLayouts.setObject(CachedLayout(sections), forKey: key,
                                          cost: source.utf8.count * 4 + blocks * 256)

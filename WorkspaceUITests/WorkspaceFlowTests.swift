@@ -2594,6 +2594,90 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testExpandedComposerKeepsNativeDraftAndCursor() throws {
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000377")
+        let editor = app.textViews["chat-composer"]
+        let expand = app.buttons["composer-expand"]
+        let collapse = app.buttons["composer-collapse"]
+        let send = app.buttons["chat-send"]
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        XCTAssertFalse(expand.exists, "An empty one-line composer has no expansion control.")
+        editor.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        let original = "Expand this draft\nKeep my cursor\nThird line\nFourth line"
+        editor.typeText(original)
+        let count = original.utf16.count
+        waitForValue(original + " [\(count),0]", in: editor)
+        XCTAssertTrue(expand.waitForExistence(timeout: 8))
+        let compactHeight = editor.frame.height
+        expand.tap()
+        XCTAssertTrue(collapse.waitForExistence(timeout: 8))
+        waitUntil("The same editor should fill the keyboard-adjusted pane.") {
+            editor.frame.height > compactHeight + 55 && keyboard.exists
+                && send.isHittable && send.frame.maxY <= keyboard.frame.minY + 2
+        }
+        waitForValue(original + " [\(count),0]", in: editor)
+        editor.typeText("!")
+        waitForValue(original + "! [\(count + 1),0]", in: editor)
+        capture("Expanded native composer")
+        collapse.tap()
+        waitUntil("Collapse restores the original multiline composer without dismissing the keyboard.") {
+            expand.exists && keyboard.exists && editor.frame.height <= compactHeight + 3
+        }
+        waitForValue(original + "! [\(count + 1),0]", in: editor)
+        expand.tap()
+        XCTAssertTrue(collapse.waitForExistence(timeout: 8))
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        XCTAssertTrue(chatRows(app, containing: "Expand this draft").firstMatch.waitForExistence(timeout: 12))
+        waitUntil("A consumed draft returns to the compact editor.") {
+            !collapse.exists && editor.frame.height <= 49
+        }
+    }
+
+    @MainActor
+    func testExpandedBusyComposerQueuesSameDraft() throws {
+        let app = try openChat("working", landscape: UIDevice.current.userInterfaceIdiom == .pad)
+        let editor = app.textViews["chat-composer"]
+        let expand = app.buttons["composer-expand"]
+        let collapse = app.buttons["composer-collapse"]
+        editor.tap()
+        // In landscape a simulator can accept synthetic typing before the
+        // software keyboard finishes presenting; its moving button then lands
+        // on the keyboard's Return key rather than the expansion target.
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 8))
+        waitUntil("The software keyboard is visibly docked before interaction.") {
+            keyboard.frame.height > 100 && keyboard.frame.minY < app.windows.firstMatch.frame.maxY - 100
+        }
+        let queuedDraft = "Expanded queue draft\nSecond line\nThird line"
+        editor.typeText(queuedDraft)
+        waitForValue(queuedDraft, in: editor)
+        XCTAssertTrue(expand.waitForExistence(timeout: 8))
+        waitUntil("Expansion control is ready above the keyboard.") {
+            expand.isHittable && expand.frame.maxY <= keyboard.frame.minY + 2
+        }
+        expand.tap()
+        XCTAssertTrue(collapse.waitForExistence(timeout: 8))
+        let queue = app.buttons["chat-queue-send"]
+        let branch = app.buttons["chat-busy-fork"]
+        waitUntil("Expanded composer retains the actual busy-draft actions.") {
+            queue.isHittable && queue.isEnabled && branch.isHittable && branch.isEnabled
+        }
+        capture("Expanded busy composer with queue and branch")
+        queue.tap()
+        let queued = app.buttons["composer-queue"]
+        waitUntil("Only one queue item is added and the consumed editor collapses.") {
+            queued.exists && badgeCount(of: queued) == 1 && !collapse.exists
+        }
+        queued.tap()
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Expanded queue draft")).firstMatch
+            .waitForExistence(timeout: 8))
+    }
+
+    @MainActor
     func testAdaptiveComposerGrowsUpAndAttachmentPreviewCollapses() throws {
         let app = try openChat(attachmentFixture: true)
         let editor = app.textViews["chat-composer"]
@@ -4100,6 +4184,50 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testFoldedBlocksExpandDownwardFromExactTail() throws {
+        let app = try openChat("fold-anchor", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: "00000000-0000-4000-8000-000000000378", needsLive: false)
+        let thinking = app.staticTexts["chat-thinking-toggle"].firstMatch
+        let tool = app.staticTexts["Bash"].firstMatch
+        let latest = chatRows(app, containing: "Fold anchor latest").firstMatch
+        let jump = app.buttons["chat-jump-to-latest"]
+        let editor = app.textViews["chat-composer"]
+        let rail = app.buttons["composer-mode"]
+        waitUntil("The fixture must start exactly at the visible transcript tail.") {
+            latest.exists && thinking.exists && tool.exists && rail.exists
+                 && thinking.frame.minY > 50 && tool.frame.maxY < rail.frame.minY
+                 && latest.frame.maxY < rail.frame.minY && !jump.exists
+        }
+        let initialEditor = editor.frame.minY
+        let thinkingY = thinking.frame.minY
+        thinking.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).tap()
+        let reasoning = chatRows(app, containing: "Folded reasoning line 01").firstMatch
+        waitUntil("A manual expansion reveals the new lower content without moving the tapped header.") {
+            reasoning.exists && jump.isHittable && thinking.exists && abs(thinking.frame.minY - thinkingY) <= 6
+        }
+        XCTAssertGreaterThan(reasoning.frame.minY, thinking.frame.minY)
+        XCTAssertEqual(editor.frame.minY, initialEditor, accuracy: 2)
+        XCTAssertEqual(thinking.frame.minY, thinkingY, accuracy: 6)
+        capture("Thinking disclosure grows downwards at the transcript tail")
+        thinking.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).tap()
+        waitUntil("Folding back to the tail hides the return arrow.") { !reasoning.exists && latest.exists && latest.frame.minY > 50 && latest.frame.maxY < rail.frame.minY && !jump.exists }
+
+        let toolY = tool.frame.minY
+        tool.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let output = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Folded output line 01")).firstMatch
+        waitUntil("The native tool disclosure also grows downward and shows the return arrow.") {
+            output.exists && jump.isHittable && tool.exists && abs(tool.frame.minY - toolY) <= 8
+        }
+        XCTAssertEqual(editor.frame.minY, initialEditor, accuracy: 2)
+        XCTAssertEqual(tool.frame.minY, toolY, accuracy: 8)
+        capture("Tool disclosure grows downwards at the transcript tail")
+        jump.tap()
+        waitUntil("Explicit return to latest restores the normal bottom anchor.") {
+            latest.exists && latest.frame.minY > 50 && latest.frame.maxY < rail.frame.minY && !jump.exists
+        }
+    }
+
+    @MainActor
     func testThinkingHistoryIsCollapsedAndRedactedBlocksStayHidden() throws {
         let app = try openChat("tool-records")
         let toggle = app.descendants(matching: .any)["chat-thinking-toggle"].firstMatch
@@ -4814,6 +4942,109 @@ final class WorkspaceFlowTests: XCTestCase {
         if !app.buttons["fixed-chat-title"].exists { row.tap() }
         let title = app.buttons["fixed-chat-title"]
         waitUntil("The same conversation uses the server-confirmed title.") { title.label == "Working renamed" }
+    }
+
+    @MainActor
+    func testNativeTitleKeepCanBeChangedWithoutRenaming() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the loopback chat fixture.")
+        #else
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        let app = try openChat("working", landscape: tablet,
+                               fixture: "00000000-0000-4000-8000-000000000364")
+        let row = app.buttons["chat-session-working"].firstMatch
+        if !row.isHittable { goBack(in: app, destination: "All Chats") }
+        func openRename() {
+            row.press(forDuration: 1)
+            let action = app.buttons["chat-session-action-rename"].firstMatch
+            XCTAssertTrue(action.waitForExistence(timeout: 5))
+            action.tap()
+            XCTAssertTrue(app.navigationBars["Rename chat"].waitForExistence(timeout: 8))
+        }
+        let editor = app.navigationBars["Rename chat"]
+        let field = app.textFields["chat-rename-name"]
+        let keep = app.switches["chat-rename-title-lock"]
+        let save = app.buttons["chat-rename-save"]
+        openRename()
+        XCTAssertEqual(field.value as? String, "Working")
+        XCTAssertTrue(keep.waitForExistence(timeout: 5))
+        XCTAssertEqual(keep.value as? String, "0")
+        XCTAssertFalse(save.isEnabled)
+        field.tap()
+        field.typeText(" renamed")
+        XCTAssertEqual(keep.value as? String, "1", "Manual rename defaults to keeping the title")
+        keep.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("0", in: keep)
+        save.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 10))
+        waitUntil("Server confirms renamed row") { row.label.contains("Working renamed") }
+        openRename()
+        XCTAssertEqual(field.value as? String, "Working renamed")
+        XCTAssertEqual(keep.value as? String, "0")
+        keep.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("1", in: keep)
+        XCTAssertTrue(save.isEnabled, "Keep can be saved without editing the name")
+        save.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 8))
+        openRename()
+        XCTAssertEqual(field.value as? String, "Working renamed")
+        XCTAssertEqual(keep.value as? String, "1")
+        keep.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        save.tap()
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 8))
+        openRename()
+        XCTAssertEqual(field.value as? String, "Working renamed")
+        XCTAssertEqual(keep.value as? String, "0")
+        editor.buttons["Cancel"].tap()
+        #endif
+    }
+
+    @MainActor
+    func testNativeNewTitleKeepFollowsWebDefaultAndManualOverride() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the loopback chat fixture.")
+        #else
+        let tablet = UIDevice.current.userInterfaceIdiom == .pad
+        let app = try openChat("working", landscape: tablet,
+                               fixture: "00000000-0000-4000-8000-000000000364")
+        let row = app.buttons["chat-session-working"].firstMatch
+        if !row.isHittable { goBack(in: app, destination: "All Chats") }
+        let new = app.buttons["New chat"].firstMatch
+        XCTAssertTrue(new.waitForExistence(timeout: 8))
+        new.tap()
+        let creation = app.navigationBars["New Session"]
+        XCTAssertTrue(creation.waitForExistence(timeout: 8))
+        let newName = app.textFields["new-session-title"]
+        let newKeep = app.switches["new-session-title-lock"]
+        XCTAssertTrue(newKeep.waitForExistence(timeout: 5))
+        waitForValue("0", in: newKeep)
+        newName.tap()
+        newName.typeText("Fresh")
+        XCTAssertEqual(newKeep.value as? String, "1")
+        if app.keyboards.firstMatch.exists {
+            let hide = app.buttons["Hide keyboard"].firstMatch
+            if hide.exists { hide.tap() }
+            else { newName.typeText("\n") }
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 8))
+        }
+        newKeep.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("0", in: newKeep)
+        newName.tap()
+        newName.typeText(" title")
+        XCTAssertEqual(newKeep.value as? String, "1", "Editing again restores Web default")
+        if app.keyboards.firstMatch.exists {
+            let hide = app.buttons["Hide keyboard"].firstMatch
+            if hide.exists { hide.tap() }
+            else { newName.typeText("\n") }
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 8))
+        }
+        newKeep.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        waitForValue("0", in: newKeep)
+        app.buttons["Create"].firstMatch.tap()
+        XCTAssertTrue(creation.waitForNonExistence(timeout: 10), "Fixture accepts only the exact manually unlocked title")
+        XCTAssertTrue(app.buttons["fixed-chat-title"].waitForExistence(timeout: 12))
+        waitUntil("Server confirmed created title") { app.buttons["fixed-chat-title"].label == "Fresh title" }
+        #endif
     }
 
     @MainActor
