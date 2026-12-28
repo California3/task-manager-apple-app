@@ -340,7 +340,7 @@ struct SentinelProbeWorkspace: View {
         .accessibilityIdentifier("sentinel-probe-list")
         .modifier(SentinelDirectoryScrollEdge())
         .workspaceBottomSearch(query: $query, prompt: "Search Probes", id: "sentinel-search",
-                               dockEnabled: horizontalSizeClass != .compact && !ProcessInfo.processInfo.isiOSAppOnMac)
+                               dockEnabled: horizontalSizeClass != .compact && !WorkspaceDesktopHost.isMac)
         .refreshable { await load(); revision = UUID() }
     }
 

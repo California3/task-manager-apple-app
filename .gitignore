@@ -24,3 +24,5 @@ ThirdParty/.bridge-tailscale-kit-source
 ThirdParty/.bridge-tailscale-kit-new-*
 
 ThirdParty/Mac/TailscaleKit.framework/
+
+ThirdParty/.tailscale-kit-catalyst-source

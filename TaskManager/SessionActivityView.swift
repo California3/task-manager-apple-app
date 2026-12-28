@@ -758,7 +758,7 @@ struct MessageForkView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 6)
-            .padding(.bottom, workerEditorFocused && !ProcessInfo.processInfo.isiOSAppOnMac ? 8 : 12)
+            .padding(.bottom, workerEditorFocused && !WorkspaceDesktopHost.isMac ? 8 : 12)
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity)
         }

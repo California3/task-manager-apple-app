@@ -105,7 +105,7 @@ final class CompletionTextView: UITextView {
         }
         // Mac compatibility mode forwards shortcuts through the responder
         // command system. On iPad handle the physical key in pressesBegan.
-        if ProcessInfo.processInfo.isiOSAppOnMac {
+        if WorkspaceDesktopHost.isMac {
             if offeringChoices || hardwareSubmit != nil {
                 bindings.append(("\r", [], #selector(performHardwareReturn)))
             }
@@ -121,7 +121,7 @@ final class CompletionTextView: UITextView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        guard !ProcessInfo.processInfo.isiOSAppOnMac, isFirstResponder,
+        guard !WorkspaceDesktopHost.isMac, isFirstResponder,
               markedTextRange == nil else {
             super.pressesBegan(presses, with: event)
             return

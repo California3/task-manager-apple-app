@@ -49,7 +49,7 @@ struct WorkspaceDockableSearch: View {
     var dockEnabled = true
 
     var body: some View {
-        if let presentation, dockEnabled {
+        if let presentation, dockEnabled, !WorkspaceDesktopHost.isCatalyst {
             ZStack {
                 if presentation.active?.owner == owner {
                     // Keep the directory inset while the editor is above the keyboard.

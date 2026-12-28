@@ -3,7 +3,7 @@ PRODUCT_BUNDLE_IDENTIFIER = com.california3.taskmanager
 MARKETING_VERSION = 1.0.2
 CURRENT_PROJECT_VERSION = 133
 SDKROOT = iphoneos
-SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator macosx
 IPHONEOS_DEPLOYMENT_TARGET = 18.0
 TARGETED_DEVICE_FAMILY = 1,2
 SWIFT_VERSION = 5.0
@@ -22,3 +22,15 @@ ALWAYS_SEARCH_USER_PATHS = NO
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
 
 ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon
+
+// Preserve the existing mobile targets; use one bundle ID for universal purchase.
+SUPPORTS_MACCATALYST = YES
+SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = YES
+DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO
+// Mac idiom renders at native scale rather than the scaled iPad interface.
+TARGETED_DEVICE_FAMILY[sdk=macosx*] = 6
+ARCHS[sdk=macosx*] = arm64 x86_64
+MACOSX_DEPLOYMENT_TARGET = 15.0
+CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = TaskManagerCatalyst.entitlements
+ENABLE_HARDENED_RUNTIME[sdk=macosx*] = YES
+LD_RUNPATH_SEARCH_PATHS[sdk=macosx*] = $(inherited) @executable_path/../Frameworks

@@ -541,7 +541,7 @@ struct FullPageWebViewport: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone,
-           !ProcessInfo.processInfo.isiOSAppOnMac {
+           !WorkspaceDesktopHost.isMac {
             PhoneWebViewport(content: content, canvas: canvas, title: title, openConfiguration: openConfiguration)
         } else {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -752,7 +752,7 @@ final class FullPageWKWebView: WKWebView {
 
     func start(_ webView: WKWebView, onColor: @escaping (UIColor) -> Void) {
         stop()
-        guard UIDevice.current.userInterfaceIdiom == .phone && !ProcessInfo.processInfo.isiOSAppOnMac else { return }
+        guard UIDevice.current.userInterfaceIdiom == .phone && !WorkspaceDesktopHost.isMac else { return }
         self.webView = webView
         self.onColor = onColor
         observation = webView.observe(\.underPageBackgroundColor, options: [.initial, .new]) { [weak self] _, _ in

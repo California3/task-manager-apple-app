@@ -127,7 +127,7 @@ struct MoreModulesView: View {
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 WorkspaceDockableSearch(text: $search, prompt: "Find a module", identifier: "more-search",
-                                        dockEnabled: usesWideGrid && !ProcessInfo.processInfo.isiOSAppOnMac)
+                                        dockEnabled: usesWideGrid && !WorkspaceDesktopHost.isMac)
                     .frame(height: 46)
                     .padding(.horizontal, gridInset)
                     .padding(.vertical, 8)

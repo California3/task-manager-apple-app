@@ -186,7 +186,7 @@ struct NotebookWorkspace: View {
                 }
             }
             .workspaceBottomSearch(query: $query, prompt: "Search Notes", id: "notebook-search",
-                                   dockEnabled: horizontalSizeClass != .compact && !ProcessInfo.processInfo.isiOSAppOnMac)
+                                   dockEnabled: horizontalSizeClass != .compact && !WorkspaceDesktopHost.isMac)
             .refreshable { await load() }
             .navigationTitle(folderTitle)
             .navigationBarTitleDisplayMode(.inline)

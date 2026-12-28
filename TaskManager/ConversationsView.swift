@@ -256,7 +256,7 @@ struct ConversationsView: View {
                 .navigationSplitViewStyle(.balanced)
                 .modifier(ConversationSplitDetailsCanvas(
                     color: palette.grouped,
-                    active: ProcessInfo.processInfo.isiOSAppOnMac && usesGroupedSurface
+                    active: WorkspaceDesktopHost.isMac && usesGroupedSurface
                 ))
             }
         }
@@ -861,7 +861,7 @@ struct ConversationsView: View {
                     api: api, conversation: conversation, duoHingeClosed: duoHingeClosed,
                     duoInnerLayout: duoFullyOpen || usesDuoBookLayout || horizontalDivision != nil,
                     duoPartiallyOpen: duoPartiallyOpen,
-                    allowsTimelinePreview: conversationWindowIsLandscape && (UIDevice.current.userInterfaceIdiom == .pad || duoFullyOpen),
+                    allowsTimelinePreview: conversationWindowIsLandscape && (WorkspaceDesktopHost.isMac || UIDevice.current.userInterfaceIdiom == .pad || duoFullyOpen),
                     searchEvent: Binding(
                         get: { searchDestination?.sessionID == sid ? searchDestination?.eventID : nil },
                         set: { if $0 == nil, searchDestination?.sessionID == sid { searchDestination = nil } }
@@ -1973,7 +1973,7 @@ private struct TranscriptView: View {
         // Keep spacing outside the glass composer, including when a native tab bar
         // is visible. Never subtract from the safe area: Duo posture changes and
         // the system keyboard can both change that inset independently.
-        if ProcessInfo.processInfo.isiOSAppOnMac || UIDevice.current.userInterfaceIdiom == .pad {
+        if WorkspaceDesktopHost.isMac || UIDevice.current.userInterfaceIdiom == .pad {
             return 12
         }
         // Duo uses floating side controls, not a bottom tab bar. Its system
@@ -3546,7 +3546,7 @@ private struct TranscriptView: View {
         }
         .workspacePaneCanvas(palette.grouped)
         .toolbarBackground(palette.grouped, for: .navigationBar)
-        .toolbarBackgroundVisibility(ProcessInfo.processInfo.isiOSAppOnMac ? .visible : .hidden,
+        .toolbarBackgroundVisibility(WorkspaceDesktopHost.isMac ? .visible : .hidden,
                                      for: .navigationBar)
         .navigationTitle(detailPage.detailsTitle)
         .navigationBarTitleDisplayMode(.inline)

@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-#if DEBUG && targetEnvironment(simulator)
+#if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
 private actor RecoverableChatOutageFixture {
     private var healthy = false
     func mode() -> String { healthy ? "connected" : "offline" }
@@ -18,7 +18,13 @@ struct TaskManagerApp: App {
     var body: some Scene {
         WindowGroup {
             AppWindow()
+                #if targetEnvironment(macCatalyst)
+                .background(CatalystWindowSizeProbe().allowsHitTesting(false))
+                #endif
         }
+        #if targetEnvironment(macCatalyst)
+        .commands { CatalystWorkspaceMenu() }
+        #endif
     }
 }
 
@@ -36,7 +42,53 @@ private enum WorkspaceTab: String, CaseIterable {
     }
 
     var railID: String { "workspace-side-tab-" + rawValue.lowercased() }
+
+    var shortcut: KeyEquivalent {
+        switch self {
+        case .home: "1"
+        case .chats: "2"
+        case .wiki: "3"
+        case .tasks: "4"
+        case .more: "5"
+        }
+    }
 }
+
+#if targetEnvironment(macCatalyst)
+private struct CatalystWorkspaceActions {
+    let canNavigate: Bool
+    let openTab: (WorkspaceTab) -> Void
+    let openSettings: () -> Void
+}
+
+private struct CatalystWorkspaceActionsKey: FocusedValueKey {
+    typealias Value = CatalystWorkspaceActions
+}
+
+private extension FocusedValues {
+    var catalystWorkspaceActions: CatalystWorkspaceActions? {
+        get { self[CatalystWorkspaceActionsKey.self] }
+        set { self[CatalystWorkspaceActionsKey.self] = newValue }
+    }
+}
+
+private struct CatalystWorkspaceMenu: Commands {
+    @FocusedValue(\.catalystWorkspaceActions) private var actions
+    var body: some Commands {
+        CommandMenu("Workspace") {
+            ForEach(WorkspaceTab.allCases, id: \.self) { tab in
+                Button(tab.rawValue) { actions?.openTab(tab) }
+                    .keyboardShortcut(tab.shortcut, modifiers: .command)
+                    .disabled(actions?.canNavigate != true)
+            }
+            Divider()
+            Button("Connection Settings…") { actions?.openSettings() }
+                .keyboardShortcut(",", modifiers: .command)
+                .disabled(actions?.canNavigate != true)
+        }
+    }
+}
+#endif
 
 private struct WorkspaceSideTabsKey: EnvironmentKey {
     static var defaultValue: Bool { false }
@@ -112,7 +164,7 @@ private struct AppWindow: View {
     }
 
     private var usesSideTabs: Bool {
-        ProcessInfo.processInfo.isiOSAppOnMac ||
+        WorkspaceDesktopHost.isMac ||
             (UIDevice.current.userInterfaceIdiom == .pad && viewportSize.width >= 850)
     }
 
@@ -181,6 +233,13 @@ private struct AppWindow: View {
         .environment(\.isWideWorkspace, wideViewport)
         .environment(\.workspaceUsesSideTabs, usesSideTabs)
         .environment(\.workspacePanePalette, panePalette)
+        #if targetEnvironment(macCatalyst)
+        .focusedSceneValue(\.catalystWorkspaceActions, CatalystWorkspaceActions(
+            canNavigate: api != nil && !showingSettings && notificationWebPage == nil,
+            openTab: { tab in guard api != nil, !showingSettings, notificationWebPage == nil else { return }; selectedTab = tab },
+            openSettings: { guard api != nil, !showingSettings, notificationWebPage == nil else { return }; showingSettings = true }
+        ))
+        #endif
         .onGeometryChange(for: CGSize.self) { $0.size } action: { viewportSize = $0 }
         .onReceive(NotificationCenter.default.publisher(for: NSUbiquitousKeyValueStore.didChangeExternallyNotification)) {
             profileSync.observed($0)
@@ -191,11 +250,12 @@ private struct AppWindow: View {
         .task {
             profileSync.refresh()
             guard api == nil, !showingDemo else { return }
-            #if DEBUG && targetEnvironment(simulator)
+            #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
             let launchEnvironment = ProcessInfo.processInfo.environment
             let fixturePort = launchEnvironment["TM_UI_FIXTURE_PORT"].flatMap(UInt16.init).flatMap { $0 > 0 ? $0 : nil } ?? 18443
             let fixtureScheme = launchEnvironment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"
-            if let key = launchEnvironment["TM_UI_FIXTURE"],
+            if (!WorkspaceDesktopHost.isCatalyst || Bundle.main.bundleIdentifier == "com.california3.taskmanager.catalystqa"),
+               let key = launchEnvironment["TM_UI_FIXTURE"],
                let instance = UUID(uuidString: key),
                let url = URL(string: "\(fixtureScheme)://127.0.0.1:\(fixturePort)/test-" + instance.uuidString) {
                 if let kind = launchEnvironment["TM_UI_FIXTURE_PROXY_KIND"].flatMap(ServerRoute.init(rawValue:)),
@@ -438,29 +498,29 @@ private struct AppWindow: View {
 
     @ViewBuilder
     private func workspaceTabs(_ api: TaskManagerAPI) -> some View {
-        if usesSideTabs {
+        if usesSideTabs && !WorkspaceDesktopHost.isCatalyst {
             SideRailWorkspaceTabs(selection: selectedTab) { tab in
                 workspaceTab(tab, api: api)
             }
         } else {
             TabView(selection: $selectedTab) {
                 Tab("Home", systemImage: WorkspaceTab.home.icon, value: .home) {
-                    AnyView(workspaceTab(.home, api: api).toolbar(.automatic, for: .tabBar))
+                    AnyView(workspaceTab(.home, api: api).toolbar(WorkspaceDesktopHost.isCatalyst ? .hidden : .automatic, for: .tabBar))
                 }
                 Tab("Chats", systemImage: WorkspaceTab.chats.icon, value: .chats) {
-                    AnyView(workspaceTab(.chats, api: api).toolbar(.automatic, for: .tabBar))
+                    AnyView(workspaceTab(.chats, api: api).toolbar(WorkspaceDesktopHost.isCatalyst ? .hidden : .automatic, for: .tabBar))
                 }
                 Tab("Wiki", systemImage: WorkspaceTab.wiki.icon, value: .wiki) {
-                    AnyView(workspaceTab(.wiki, api: api).toolbar(.automatic, for: .tabBar))
+                    AnyView(workspaceTab(.wiki, api: api).toolbar(WorkspaceDesktopHost.isCatalyst ? .hidden : .automatic, for: .tabBar))
                 }
                 Tab("Tasks", systemImage: WorkspaceTab.tasks.icon, value: .tasks) {
-                    AnyView(workspaceTab(.tasks, api: api).toolbar(.automatic, for: .tabBar))
+                    AnyView(workspaceTab(.tasks, api: api).toolbar(WorkspaceDesktopHost.isCatalyst ? .hidden : .automatic, for: .tabBar))
                 }
                 Tab("More", systemImage: WorkspaceTab.more.icon, value: .more) {
-                    AnyView(workspaceTab(.more, api: api).toolbar(.automatic, for: .tabBar))
+                    AnyView(workspaceTab(.more, api: api).toolbar(WorkspaceDesktopHost.isCatalyst ? .hidden : .automatic, for: .tabBar))
                 }
             }
-            .toolbar(.automatic, for: .tabBar)
+            .toolbar(WorkspaceDesktopHost.isCatalyst ? .hidden : .automatic, for: .tabBar)
         }
     }
 
@@ -567,6 +627,9 @@ private struct WorkspaceSideTabRail: View {
                 .accessibilityLabel(Text(tab.rawValue))
                 .accessibilityAddTraits(selection == tab ? .isSelected : [])
                 .accessibilityIdentifier(tab.railID)
+                #if targetEnvironment(macCatalyst)
+                .help(tab.rawValue)
+                #endif
             }
         }
         .padding(3)
