@@ -11,6 +11,8 @@ with open(sys.argv[1], 'rb') as f: mobile = plistlib.load(f)
 with open(sys.argv[2], 'rb') as f: desktop = plistlib.load(f)
 with open(sys.argv[3], 'rb') as f: built = plistlib.load(f)
 assert desktop.pop('UIApplicationSceneManifest', {}).get('UIApplicationSupportsMultipleScenes') is False
+assert desktop.pop('LSApplicationCategoryType', None) == 'public.app-category.productivity'
+assert built.get('LSApplicationCategoryType') == 'public.app-category.productivity'
 assert desktop == mobile, "Mac plist must retain shared security declarations"
 assert built.get('UIApplicationSceneManifest', {}).get('UIApplicationSupportsMultipleScenes') is False
 assert built.get('ITSAppUsesNonExemptEncryption') == mobile.get('ITSAppUsesNonExemptEncryption')

@@ -91,7 +91,7 @@ account holder must authorize automatic signing before using
 - Native Mac archives are separate from the iOS archive. Verify the
   actual signed app including both binary architectures, runtime loader
   path, sandbox, iCloud and keychain entitlements, and export-compliance
-  declaration. Review the Mac platform and internal tester eligibility
+  declaration, and Mac-only LSApplicationCategoryType (productivity). Review the Mac platform and internal tester eligibility
   in App Store Connect before distribution.
 - Do not replace or delete an installed iPad-compatible copy to test a
   new Mac archive. Verify supported data continuity and authenticated
