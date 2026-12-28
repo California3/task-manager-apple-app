@@ -78,16 +78,20 @@ struct RunnerQuestionCard: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityAddTraits(picked == index ? .isSelected : [])
+                        .accessibilityIdentifier("runner-question-" + request.id + "-option-" + String(index))
                     }
                     Button("Submit answer") {
                         if let picked, options.indices.contains(picked) { send(.value(options[picked])) }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(picked == nil)
+                    .accessibilityIdentifier("runner-question-" + request.id + "-submit")
                 case .confirm:
                     HStack {
                         Button("No") { send(.confirmed(false)) }.buttonStyle(.bordered)
+                            .accessibilityIdentifier("runner-question-" + request.id + "-no")
                         Button("Yes") { send(.confirmed(true)) }.buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("runner-question-" + request.id + "-yes")
                     }
                 case .input, .editor:
                     TextField(request.placeholder ?? "Answer", text: $text,
@@ -96,7 +100,9 @@ struct RunnerQuestionCard: View {
                         .textFieldStyle(.roundedBorder)
                     HStack {
                         Button("Cancel") { send(.cancelled) }.buttonStyle(.bordered)
+                            .accessibilityIdentifier("runner-question-" + request.id + "-cancel")
                         Button("Submit answer") { send(.value(text)) }.buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("runner-question-" + request.id + "-submit")
                     }
                 }
             }
@@ -107,6 +113,10 @@ struct RunnerQuestionCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 12))
+        // Keep the card a container, not an accessibility button spanning
+        // the whole card. A wide split can otherwise expose Submit with
+        // the card's bounds, placing its hit point over a different option.
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("runner-question-" + request.id)
     }
 

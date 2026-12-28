@@ -3223,15 +3223,22 @@ final class WorkspaceFlowTests: XCTestCase {
     func testNativePiQuestionSelectThenConfirm() throws {
         let port = ProcessInfo.processInfo.environment["TM_PI_TEST_PORT"].flatMap(UInt16.init)
         let app = try openChat("pi-question", fixturePort: port)
-        let csv = app.buttons["CSV"].firstMatch
+        let csv = app.buttons["runner-question-pi-format-option-1"]
         XCTAssertTrue(csv.waitForExistence(timeout: 8), app.debugDescription)
-        let submit = app.buttons["Submit answer"].firstMatch
+        XCTAssertEqual(csv.label, "CSV")
+        let submit = app.buttons["runner-question-pi-format-submit"]
+        XCTAssertTrue(submit.exists, app.debugDescription)
+        XCTAssertEqual(submit.label, "Submit answer")
         XCTAssertFalse(submit.isEnabled)
         csv.tap()
         XCTAssertTrue(submit.isEnabled)
+        XCTAssertTrue(submit.isHittable)
+        XCTAssertGreaterThan(submit.frame.midY, csv.frame.maxY,
+                             "The submit hit target must belong to its button, not the whole card.")
         submit.tap()
-        let no = app.buttons["No"].firstMatch
+        let no = app.buttons["runner-question-pi-confirm-no"]
         XCTAssertTrue(no.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertEqual(no.label, "No")
         no.tap()
         XCTAssertTrue(app.staticTexts["Pi fixture accepted CSV and No."].firstMatch.waitForExistence(timeout: 8))
         XCTAssertFalse(no.isHittable)
