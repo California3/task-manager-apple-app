@@ -39,6 +39,31 @@ struct MarkdownCheck {
         precondition(ChatMarkdown.numericValue("￥3,000"))
         precondition(ChatMarkdown.numericValue("(€1,234.50)") && ChatMarkdown.numericValue("−12.5%"))
         precondition(!ChatMarkdown.numericValue("2026-12-17") && !ChatMarkdown.numericValue("v1.2") && !ChatMarkdown.numericValue("cat 9"))
+        // Verify the prepared render plan is identical to the original table
+        // semantics, including header-only widths, duplicate-first and missing cells.
+        for stable in [false, true] {
+            let plan = ChatMarkdown.tablePresentation(layout, stableFromHeader: stable)
+            precondition(plan.columns == ChatMarkdown.columnPresentation(layout, stableFromHeader: stable))
+            let groups = Dictionary(grouping: layout) { $0.tableRow ?? 0 }
+            precondition(plan.rows.map(\.id) == groups.keys.sorted())
+            for row in plan.rows {
+                let original = groups[row.id]!
+                precondition(row.header == (original.first?.tableHeader == true))
+                for i in plan.columns.indices {
+                    let old = original.first { $0.tableColumn == i }
+                    precondition(row.cells[i]?.block.text == old?.text)
+                    precondition((row.cells[i]?.numeric == true) == (!row.header && old.map { ChatMarkdown.numericValue(String($0.text.characters.prefix(130))) } == true))
+                }
+            }
+        }
+        let cachedSource = "| Name | Count |\n| --- | --- |\n| [Link](https://example.invalid) | 200 |"
+        let selected = ChatMarkdown.preparedSections(cachedSource, cacheLayout: true, allowsLinks: true, stableFromHeader: false)
+        let stable = ChatMarkdown.preparedSections(cachedSource, cacheLayout: true, allowsLinks: true, stableFromHeader: true)
+        precondition(selected.first?.table?.columns == ChatMarkdown.columnPresentation(ChatMarkdown.blocks(cachedSource), stableFromHeader: false))
+        precondition(stable.first?.table?.columns == ChatMarkdown.columnPresentation(ChatMarkdown.blocks(cachedSource), stableFromHeader: true))
+        let inert = ChatMarkdown.preparedSections(cachedSource, cacheLayout: true, allowsLinks: false, stableFromHeader: false)
+        precondition(inert.flatMap { $0.table?.rows ?? [] }.flatMap { $0.cells.values }.allSatisfy { $0.block.text.runs.allSatisfy { $0.link == nil } })
+
         print("PASS adaptive Markdown table widths, numeric detection, native alignment and continued window stability")
         print("PASS native Markdown history, code fences, headings, links, tables, lists and quotes")
     }

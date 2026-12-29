@@ -81,7 +81,6 @@ struct ChatBubble: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var outgoing: Bool { turn.role == "user" }
-    private var longInline: Bool { Self.needsPreview(turn.text) }
 
     static func needsPreview(_ text: String) -> Bool {
         // Cap rendered height (line breaks) and cheaply reject very large
@@ -101,7 +100,6 @@ struct ChatBubble: View {
                       turn.text.localizedCaseInsensitiveContains("https:") ||
                       turn.text.contains("~~~") || turn.text.contains("```"))
     }
-    private var modeText: (mode: ComposerMode, text: String) { ComposerMode.decode(turn.text) }
     private var sending: Bool {
         if case .sending = turn.delivery { return true }
         return false
@@ -117,6 +115,10 @@ struct ChatBubble: View {
     }
 
     var body: some View {
+        // Compute once for this presentation. The previous computed property
+        // rescanned the same source for body selection, content and accessibility.
+        let longInline = Self.needsPreview(turn.text)
+        let modeText = ComposerMode.decode(turn.text)
         if (!longInline || turn.text.utf8.count <= 96_000 && TaskTranscriptCard.isSubagentEnvelope(modeText.text)),
            outgoing, turn.photos.isEmpty, case .canonical = turn.delivery, let card = TaskTranscriptCard.parse(modeText.text) {
             TaskTranscriptCardView(card: card, openWorker: openWorker, openFullMessage: openFullMessage)
@@ -130,7 +132,8 @@ struct ChatBubble: View {
                                       model: turn.displayModel, timestamp: turn.messageDate,
                                       outgoing: outgoing, openFullMessage: openFullMessage)
         } else {
-            messageBubble(reference: outgoing ? ChatArtifactReference.parse(modeText.text) : nil)
+            messageBubble(reference: outgoing ? ChatArtifactReference.parse(modeText.text) : nil,
+                          modeText: modeText, longInline: longInline)
                 .sheet(isPresented: Binding(get: { selectedPhoto != nil }, set: { if !$0 { selectedPhoto = nil } })) {
                     if let photo = selectedPhoto {
                         ChatPhotoViewer(photo: photo, api: imageAPI, session: imageSessionID)
@@ -139,7 +142,8 @@ struct ChatBubble: View {
         }
     }
 
-    private func messageBubble(reference: ChatArtifactReference?) -> some View {
+    private func messageBubble(reference: ChatArtifactReference?, modeText: (mode: ComposerMode, text: String),
+                               longInline: Bool) -> some View {
         let source = reference?.body ?? (outgoing ? modeText.text : turn.text)
         let payload = streaming ? (photos: [ChatPhoto](), text: source) : ChatPhoto.attachments(in: source)
         let photos = Array((turn.photos + payload.photos).prefix(8))

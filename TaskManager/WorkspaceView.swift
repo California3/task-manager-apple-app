@@ -824,7 +824,7 @@ struct BridgeVisibleRefresh: ViewModifier {
             guard let api, api.hasResourceRouter, phase == .active else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(interval)) } catch { return }
-                let mode = await api.currentRouteMode()
+                let mode = await api.presentationRouteMode()
                 if mode == "bridged" || mode == "cached" { await refresh() }
             }
         }

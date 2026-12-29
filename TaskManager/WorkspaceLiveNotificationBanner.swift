@@ -60,7 +60,7 @@ struct WorkspaceLiveNotificationBanner: ViewModifier {
                         guard !Task.isCancelled else { return }
                         delay = 15
                     }
-                    let mode = await api.currentRouteMode()
+                    let mode = await api.presentationRouteMode()
                     if mode == "bridged" || mode == "cached" || mode == "unavailable" {
                         delay = max(delay, 24)
                     }

@@ -261,7 +261,11 @@ struct GenericTranscriptCard {
     ]
 
     static func parse(_ source: String) -> Self? {
-        guard source.utf8.count <= 12_000 else { return nil }
+        // The overwhelmingly common transcript is ordinary prose. Reject
+        // before allocating/copying the entire UTF-8 buffer. Match exactly
+        // Parser.skipSpace's ASCII whitespace, not Unicode trimming.
+        guard source.utf8.drop(while: Parser.space).first == 60,
+              source.utf8.count <= 12_000 else { return nil }
         var parser = Parser(bytes: Array(source.utf8))
         parser.skipSpace()
         var roots: [Node] = []

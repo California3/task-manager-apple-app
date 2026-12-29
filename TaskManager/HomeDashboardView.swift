@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 
 // The shell owns tab/module navigation so Home never presents duplicate copies
 // of the same workspace module or opens a web view for a native destination.
@@ -6,7 +7,7 @@ enum HomeModuleShortcut: String, Equatable {
     case todos, files, mails, notifications, systemStatus, notebook
 }
 
-enum HomeDestination {
+enum HomeDestination: Equatable {
     case chats, wiki, tasks, more
     case module(HomeModuleShortcut)
     case entity(WorkspaceNotificationDestination)
@@ -110,6 +111,10 @@ private struct HomeMasonryLayout: Layout {
     }
 }
 
+@Observable private final class HomeRefreshStatus {
+    var lastSuccess: Date?
+}
+
 struct HomeDashboardView: View {
     let api: TaskManagerAPI
     let isVisible: Bool
@@ -126,7 +131,7 @@ struct HomeDashboardView: View {
     @State private var running = false
     @State private var lastSecondary: Date?
     @State private var cacheMode = ""
-    @State private var lastSuccess: Date?
+    @State private var refreshStatus = HomeRefreshStatus()
     @State private var partiallyOpen = false
     @State private var horizontalDivision: CGRect?
     @State private var openedMail: HomeMailTarget?
@@ -227,7 +232,7 @@ struct HomeDashboardView: View {
         return (restored + Section.allCases).filter { seen.insert($0).inserted }
     }
 
-    private struct Entry: Identifiable {
+    private struct Entry: Identifiable, Equatable {
         let id: String
         let title: String
         let detail: String
@@ -241,7 +246,27 @@ struct HomeDashboardView: View {
         var inspectorTarget: HomeInspectorTarget? = nil
     }
 
-    private struct Snapshot {
+    // Each independently completed HTTP read may advance the timestamp.
+    // Observe it in its own tiny view, rather than rebuilding the entire
+    // masonry dashboard for a time-only change.
+    private struct LastChecked: View {
+        let status: HomeRefreshStatus
+        let hasFailures: Bool
+        var body: some View {
+            if let lastSuccess = status.lastSuccess {
+                HStack(spacing: 4) {
+                    Text("Last checked")
+                    Text(lastSuccess, style: .time)
+                    if hasFailures { Text("· Some updates unavailable") }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("home-last-updated")
+            }
+        }
+    }
+
+    private struct Snapshot: Equatable {
         var detail: String
         var rows: [Entry]
         var attention: [Entry] = []
@@ -250,7 +275,7 @@ struct HomeDashboardView: View {
         var gauges: [GaugeValue] = []
     }
 
-    private struct GaugeValue: Identifiable {
+    private struct GaugeValue: Identifiable, Equatable {
         let title: String
         let value: Double?
         var id: String { title }
@@ -605,16 +630,7 @@ struct HomeDashboardView: View {
                 summaryTile("Events · 12h", count: slices[.notifications]?.primaryCount,
                             icon: "bell", tint: .purple, destination: .module(.notifications))
             }
-            if let lastSuccess {
-                HStack(spacing: 4) {
-                    Text("Last checked")
-                    Text(lastSuccess, style: .time)
-                    if !failed.isEmpty { Text("· Some updates unavailable") }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .accessibilityIdentifier("home-last-updated")
-            }
+            LastChecked(status: refreshStatus, hasFailures: !failed.isEmpty)
         }
     }
 
@@ -902,7 +918,8 @@ struct HomeDashboardView: View {
         running = true
         defer { running = false }
 
-        cacheMode = await api.currentRouteMode()
+        let nextMode = await api.presentationRouteMode()
+        if cacheMode != nextMode { cacheMode = nextMode }
         let secondary = force || lastSecondary.map { Date().timeIntervalSince($0) >= 180 } != false
 
         // Three core requests at a time; never fan out across every module on
@@ -934,12 +951,12 @@ struct HomeDashboardView: View {
         do {
             let data = try await load()
             guard !Task.isCancelled else { return }
-            slices[section] = data
-            failed.remove(section)
-            lastSuccess = Date()
+            if slices[section] != data { slices[section] = data }
+            if failed.contains(section) { failed.remove(section) }
+            refreshStatus.lastSuccess = Date()
         } catch {
             guard !Task.isCancelled else { return }
-            failed.insert(section)
+            if !failed.contains(section) { failed.insert(section) }
         }
     }
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import Observation
 import CryptoKit
 
 // The Mac compatibility split host owns the area above the detail stack.
@@ -490,7 +491,7 @@ struct ConversationsView: View {
                 do { try await Task.sleep(for: .seconds(12)) } catch { return }
                 let revision = rosterPollID
                 // Full roster includes transcript-backed asks; keep most polls lightweight.
-                let routeMode = await api.currentRouteMode()
+                let routeMode = await api.presentationRouteMode()
                 let scan = routeMode != "bridged" && routeMode != "cached" &&
                     (lastAwaitingScan.map { Date.now.timeIntervalSince($0) >= 48 } ?? true)
                 if let refreshed = try? await api.conversations(includeAwaitingHistory: scan),
@@ -1284,7 +1285,7 @@ struct ConversationsView: View {
             }
             try Task.checkCancellation()
             guard previews[session.id]?.version != version, listRevision == version.revision else { return }
-            if api.hasResourceRouter, await api.currentRouteMode() != "connected" { return }
+            if api.hasResourceRouter, await api.presentationRouteMode() != "connected" { return }
             loadingPreviews.insert(session.id)
             defer { loadingPreviews.remove(session.id) }
             let preview = try await api.conversationPreview(session.id)
@@ -1888,6 +1889,23 @@ private struct SessionDetailToolbarCompression: ViewModifier {
     }
 }
 
+// These high-frequency native scroll updates must not invalidate the
+// entire TranscriptView (and its offscreen message/context-menu bodies).
+// The modifier observes the binding; reading/restore actions use the same
+// owner and still see the latest position.
+#if targetEnvironment(macCatalyst)
+@Observable private final class TranscriptScrollPositionOwner {
+    var position = ScrollPosition(idType: String.self)
+}
+
+private struct TranscriptScrollPositionBinding: ViewModifier {
+    @Bindable var owner: TranscriptScrollPositionOwner
+    func body(content: Content) -> some View {
+        content.scrollPosition($owner.position, anchor: .top)
+    }
+}
+#endif
+
 private struct TranscriptView: View {
     @Environment(\.colorScheme) private var titleColorScheme
     @Environment(\.dynamicTypeSize) private var titleDynamicType
@@ -1927,7 +1945,15 @@ private struct TranscriptView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let transcriptEnd = "chat-transcript-end"
+    #if targetEnvironment(macCatalyst)
+    @State private var scrollPositionOwner = TranscriptScrollPositionOwner()
+    private var transcriptPosition: ScrollPosition {
+        get { scrollPositionOwner.position }
+        nonmutating set { scrollPositionOwner.position = newValue }
+    }
+    #else
     @State private var transcriptPosition = ScrollPosition(idType: String.self)
+    #endif
     @State private var composerFocused = false
     @State private var composerExpanded = false
     @State private var panel: ConversationPanel?
@@ -2102,7 +2128,14 @@ private struct TranscriptView: View {
     @State private var transcriptRowVisible = false
     @State private var viewportRecoveryFailed = false
     @State private var attemptedViewportRecovery = false
+    #if targetEnvironment(macCatalyst)
+    private var lastVisibleCanonicalRow: String? {
+        get { sceneViewport.lastVisibleCanonicalRow }
+        nonmutating set { sceneViewport.lastVisibleCanonicalRow = newValue }
+    }
+    #else
     @State private var lastVisibleCanonicalRow: String?
+    #endif
     @State private var sceneViewport = SceneTranscriptViewport()
     @State private var transcriptViewportID = UUID()
     @State private var transcriptReloadRequest: UUID?
@@ -2190,6 +2223,9 @@ private struct TranscriptView: View {
     private final class SceneTranscriptViewport {
         var current: ReadingOffset?
         var lastActive: ReadingOffset?
+        // Only used to recover reading position. Publishing it for every
+        // visible-row change rebuilt the entire transcript during scrolling.
+        var lastVisibleCanonicalRow: String?
         var suspended: ReadingOffset?
     }
 
@@ -2870,7 +2906,11 @@ private struct TranscriptView: View {
                         .allowsHitTesting(false)
                 }
             }
+            #if targetEnvironment(macCatalyst)
+            .modifier(TranscriptScrollPositionBinding(owner: scrollPositionOwner))
+            #else
             .scrollPosition($transcriptPosition, anchor: .top)
+            #endif
             .onScrollGeometryChange(for: ReadingOffset.self) { ReadingOffset($0) } action: { _, current in
                 sceneViewport.current = current
                 if scenePhase == .active && sceneViewport.suspended == nil {

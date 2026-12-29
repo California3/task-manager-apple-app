@@ -81,12 +81,27 @@ struct ChatMarkdown: View, Equatable {
         }
     }
 
-    private struct SectionBlock {
+    struct TableCellPresentation {
         let block: Block
-        var cells: [Block] = []
+        let numeric: Bool
+    }
+    struct TableRowPresentation: Identifiable {
+        let id: Int
+        let header: Bool
+        let cells: [Int: TableCellPresentation]
+    }
+    struct TablePresentation {
+        let rows: [TableRowPresentation]
+        let columns: [ColumnPresentation]
     }
 
-    private static func layoutBlocks(_ source: String, allowsLinks: Bool) -> [SectionBlock] {
+    struct SectionBlock {
+        let block: Block
+        var cells: [Block] = []
+        var table: TablePresentation?
+    }
+
+    private static func layoutBlocks(_ source: String, allowsLinks: Bool, stableFromHeader: Bool) -> [SectionBlock] {
         var result: [SectionBlock] = []
         for block in blocks(source, allowsLinks: allowsLinks) {
             if let tableID = block.tableID, block.tableRow != nil, block.tableColumn != nil {
@@ -98,6 +113,11 @@ struct ChatMarkdown: View, Equatable {
             } else {
                 result.append(SectionBlock(block: block))
             }
+        }
+        for index in result.indices where !result[index].cells.isEmpty {
+            result[index].table = tablePresentation(result[index].cells, stableFromHeader: stableFromHeader)
+            // The row plan owns the blocks now; don't keep two arrays of cells.
+            result[index].cells.removeAll(keepingCapacity: false)
         }
         return result
     }
@@ -114,18 +134,27 @@ struct ChatMarkdown: View, Equatable {
         return cache
     }()
 
-    private var sections: [SectionBlock] {
-        // Stable chat messages are revisited as lazy transcript rows appear
-        // and disappear. Cache parsed structure, not resolved view geometry.
-        // Keep streaming prefixes and document readers out of this cache.
-        guard cacheLayout, allowsLinks else { return Self.layoutBlocks(source, allowsLinks: allowsLinks) }
-        let key = source as NSString
-        if let cached = Self.transcriptLayouts.object(forKey: key) { return cached.sections }
-        let sections = Self.layoutBlocks(source, allowsLinks: allowsLinks)
-        let blocks = sections.reduce(0) { $0 + 1 + $1.cells.count }
-        Self.transcriptLayouts.setObject(CachedLayout(sections), forKey: key,
-                                         cost: source.utf8.count * 4 + blocks * 256)
+    // Internal for the synthetic regression benchmark. Never cache streaming
+    // prefixes, inert/private documents, or resolved view geometry.
+    static func preparedSections(_ source: String, cacheLayout: Bool, allowsLinks: Bool,
+                                 stableFromHeader: Bool) -> [SectionBlock] {
+        guard cacheLayout, allowsLinks else {
+            return layoutBlocks(source, allowsLinks: allowsLinks, stableFromHeader: stableFromHeader)
+        }
+        let key = ((stableFromHeader ? "H:" : "T:") + source) as NSString
+        if let cached = transcriptLayouts.object(forKey: key) { return cached.sections }
+        let sections = layoutBlocks(source, allowsLinks: allowsLinks, stableFromHeader: stableFromHeader)
+        let blocks = sections.reduce(0) { total, section in
+            total + 1 + (section.table?.rows.reduce(0) { $0 + $1.cells.count } ?? 0)
+        }
+        transcriptLayouts.setObject(CachedLayout(sections), forKey: key,
+                                    cost: source.utf8.count * 4 + blocks * 320)
         return sections
+    }
+
+    private var sections: [SectionBlock] {
+        Self.preparedSections(source, cacheLayout: cacheLayout, allowsLinks: allowsLinks,
+                              stableFromHeader: !selectsText)
     }
 
     enum ColumnAlignment: Equatable { case leading, center, trailing }
@@ -185,20 +214,34 @@ struct ChatMarkdown: View, Equatable {
     @ScaledMetric(relativeTo: .callout) private var verticalPadding: CGFloat = 8
     @Environment(\.displayScale) private var displayScale
 
-    private func table(_ cells: [Block], hideHeader: Bool) -> some View {
+    static func tablePresentation(_ cells: [Block], stableFromHeader: Bool) -> TablePresentation {
         let grouped = Dictionary(grouping: cells) { $0.tableRow ?? 0 }
-        let rows = grouped.keys.sorted().filter { !hideHeader || grouped[$0]?.first?.tableHeader != true }
-        let columns = Self.columnPresentation(cells, stableFromHeader: !selectsText)
+        let rows = grouped.keys.sorted().map { id in
+            let row = grouped[id] ?? []
+            let header = row.first?.tableHeader == true
+            var mapped: [Int: TableCellPresentation] = [:]
+            for block in row {
+                guard let column = block.tableColumn, mapped[column] == nil else { continue }
+                mapped[column] = .init(block: block,
+                    numeric: !header && numericValue(String(block.text.characters.prefix(130))))
+            }
+            return TableRowPresentation(id: id, header: header, cells: mapped)
+        }
+        return TablePresentation(rows: rows, columns: columnPresentation(cells, stableFromHeader: stableFromHeader))
+    }
+
+    private func table(_ plan: TablePresentation, hideHeader: Bool) -> some View {
+        let rows = plan.rows.filter { !hideHeader || !$0.header }
+        let columns = plan.columns
         return ScrollView(.horizontal) {
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(rows, id: \.self) { row in
-                    let rowCells = grouped[row] ?? []
-                    let header = rowCells.first?.tableHeader == true
+                ForEach(rows) { row in
+                    let header = row.header
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(columns.indices, id: \.self) { index in
-                            let cell = rowCells.first { $0.tableColumn == index }
+                            let cell = row.cells[index]
                             let column = columns[index]
-                            let numeric = !header && cell.map { Self.numericValue(String($0.text.characters.prefix(130))) } == true
+                            let numeric = cell?.numeric == true
                             let placement = numeric && column.alignment != .center ? .trailing : column.alignment
                             let align: Alignment = switch placement {
                             case .leading: .topLeading
@@ -211,7 +254,7 @@ struct ChatMarkdown: View, Equatable {
                             case .trailing: .trailing
                             }
                             let font: Font = header ? .callout.weight(.semibold) : .callout
-                            Text(cell?.text ?? AttributedString())
+                            Text(cell?.block.text ?? AttributedString())
                                 .font(numeric ? font.monospacedDigit() : font)
                                 .multilineTextAlignment(textAlign)
                                 .accessibilityAddTraits(header ? .isHeader : [])
@@ -224,7 +267,7 @@ struct ChatMarkdown: View, Equatable {
                     }
                     .background(header ? Color.primary.opacity(0.065) : .clear)
                     .overlay(alignment: .bottom) {
-                        if row != rows.last || header {
+                        if row.id != rows.last?.id || header {
                             Rectangle().fill(Color.primary.opacity(header ? 0.14 : 0.08))
                                 .frame(height: 1 / displayScale)
                                 .accessibilityHidden(true)
@@ -243,8 +286,8 @@ struct ChatMarkdown: View, Equatable {
         VStack(alignment: .leading, spacing: 7) {
             ForEach(Array(sections.enumerated()), id: \.offset) { offset, section in
                 let block = section.block
-                if !section.cells.isEmpty {
-                    table(section.cells, hideHeader: continuedTable && offset == 0)
+                if let plan = section.table {
+                    table(plan, hideHeader: continuedTable && offset == 0)
                 } else if block.isCode {
                     let code = String(block.text.characters)
                     VStack(alignment: .leading, spacing: 4) {
