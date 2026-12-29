@@ -1898,6 +1898,47 @@ private struct SessionDetailToolbarCompression: ViewModifier {
     var position = ScrollPosition(idType: String.self)
 }
 
+/// Fetch lifecycle is not transcript content. Observe it only in the
+/// cancellable request task and the visible loading glyph.
+@Observable private final class CatalystOlderLoadOwner {
+    var request: UUID?
+    var fetching = false
+}
+
+private struct CatalystOlderLoadTask: ViewModifier {
+    let owner: CatalystOlderLoadOwner
+    let load: @MainActor (UUID) async -> Void
+
+    func body(content: Content) -> some View {
+        content.task(id: owner.request) {
+            guard let request = owner.request else { return }
+            await load(request)
+        }
+    }
+}
+
+private struct CatalystOlderLoadIndicator: View {
+    let owner: CatalystOlderLoadOwner
+    let showsLookup: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        if owner.fetching && !showsLookup {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(Color(uiColor: .label))
+                .symbolEffect(.rotate, options: .repeat(.continuous), isActive: !reduceMotion)
+                .frame(width: 18, height: 18)
+                .padding(9)
+                .modifier(WorkspaceNoticeSurface(radius: 22, raised: true))
+                .padding(.top, 4)
+                .accessibilityLabel("Loading older messages")
+                .accessibilityIdentifier("chat-older-progress")
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 private struct TranscriptScrollPositionBinding: ViewModifier {
     @Bindable var owner: TranscriptScrollPositionOwner
     func body(content: Content) -> some View {
@@ -1982,14 +2023,30 @@ private struct TranscriptView: View {
 
     @State private var forking = false
     @State private var history = ConversationHistory()
+    #if targetEnvironment(macCatalyst)
+    @State private var livePreview = LiveTranscriptPreview()
+    #else
     @State private var livePreview = StreamPreview()
+    #endif
     @State private var livePreviewID = "chat-live-" + UUID().uuidString
     @State private var settledPreviewIDs: [String: String] = [:]
     @State private var canonicalIDsByPreview: [String: String] = [:]
+    #if targetEnvironment(macCatalyst)
+    @State private var olderLoadOwner = CatalystOlderLoadOwner()
+    private var fetchingOlder: Bool {
+        get { olderLoadOwner.fetching }
+        nonmutating set { if olderLoadOwner.fetching != newValue { olderLoadOwner.fetching = newValue } }
+    }
+    private var olderRequest: UUID? {
+        get { olderLoadOwner.request }
+        nonmutating set { if olderLoadOwner.request != newValue { olderLoadOwner.request = newValue } }
+    }
+    #else
     @State private var fetchingOlder = false
+    @State private var olderRequest: UUID?
+    #endif
     @State private var historyTrackingPull = false
     @State private var historyPullArmed = false
-    @State private var olderRequest: UUID?
     @State private var tailRequest = 0
     @State private var viewportRevision = 0
     @State private var lastAnchoredViewport: TailViewport?
@@ -1997,7 +2054,17 @@ private struct TranscriptView: View {
     @State private var receiptRefreshRevision = 0
     @State private var historyIdle = true
     @State private var historyAtTop = false
+    #if targetEnvironment(macCatalyst)
+    // A fetched page is not visual state until the reader is back at the
+    // top and the page is committed. Do not redraw the transcript simply
+    // because network bytes arrived while the reader is elsewhere.
+    private var bufferedOlder: (cursor: String, page: ChatPage)? {
+        get { sceneViewport.bufferedOlder }
+        nonmutating set { sceneViewport.bufferedOlder = newValue }
+    }
+    #else
     @State private var bufferedOlder: (cursor: String, page: ChatPage)?
+    #endif
     @State private var suppressHistoryIndicator = false
     @State private var useLazyTranscript = false
     @State private var sending = false
@@ -2227,6 +2294,7 @@ private struct TranscriptView: View {
         // visible-row change rebuilt the entire transcript during scrolling.
         var lastVisibleCanonicalRow: String?
         var suspended: ReadingOffset?
+        var bufferedOlder: (cursor: String, page: ChatPage)?
     }
 
     private struct TailViewport: Equatable {
@@ -2429,10 +2497,20 @@ private struct TranscriptView: View {
     }
 
     private var transcriptRows: TranscriptRows {
-        TranscriptRows(turns: history.presentedTurns, preview: livePreview.isEmpty ? nil :
+        #if targetEnvironment(macCatalyst)
+        // The collection only needs the preview row identity/presence. The
+        // individual renderer observes its text, keeping the parent and
+        // offscreen canonical rows out of every SSE delta update.
+        let preview = livePreview.isEmpty ? nil :
             ChatEvent(id: livePreviewID, uuid: nil, timestamp: "", role: "assistant",
-                      text: livePreview.text, model: livePreview.model ?? conversation.model),
-                       settledIDs: settledPreviewIDs)
+                      text: "", model: conversation.model)
+        #else
+        let preview = livePreview.isEmpty ? nil :
+            ChatEvent(id: livePreviewID, uuid: nil, timestamp: "", role: "assistant",
+                      text: livePreview.text, model: livePreview.model ?? conversation.model)
+        #endif
+        return TranscriptRows(turns: history.presentedTurns, preview: preview,
+                              settledIDs: settledPreviewIDs)
     }
 
     // The final saved output, not a streaming placeholder or pending echo,
@@ -2440,6 +2518,14 @@ private struct TranscriptView: View {
     private var completionRow: String? {
         (history.turns.last { $0.role == "assistant" && !$0.isLocalEcho }
          ?? history.turns.last { !$0.isLocalEcho })?.id
+    }
+
+    private func previewOwner(for row: TranscriptRows.Row) -> LiveTranscriptPreview? {
+        #if targetEnvironment(macCatalyst)
+        return row.streaming ? livePreview : nil
+        #else
+        return nil
+        #endif
     }
 
     private func transcriptRowID(_ canonicalID: String) -> String {
@@ -2522,6 +2608,7 @@ private struct TranscriptView: View {
                 openFullMessage: { source in readFullMessage(turn.id, source: source) },
                 openWorker: { id in Task { await openWorkerFromTranscript(id) } },
                 imageAPI: api, imageSessionID: conversation.id,
+                livePreview: previewOwner(for: row),
                 tool: permissionOrTool
             )
             .contextMenu {
@@ -2862,11 +2949,18 @@ private struct TranscriptView: View {
                     .padding(.bottom, glassOverlap)
                 }
             }
+            #if targetEnvironment(macCatalyst)
+            .modifier(CatalystOlderLoadTask(owner: olderLoadOwner) { request in
+                await older()
+                if olderRequest == request { olderRequest = nil }
+            })
+            #else
             .task(id: olderRequest) {
                 guard let request = olderRequest else { return }
                 await older()
                 if olderRequest == request { olderRequest = nil }
             }
+            #endif
             .task(id: waitingForInitialHistory) {
                 initialProgressVisible = false
                 guard waitingForInitialHistory else { return }
@@ -2881,6 +2975,11 @@ private struct TranscriptView: View {
                                      separateActionError: separateActionError, routeFailed: routeFailed, floating: true)
                 }
             }
+            #if targetEnvironment(macCatalyst)
+            .overlay(alignment: .top) {
+                CatalystOlderLoadIndicator(owner: olderLoadOwner, showsLookup: showsLookup, reduceMotion: reduceMotion)
+            }
+            #else
             .overlay(alignment: .top) {
                 if fetchingOlder && !showsLookup {
                     Group {
@@ -2906,6 +3005,7 @@ private struct TranscriptView: View {
                         .allowsHitTesting(false)
                 }
             }
+            #endif
             #if targetEnvironment(macCatalyst)
             .modifier(TranscriptScrollPositionBinding(owner: scrollPositionOwner))
             #else

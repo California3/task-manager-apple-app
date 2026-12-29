@@ -45,6 +45,14 @@ final class HomeDashboardTests: XCTestCase {
         }
         let chat = hit("chats-sample")
         XCTAssertTrue(chat.waitForExistence(timeout: 18), app.debugDescription)
+        if app.windows.firstMatch.frame.width >= 900 {
+            // Results read as a centered column rather than a desktop-wide
+            // row. Controls and results should occupy the same visual gutter.
+            XCTAssertTrue(chat.isHittable)
+            XCTAssertLessThanOrEqual(chat.frame.width, 800)
+            XCTAssertLessThan(abs(chat.frame.minX - field.frame.minX), 48)
+            XCTAssertLessThanOrEqual(chat.frame.maxX, submit.frame.maxX + 28)
+        }
         XCTAssertTrue(hit("messages-sample:needle-event").exists)
         XCTAssertTrue(hit("pins-sample:needle-event").exists)
         XCTAssertFalse(app.staticTexts["LOCKED PRIVATE SNIPPET"].exists)

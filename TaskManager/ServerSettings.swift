@@ -87,7 +87,10 @@ struct ServerSettings: View {
     }
 
     private var selectedBridgeProfile: CloudServerProfile? {
-        BridgeMobileConnection.eligibleProfile(credentialProfile, sync: profileSync)
+        if !BridgeMobileConnection.supportsFallback {
+            return BridgeMobileConnection.legacyReconciliationProfile(credentialProfile, sync: profileSync)
+        }
+        return BridgeMobileConnection.eligibleProfile(credentialProfile, sync: profileSync)
     }
 
     private func bridges(for profile: CloudServerProfile) -> [BridgeAvailability] {
@@ -134,9 +137,11 @@ struct ServerSettings: View {
 
     @ViewBuilder
     private var bridgeSection: some View {
-        if let profile = selectedBridgeProfile {
+        if let profile = selectedBridgeProfile,
+           BridgeMobileConnection.supportsFallback || !bridgePending.isEmpty {
             let hosts = bridges(for: profile)
             Section {
+                if BridgeMobileConnection.supportsFallback {
                 HStack(spacing: 8) {
                     Text("Bridge")
                     Spacer(minLength: 8)
@@ -184,6 +189,7 @@ struct ServerSettings: View {
                             .foregroundStyle(host.available(at: Date(), for: .health) ? Color.green : Color.secondary)
                     }
                 }
+                }
                 ForEach(bridgePending.filter { $0.ticket.route.serverID == profile.resolvedServerUUID }) { entry in
                     VStack(alignment: .leading, spacing: 6) {
                         Label(entry.phase == .uncertain ? "Outcome not confirmed" : "Pending Bridge operation",
@@ -208,7 +214,11 @@ struct ServerSettings: View {
                     .accessibilityIdentifier("server-bridge-pending")
                 }
             } header: { Text("iCloud Bridge") }
-            footer: { Text("Use your configured connection first. Bridge lists reuse recent cached data and refresh asynchronously. Cached means the server or Bridge is temporarily unavailable; writes still wait for a server acknowledgement.") }
+            footer: {
+                Text(BridgeMobileConnection.supportsFallback
+                     ? "Use your configured connection first. Bridge lists reuse recent cached data and refresh asynchronously. Cached means the server or Bridge is temporarily unavailable; writes still wait for a server acknowledgement."
+                     : "Mac uses the configured connection only. These previous operations must be reconciled without resending them.")
+            }
         }
     }
 

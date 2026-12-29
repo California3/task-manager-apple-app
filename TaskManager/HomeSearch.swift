@@ -281,6 +281,7 @@ struct HomeSearchView: View {
     let openSettings: () -> Void
     @Environment(\.workspacePanePalette) private var palette
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @FocusState private var focused: Bool
     @State private var query = ""
     @State private var submission: Submission?
@@ -300,78 +301,35 @@ struct HomeSearchView: View {
     private var canSearch: Bool { !cleaned.isEmpty && cleaned.unicodeScalars.count <= HomeSearchService.maxQueryLength }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search workspace", text: $query)
-                        .focused($focused).submitLabel(.search).onSubmit(submit)
-                        .accessibilityIdentifier("home-global-search-field")
-                    if !query.isEmpty {
-                        Button { query = ""; focused = true } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                            .buttonStyle(.plain).accessibilityLabel("Clear search")
-                    }
+        GeometryReader { viewport in
+            // Keep the full window canvas and native scrolling viewport,
+            // while avoiding edge-to-edge result rows on a desktop display.
+            // The compact layout retains Apple's ordinary grouped margins.
+            let inset = viewport.size.width >= 700
+                ? max(24, (viewport.size.width - 760) / 2)
+                : 16
+            VStack(spacing: 0) {
+                searchControls
+                    .padding(.horizontal, inset)
+                    .padding(.top, 10)
+                    .padding(.bottom, 12)
+                if cleaned.unicodeScalars.count > HomeSearchService.maxQueryLength {
+                    Text("Use at most 200 characters.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                        .padding(.horizontal, inset)
                 }
-                .padding(10)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-                Button("Search", action: submit)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSearch || (searching && submission?.term == cleaned))
-                    .accessibilityIdentifier("home-global-search-submit")
-            }
-            .padding(.horizontal, 16).padding(.vertical, 10)
-            if cleaned.unicodeScalars.count > HomeSearchService.maxQueryLength {
-                Text("Use at most 200 characters.").font(.footnote).foregroundStyle(.secondary)
-            }
-            if submission == nil {
-                ContentUnavailableView("Search workspace", systemImage: "magnifyingglass",
-                    description: Text("Find chats, messages, pinned messages, Wiki pages, tasks, todos, files, inbox mail and notebook notes. Enter a term, then Search."))
-                    .frame(maxHeight: .infinity)
-            } else {
-                List {
-                    ForEach(HomeSearchCategory.allCases) { category in
-                        if let section = results[category] {
-                            Section {
-                                if section.hits.isEmpty {
-                                    Text(section.unavailable ? (section.note ?? "Unavailable") : "No matches")
-                                        .foregroundStyle(.secondary).font(.subheadline)
-                                    if !section.unavailable, let note = section.note {
-                                        Text(note).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                } else {
-                                    ForEach(section.hits) { hit in
-                                        Button {
-                                            focused = false
-                                            route(hit.target)
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 4) {
-                                                Text(verbatim: hit.title).font(.body.weight(.medium)).lineLimit(2)
-                                                    .foregroundStyle(.primary)
-                                                if !hit.detail.isEmpty {
-                                                    Text(verbatim: hit.detail).font(.footnote).foregroundStyle(.secondary).lineLimit(3)
-                                                }
-                                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                                        }.buttonStyle(.plain)
-                                            .accessibilityIdentifier("home-search-hit-" + category.rawValue + "-" + hit.target.accessibilityID)
-                                    }
-                                    if let note = section.note { Text(note).font(.caption).foregroundStyle(.secondary) }
-                                }
-                            } header: {
-                                Label(category.title, systemImage: category.icon)
-                                    .accessibilityIdentifier("home-search-section-" + category.rawValue)
-                            }
-                        }
-                    }
-                    if searching {
-                        HStack { Spacer(); ProgressView("Searching…"); Spacer() }
-                            .accessibilityIdentifier("home-global-search-loading")
-                    }
+                if submission == nil {
+                    ContentUnavailableView("Search workspace", systemImage: "magnifyingglass",
+                        description: Text("Find chats, messages, pinned messages, Wiki pages, tasks, todos, files, inbox mail and notebook notes. Enter a term, then Search."))
+                        .frame(maxWidth: 540)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    resultsList
+                        .contentMargins(.horizontal, inset, for: .scrollContent)
                 }
-                .listStyle(.insetGrouped)
-                .scrollDismissesKeyboard(.interactively)
-                .accessibilityIdentifier("home-global-search-results")
             }
         }
+        .workspacePaneCanvas(palette.grouped)
         .navigationTitle("Search")
         .navigationBarTitleDisplayMode(.inline)
         // These item destinations are owned by the presented search screen,
@@ -405,6 +363,116 @@ struct HomeSearchView: View {
             guard let request = submission, request != completed, isVisible, scenePhase == .active else { return }
             await perform(request)
         }
+    }
+
+    private var searchControls: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 9) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Search workspace", text: $query)
+                    .textFieldStyle(.plain)
+                    .focused($focused)
+                    .submitLabel(.search).onSubmit(submit)
+                    .accessibilityIdentifier("home-global-search-field")
+                if !query.isEmpty {
+                    Button { query = ""; focused = true } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+            .modifier(HomeSearchFieldSurface(reduceTransparency: reduceTransparency))
+            searchButton
+        }
+    }
+
+    @ViewBuilder private var searchButton: some View {
+        let button = Button("Search", action: submit)
+            .controlSize(.large)
+            .disabled(!canSearch || (searching && submission?.term == cleaned))
+            .accessibilityIdentifier("home-global-search-submit")
+        if #available(iOS 26.0, *), WorkspaceDesktopHost.isCatalyst, !reduceTransparency {
+            button.buttonStyle(.glassProminent)
+        } else {
+            button.buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var resultsList: some View {
+        List {
+            ForEach(HomeSearchCategory.allCases) { category in
+                if let section = results[category] {
+                    Section {
+                        if section.hits.isEmpty {
+                            Text(section.unavailable ? (section.note ?? "Unavailable") : "No matches")
+                                .foregroundStyle(.secondary).font(.subheadline)
+                            if !section.unavailable, let note = section.note {
+                                Text(note).font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            ForEach(section.hits) { hit in
+                                Button {
+                                    focused = false
+                                    route(hit.target)
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(verbatim: hit.title)
+                                                .font(.body.weight(.medium)).lineLimit(2)
+                                                .foregroundStyle(.primary)
+                                            if !hit.detail.isEmpty {
+                                                Text(verbatim: hit.detail)
+                                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(3)
+                                            }
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        Image(systemName: "chevron.right")
+                                            .font(.footnote.weight(.semibold))
+                                            .foregroundStyle(.tertiary)
+                                            .accessibilityHidden(true)
+                                    }
+                                    .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("home-search-hit-" + category.rawValue + "-" + hit.target.accessibilityID)
+                            }
+                            if let note = section.note {
+                                Text(note).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Label(category.title, systemImage: category.icon)
+                                .font(.subheadline.weight(.semibold))
+                            Spacer(minLength: 8)
+                            if !section.hits.isEmpty {
+                                Text(section.hits.count, format: .number)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
+                        .accessibilityIdentifier("home-search-section-" + category.rawValue)
+                    }
+                }
+            }
+            if searching {
+                HStack { Spacer(); ProgressView("Searching…"); Spacer() }
+                    .accessibilityIdentifier("home-global-search-loading")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .scrollDismissesKeyboard(.interactively)
+        .accessibilityIdentifier("home-global-search-results")
     }
 
     private func route(_ target: HomeSearchTarget) {
@@ -451,5 +519,20 @@ struct HomeSearchView: View {
         let found = await service.provider(category)
         guard !Task.isCancelled, submission == request else { return }
         results[category] = found
+    }
+}
+
+
+private struct HomeSearchFieldSurface: ViewModifier {
+    let reduceTransparency: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *), WorkspaceDesktopHost.isCatalyst, !reduceTransparency {
+            content.glassEffect(.regular, in: Capsule())
+        } else {
+            // Preserve the existing lightweight mobile control material;
+            // the independent glass adaptation above is for desktop.
+            content.background(.quaternary, in: Capsule())
+        }
     }
 }

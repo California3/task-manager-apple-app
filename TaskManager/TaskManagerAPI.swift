@@ -371,6 +371,7 @@ struct TaskManagerAPI {
     }
     typealias ResourceResult = (status: Int, data: Data, headers: [String: String])
     private var resourceRouter: ((ResourceCall) async throws -> ResourceResult)? = nil
+    private var directMutationFence: ((ResourceCall) async throws -> Void)? = nil
     private var routeMode: (() async -> String)? = nil
     private var routePresentationMode: (() async -> String)? = nil
     private var bridgeMetricsProvider: (() async -> BridgeClientMetrics)? = nil
@@ -411,6 +412,14 @@ struct TaskManagerAPI {
         guard let bridgeCacheID, notification.object as? UUID == bridgeCacheID,
               let resource = notification.userInfo?["resource"] as? String else { return false }
         return resources.contains(resource)
+    }
+
+    /// A direct-only client may retain a local fence for legacy pending
+    /// mutations without installing any Bridge transport or cloud polling.
+    func withDirectMutationFence(_ fence: @escaping (ResourceCall) async throws -> Void) -> Self {
+        var copy = self
+        copy.directMutationFence = fence
+        return copy
     }
 
     var hasResourceRouter: Bool { resourceRouter != nil }
@@ -1460,6 +1469,21 @@ struct TaskManagerAPI {
         return parts.url
     }
 
+    /// Matches the desktop Notebook plugin's normal /n/<id> permalink.
+    /// Keep the configured reverse-proxy path, but never put credentials,
+    /// server query parameters or fragments on the clipboard.
+    func notebookLink(_ id: String) -> URL? {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        guard (6...64).contains(id.utf8.count), id.unicodeScalars.allSatisfy(allowed.contains),
+              var parts = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              parts.host != nil else { return nil }
+        parts.user = nil; parts.password = nil; parts.query = nil; parts.fragment = nil
+        if !parts.percentEncodedPath.hasSuffix("/") { parts.percentEncodedPath += "/" }
+        parts.percentEncodedPath += "plugins/notebook/n/" + id
+        return parts.url
+    }
+
     struct NotebookNote: Decodable {
         let id: String?
         let title: String?
@@ -2062,10 +2086,22 @@ struct TaskManagerAPI {
         try await request(["api", "claudes", sid, "queue"], body: JSONEncoder().encode(["message": text]))
     }
 
+    /// The caller can distinguish a proven pre-dispatch failure from a lost
+    /// acknowledgement. Never mark a new message ambiguous if it never left.
+    protocol DefinitelyNotDispatched: Error {
+        var definitelyNotDispatched: Bool { get }
+    }
+
+    struct BeforeDispatchFailure: LocalizedError, DefinitelyNotDispatched {
+        let underlying: Error
+        var definitelyNotDispatched: Bool { true }
+        var errorDescription: String? { "Message not sent: " + underlying.localizedDescription }
+    }
+
     /// POST has no idempotency key on the current server. A transport error
     /// or server-side timeout cannot tell us whether the runner received it.
     static func sendResultIsUncertain(_ error: Error) -> Bool {
-        if error is ChatFailure { return false }
+        if error is ChatFailure || (error as? DefinitelyNotDispatched)?.definitelyNotDispatched == true { return false }
         switch error {
         case Failure.http(let status): return status == 408 || status >= 500
         case Failure.invalidURL: return false
@@ -2077,7 +2113,7 @@ struct TaskManagerAPI {
     func send(_ text: String, to sid: String) async throws {
         struct Result: Decodable { let ok: Bool }
         let result: Result = try await request(["api", "claudes", sid, "sdk", "message"],
-                                               body: JSONEncoder().encode(["text": text]))
+                                               body: JSONEncoder().encode(["text": text]), timeout: 60)
         guard result.ok else { throw ChatFailure.resume }
     }
 
@@ -2322,6 +2358,7 @@ struct TaskManagerAPI {
     }
 
     func directResourceResponse(_ call: ResourceCall) async throws -> ResourceResult {
+        if call.httpMethod.uppercased() != "GET", let directMutationFence { try await directMutationFence(call) }
         let (segments, query, method, body, contentType, headers, rawText, timeout, includeToken) =
             (call.segments, call.query, call.method, call.body, call.contentType, call.headers,
              call.rawText, call.timeout, call.includeToken)

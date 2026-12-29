@@ -176,6 +176,15 @@ struct NotebookWorkspace: View {
                         .accessibilityAddTraits(selected == entry.id ? .isSelected : [])
                         .workspaceSplitDirectoryRow()
                         .accessibilityIdentifier("notebook-note-" + entry.id)
+                        .contextMenu {
+                            if let url = api.notebookLink(entry.id) {
+                                Button("Copy Link", systemImage: "link") {
+                                    UIPasteboard.general.string = url.absoluteString
+                                    UIAccessibility.post(notification: .announcement, argument: "Link copied")
+                                }
+                                .accessibilityIdentifier("notebook-row-copy-link")
+                            }
+                        }
                     }
                 }
             }
@@ -492,6 +501,13 @@ private struct NotebookDetail: View {
                             ForEach(folders) { folder in Button(folder.name) { Task { await move(folder.id) } } }
                         }
                         Button("Copy Markdown", systemImage: "document.on.document") { UIPasteboard.general.string = note.content ?? "" }
+                        if let id = note.id, let url = api.notebookLink(id) {
+                            Button("Copy Link", systemImage: "link") {
+                                UIPasteboard.general.string = url.absoluteString
+                                UIAccessibility.post(notification: .announcement, argument: "Link copied")
+                            }
+                            .accessibilityIdentifier("notebook-copy-link")
+                        }
                         Button("Delete Note", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     } label: { Label("Note actions", systemImage: "ellipsis.circle") }
                     .disabled(mutating)

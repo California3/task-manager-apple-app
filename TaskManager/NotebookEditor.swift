@@ -60,7 +60,9 @@ struct NotebookEditor: View {
     private var dirty: Bool { title != syncedTitle || content != syncedContent || !pending.isEmpty }
     private var busy: Bool { saving || importing }
     private var composing: Bool { titleFocused || controller.view?.markedTextRange != nil }
-    private var canSave: Bool { !busy && dirty && !remoteDeleted && sync.status != .directRequired }
+    // Saving is an explicit user action, not an indicator of the background
+    // SSE connection or a delayed SwiftUI dirty-state update.
+    private var canSave: Bool { !busy && !remoteDeleted }
     private struct RemoteReadTrigger: Equatable {
         let id: String?
         let revision: NotebookRefreshStamp?
@@ -106,8 +108,19 @@ struct NotebookEditor: View {
                 .onChange(of: wide) { _, isWide in if !isWide && mode == .split { mode = .markdown } }
             }
             .workspacePaneCanvas(palette.detail)
-            .navigationTitle(name).navigationBarTitleDisplayMode(.inline)
+            .navigationTitle(WorkspaceDesktopHost.isCatalyst ? "" : name)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                #if targetEnvironment(macCatalyst)
+                // The independent editor can inherit a split view's
+                // principal title slot. Use the native leading toolbar
+                // item instead to place its heading next to window controls.
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(name).font(.headline).lineLimit(1).fixedSize()
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("notebook-editor-window-title")
+                }
+                #endif
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { if dirty { discard = true } else { dismiss() } }.disabled(busy)
                 }
@@ -118,6 +131,13 @@ struct NotebookEditor: View {
                             exporting = true
                         }.disabled(pending.contains { content.contains($0.reference) })
                         Button("Copy Markdown", systemImage: "document.on.document") { UIPasteboard.general.string = content }
+                        if let id = note?.id, let url = api.notebookLink(id) {
+                            Button("Copy Link", systemImage: "link") {
+                                UIPasteboard.general.string = url.absoluteString
+                                UIAccessibility.post(notification: .announcement, argument: "Link copied")
+                            }
+                            .accessibilityIdentifier("notebook-editor-copy-link")
+                        }
                     } label: { Label("Document actions", systemImage: "ellipsis.circle") }
                     Button("Save") { runSave() }.disabled(!canSave)
                         .keyboardShortcut("s", modifiers: .command)
@@ -322,14 +342,56 @@ struct NotebookEditor: View {
         }
     }
 
-    private func runSave() {
-        guard canSave, controller.view?.markedTextRange == nil else { return }
-        Task { await persist() }
+    @MainActor private func runSave() {
+        guard canSave else { return }
+        // If the active native editor has input not yet reflected by a
+        // toolbar refresh, read its committed buffer before taking the save
+        // snapshot. Do not replace an inactive view's newer SwiftUI draft.
+        if let editor = controller.view, editor.window != nil,
+           editor.isFirstResponder || editor.markedTextRange != nil {
+            if editor.markedTextRange != nil { editor.unmarkText() }
+            guard editor.markedTextRange == nil else {
+                error = "Finish converting the selected input before saving. Your draft is preserved."
+                return
+            }
+            let visible = editor.text ?? ""
+            if content != visible { content = visible }
+        }
+        saving = true
+        error = nil
+        // Ending title input commits the native field before the next main
+        // actor turn. Mark the operation busy first so no reconciliation
+        // can race with this explicit save or duplicate submission.
+        titleFocused = false
+        Task { @MainActor in
+            await Task.yield()
+            await persist()
+        }
     }
 
     @MainActor private func persist() async {
-        guard canSave, controller.view?.markedTextRange == nil else { return }
-        saving = true; error = nil; defer { saving = false }
+        defer { saving = false }
+        guard !remoteDeleted else { return }
+        // Existing unchanged notes can always be closed with Save, but
+        // must not issue a redundant revision write or overwrite remotely.
+        if !dirty, let note {
+            if wasNewNote {
+                do { try onSaved(note) } catch { self.error = error.localizedDescription }
+            } else {
+                dismiss()
+            }
+            return
+        }
+        // The live stream can lag normal-route recovery by 15 seconds.
+        // An explicit Save checks the authenticated normal path now rather
+        // than disabling the button on a stale SSE status. Still no Bridge
+        // notebook mutations and no retry of an ambiguous write.
+        if sync.status == .directRequired {
+            guard await api.normalRouteAvailable() else {
+                error = "The normal server connection is unavailable. Your draft is preserved; retry Save when connected."
+                return
+            }
+        }
         let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = clean.isEmpty ? "Untitled" : clean
         do {

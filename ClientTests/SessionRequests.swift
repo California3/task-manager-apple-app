@@ -65,6 +65,16 @@ struct SessionRequests {
         let root = try TaskManagerAPI.serverURL("https://example.invalid/work/")
         let secret = UUID().uuidString
         let api = TaskManagerAPI(baseURL: root, token: secret, transport: transport)
+        Interceptor.pending.append { request in
+            try check(request.httpMethod == "POST" && request.url?.path == "/work/api/claudes/sample/sdk/message", "same Web SDK endpoint")
+            try check(request.timeoutInterval == 60, "allow cold runner startup without retry")
+            let parsed = try JSONSerialization.jsonObject(with: try payload(of: request) ?? Data()) as? [String:String]
+            try check(parsed == ["text":"cold fixture"], "exactly one unchanged SDK payload")
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        try await api.send("cold fixture", to: "sample")
+        try check(Interceptor.pending.isEmpty, "no additional dispatch")
+
         let targetMention = "00000000-0000-4000-8000-000000009001"
         let mentionDraft = "🍎 review @报告 then continue"
         let mentionCaret = NSRange(location: "🍎 review @报告".utf16.count, length: 0)
@@ -776,6 +786,7 @@ struct SessionRequests {
         try check(TaskManagerAPI.sendResultIsUncertain(URLError(.timedOut)), "timeout is not a definite rejection")
         try check(TaskManagerAPI.sendResultIsUncertain(TaskManagerAPI.Failure.http(503)), "gateway failure is not a definite rejection")
         try check(!TaskManagerAPI.sendResultIsUncertain(ChatFailure.resume), "explicit runner rejection is definite")
+        try check(!TaskManagerAPI.sendResultIsUncertain(TaskManagerAPI.BeforeDispatchFailure(underlying: URLError(.timedOut))), "timeout before POST is not uncertain")
 
         let thinking = #"{"type":"assistant","uuid":"public-think","message":{"content":[{"type":"thinking","thinking":"A public fixture summary."},{"type":"redacted_thinking","thinking":"Must not render","data":"opaque"},{"type":"text","text":"Final answer"}]}}"#
         let thought = try JSONDecoder().decode(ChatEvent.self, from: Data(thinking.utf8))
@@ -791,6 +802,15 @@ struct SessionRequests {
         try check(message.messageQuote == "> First line\n> Second line…", "quote captures two lines")
         let link = try api.messageLink(in: "session&private", messageID: "turn#1").unwrap()
         try check(link.absoluteString == "https://example.invalid/work/#tab=claudes&claude=session%26private&event=turn%231", "Web message deep link encodes isolated fragment values")
+        let notebookLink = try api.notebookLink("session-1").unwrap()
+        try check(notebookLink.absoluteString == "https://example.invalid/work/plugins/notebook/n/session-1",
+                  "Notebook permalink matches the desktop plugin and preserves the proxy path")
+        try check(api.notebookLink("../private") == nil && api.notebookLink("abc") == nil,
+                  "Notebook permalink rejects invalid note identifiers")
+        let unsafeLinkServer = TaskManagerAPI(baseURL: URL(string: "https://username:password@example.invalid/connect/relay?token=secret#fragment")!, token: "test")
+        let cleanLink = try unsafeLinkServer.notebookLink("session-1").unwrap()
+        try check(cleanLink.absoluteString == "https://example.invalid/connect/relay/plugins/notebook/n/session-1",
+                  "Notebook permalink excludes credentials, query and fragment")
         let source = try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"session-1","title":"Example","notes":"Earlier notes"}"#.utf8))
         let notesPath = "/work/plugins/notebook/api/notes"
         expect("POST", "/ensure-session", body: ["sid":"session-1","title":"Example","fallback_content":"Earlier notes"],

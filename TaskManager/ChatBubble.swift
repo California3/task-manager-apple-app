@@ -1,6 +1,39 @@
 import SwiftUI
+import Observation
 import UIKit
 import ImageIO
+
+/// The transcript parent observes only whether the transient row exists.
+/// Individual delta text belongs to the row renderer, not the entire
+/// conversation view. The authoritative accumulator still settles exactly
+/// against canonical events.
+@Observable final class LiveTranscriptPreview {
+    private var preview = StreamPreview()
+    private(set) var isEmpty = true
+
+    var text: String { preview.text }
+    var model: String? { preview.model }
+
+    func append(delta: String, model: String?) {
+        preview.append(delta: delta, model: model)
+        updatePresence()
+    }
+    func clear() {
+        preview.clear()
+        updatePresence()
+    }
+    func settle(with added: [ChatEvent]) {
+        preview.settle(with: added)
+        updatePresence()
+    }
+    func isOrphaned(snapshot: String, among turns: [ChatEvent]) -> Bool {
+        preview.isOrphaned(snapshot: snapshot, among: turns)
+    }
+    private func updatePresence() {
+        let empty = preview.isEmpty
+        if isEmpty != empty { isEmpty = empty }
+    }
+}
 
 /// The same turn renderer is used by the main session and the subagent page.
 /// The caller owns all mutations and the tool permission policy.
@@ -18,9 +51,16 @@ struct ChatTranscriptMessage<Tool: View>: View {
     var openWorker: ((Int) -> Void)? = nil
     var imageAPI: TaskManagerAPI? = nil
     var imageSessionID: String? = nil
+    var livePreview: LiveTranscriptPreview? = nil
     let tool: (ChatToolCall) -> Tool
 
     var body: some View {
+        // Read live text here, inside the individual row. All canonical
+        // turns keep their existing layout and stable identity.
+        let turn = livePreview.map {
+            ChatEvent(id: self.turn.id, uuid: nil, timestamp: "", role: "assistant",
+                      text: $0.text, model: $0.model ?? self.turn.model)
+        } ?? self.turn
         VStack(alignment: .leading, spacing: 0) {
             if turn.hasToolCalls || turn.hasThinking {
                 VStack(alignment: .leading, spacing: 4) {

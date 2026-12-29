@@ -14,13 +14,29 @@ enum BridgeMobileConnection {
         #endif
     }
 
-    static var canDiscover: Bool { debugFixture || BridgeSharedKeychain.accessGroup != nil }
+    static var supportsFallback: Bool {
+        #if targetEnvironment(macCatalyst)
+        false
+        #else
+        true
+        #endif
+    }
+    static var canDiscover: Bool { supportsFallback && (debugFixture || BridgeSharedKeychain.accessGroup != nil) }
+
+    /// Old local receipts remain discoverable in Settings after upgrading
+    /// Catalyst. This does not opt the Mac into Bridge traffic or discovery.
+    static func legacyReconciliationProfile(_ profile: CloudServerProfile?, sync: ServerProfileSync) -> CloudServerProfile? {
+        guard let profile, sync.bridgeAccountIdentity != nil else { return nil }
+        return sync.bridgeProfile(matching: profile) ?? profile
+    }
 
     static func fallbackEnabled(for profile: CloudServerProfile) -> Bool {
-        UserDefaults.standard.object(forKey: fallbackPrefix + profile.resolvedServerUUID.uuidString) as? Bool ?? true
+        guard supportsFallback else { return false }
+        return UserDefaults.standard.object(forKey: fallbackPrefix + profile.resolvedServerUUID.uuidString) as? Bool ?? true
     }
 
     static func setFallback(_ value: Bool, for profile: CloudServerProfile) {
+        guard supportsFallback else { return }
         UserDefaults.standard.set(value, forKey: fallbackPrefix + profile.resolvedServerUUID.uuidString)
     }
 
@@ -35,6 +51,16 @@ enum BridgeMobileConnection {
 
     static func wrap(_ direct: TaskManagerAPI, profile: CloudServerProfile?,
                      sync: ServerProfileSync) throws -> TaskManagerAPI {
+        #if targetEnvironment(macCatalyst)
+        // Catalyst is direct-only. Do not construct a cloud client, route
+        // coordinator, cache, discovery task, or per-write health preflight.
+        // Preserve the local ledger fence until earlier receipts are resolved.
+        guard let selected = legacyReconciliationProfile(profile, sync: sync),
+              let identity = sync.bridgeAccountIdentity else { return direct }
+        let fence = LegacyBridgeDirectFence(journal: try BridgeJournal.local(identity: identity),
+                                            serverID: selected.resolvedServerUUID)
+        return direct.withDirectMutationFence { try await fence.check($0) }
+        #else
         guard !debugFixture, !direct.hasResourceRouter,
               let selected = eligibleProfile(profile, sync: sync),
               let identity = sync.bridgeAccountIdentity,
@@ -58,6 +84,7 @@ enum BridgeMobileConnection {
                                          probeNormalRoute: { await coordinator.checkNormalRoute() }, cacheID: coordinator.cacheID,
                                          bridgeMetrics: { await coordinator.diagnostics() },
                                          clearBridgeCache: { await coordinator.clearPresentationCache() })
+        #endif
     }
 
     /// For routes with a bootstrap handshake (Executor Lock), permit an
@@ -67,6 +94,9 @@ enum BridgeMobileConnection {
     static func connectConfigured(baseURL: URL, profile: CloudServerProfile?,
                                   sync: ServerProfileSync, proposed: CloudServerCredentialSet,
                                   normalProvider: @escaping @MainActor () async throws -> TaskManagerAPI) async throws -> TaskManagerAPI {
+        #if targetEnvironment(macCatalyst)
+        return try wrap(await normalProvider(), profile: profile, sync: sync)
+        #else
         do {
             let direct = try await normalProvider()
             return profile.map { credentialsMatch($0, sync: sync, proposed: proposed) } == true
@@ -102,6 +132,7 @@ enum BridgeMobileConnection {
                 bridgeMetrics: { await coordinator.diagnostics() },
                 clearBridgeCache: { await coordinator.clearPresentationCache() })
         }
+        #endif
     }
 
     static func discover(_ profile: CloudServerProfile, sync: ServerProfileSync) async throws -> [BridgeAvailability] {
@@ -117,6 +148,7 @@ enum BridgeMobileConnection {
     }
 
     static func discoverAll(sync: ServerProfileSync, excluding: BridgeRouteIdentity? = nil) async throws -> [BridgeAvailability] {
+        guard supportsFallback else { return [] }
         if debugFixture {
             guard sync.enabled else { return [] }
             let id = UUID(uuidString: "C0000000-0000-4000-8000-000000000001")!

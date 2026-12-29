@@ -487,7 +487,7 @@ private struct AppWindow: View {
                         do { try await client.checkConnection() }
                         catch {
                             guard id == workspaceID, activeRoute == .tailscale else { return }
-                            if client.hasResourceRouter && BridgeFailureClassifier.classify(error) == .networkUnavailable {
+                            if BridgeFailureClassifier.classify(error) == .networkUnavailable {
                                 return // retain the workspace for a verified route outage
                             }
                             detachTailnetServer(message: ServerRouteError.proxyUnavailable.localizedDescription)

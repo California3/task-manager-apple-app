@@ -499,10 +499,17 @@ private actor FakeBridge: BridgeClientTransport {
         catch { }
         let tlsCount = await f.1.count()
         precondition(tlsCount == 0)
+        f = fixture("tlsSend")
+        RouteFixture.reset(.untrusted)
+        do { _ = try await f.0.perform(send); preconditionFailure("TLS rejection accepted") }
+        catch { precondition(!TaskManagerAPI.sendResultIsUncertain(error)) }
+        precondition(RouteFixture.countWrites() == 0)
+        precondition(!TaskManagerAPI.sendResultIsUncertain(BridgeClientIssue.noBridge))
+        precondition(TaskManagerAPI.sendResultIsUncertain(BridgeClientIssue.resultPending(UUID())))
         f = fixture("writeDirect")
         RouteFixture.reset(.writeTimeout)
         do { _ = try await f.0.perform(send); preconditionFailure("timeout accepted as success") }
-        catch { }
+        catch { precondition(TaskManagerAPI.sendResultIsUncertain(error)) }
         let writeCount = await f.1.count()
         precondition(writeCount == 0 && RouteFixture.countWrites() == 1)
         f = fixture("writeBridged")
@@ -519,9 +526,26 @@ private actor FakeBridge: BridgeClientTransport {
         precondition(pendingMode == "offline", "A pending request cannot be reported as Bridged")
         RouteFixture.reset(.connected)
         do { _ = try await f.0.perform(send); preconditionFailure("replayed pending mutation") }
-        catch BridgeJournalError.unresolved { }
+        catch BridgeJournalError.unresolved(let id) {
+            precondition(!TaskManagerAPI.sendResultIsUncertain(BridgeJournalError.unresolved(id)))
+        }
         let pendingCount = await f.1.count()
         precondition(pendingCount == 1 && RouteFixture.countWrites() == 0)
+        // Catalyst direct-only path: no coordinator, no CloudKit sends,
+        // no health preflight. A pre-existing unresolved session stays fenced.
+        let directFence = LegacyBridgeDirectFence(journal: f.2, serverID: route.serverID)
+        let directOnly = client.withDirectMutationFence { try await directFence.check($0) }
+        precondition(!directOnly.hasResourceRouter)
+        do { try await directOnly.send("new attempt", to: "sid"); preconditionFailure("old ticket bypassed") }
+        catch { precondition(!TaskManagerAPI.sendResultIsUncertain(error)) }
+        precondition(RouteFixture.countWrites() == 0)
+        try await directOnly.send("other session", to: "other-sid")
+        precondition(RouteFixture.countWrites() == 1)
+        let stillPending = await f.1.count()
+        precondition(stillPending == pendingCount)
+        RouteFixture.reset(.connected)
+        print("PASS direct-only Catalyst path has no Bridge preflight or new CloudKit writes; legacy fence is session-scoped")
+
         let renameCall = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid"], query: [], method: "PATCH",
                    body: Data(#"{"title":"updated"}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
         let starCall = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","star"], query: [], method: "PATCH",

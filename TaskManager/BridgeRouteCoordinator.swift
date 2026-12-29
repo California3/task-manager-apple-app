@@ -5,6 +5,23 @@ import CryptoKit
 import Security
 import OSLog
 
+// A fence rejection happens before reserving or dispatching the NEW request.
+// Do not report the new message as ambiguous merely because the previous one is.
+extension BridgeJournalError: TaskManagerAPI.DefinitelyNotDispatched {
+    var definitelyNotDispatched: Bool {
+        if case .unresolved = self { return true }
+        return false
+    }
+}
+
+extension BridgeClientIssue: TaskManagerAPI.DefinitelyNotDispatched {
+    var definitelyNotDispatched: Bool {
+        // No Bridge is selected only during preparation, not receipt polling.
+        if case .noBridge = self { return true }
+        return false
+    }
+}
+
 enum BridgeRoutingError: LocalizedError {
     case unsupported, accountChanged, unavailable
     var errorDescription: String? {
@@ -91,6 +108,32 @@ enum BridgeCallMapping {
         guard call.segments.count >= 3, call.segments[0...1] == ["api", "claudes"],
               !BridgeReadResource.reservedIDs.contains(call.segments[2]) else { return nil }
         return call.segments[2]
+    }
+}
+
+/// macOS never calls CloudKit to deliver new requests. Only the local,
+/// pre-existing ledger can fence duplicate mutations; independent verified
+/// metadata setters retain their existing narrow exception.
+struct LegacyBridgeDirectFence {
+    let journal: BridgeJournal
+    let serverID: UUID
+
+    func check(_ call: TaskManagerAPI.ResourceCall) async throws {
+        guard call.httpMethod.uppercased() != "GET",
+              !(BridgeCallMapping.operation(call).map { !$0.0.isMutation } ?? false) else { return }
+        let sid = BridgeCallMapping.sessionID(call)
+        do { try await journal.assertNoUnresolvedMutation(serverID: serverID, sessionID: sid) }
+        catch BridgeJournalError.unresolved(let id) {
+            guard let setter = BridgeCallMapping.operation(call)?.1.nativeMutation,
+                  setter.resource.isIndependentSessionMetadata else { throw BridgeJournalError.unresolved(id) }
+            if setter.resource == .moveGroup {
+                guard let body = setter.body,
+                      let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                      Set(fields.keys) == ["group_id", "expected_group_id"],
+                      fields.values.allSatisfy({ $0 is String || $0 is NSNull }) else { throw BridgeJournalError.unresolved(id) }
+            }
+            try await journal.assertNoUnresolvedDirectMetadataMutation(serverID: serverID, sessionID: sid, resource: setter.resource)
+        }
     }
 }
 
@@ -696,9 +739,18 @@ actor BridgeRouteCoordinator {
                 recordDirect(.connected)
             } catch {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
-                    recordDirect(.offline); invalidateReads(); throw error
+                    recordDirect(.offline); invalidateReads()
+                    if BridgeCallMapping.operation(call)?.0 == .sendMessage {
+                        throw TaskManagerAPI.BeforeDispatchFailure(underlying: error)
+                    }
+                    throw error
                 }
-                guard recordNetworkUnavailable(epoch: epoch) else { throw error }
+                guard recordNetworkUnavailable(epoch: epoch) else {
+                    if BridgeCallMapping.operation(call)?.0 == .sendMessage {
+                        throw TaskManagerAPI.BeforeDispatchFailure(underlying: error)
+                    }
+                    throw error
+                }
                 return try await throughBridge(call)
             }
             return try await connected.directResourceResponse(call)
@@ -790,7 +842,13 @@ actor BridgeRouteCoordinator {
     }
 
     private func throughBridge(_ call: TaskManagerAPI.ResourceCall) async throws -> TaskManagerAPI.ResourceResult {
-        try await ensureBridgeStillAuthorized()
+        do { try await ensureBridgeStillAuthorized() }
+        catch {
+            if BridgeCallMapping.operation(call)?.0 == .sendMessage {
+                throw TaskManagerAPI.BeforeDispatchFailure(underlying: error)
+            }
+            throw error
+        }
         guard let (operation, payload) = BridgeCallMapping.operation(call) else { throw BridgeRoutingError.unsupported }
         guard !operation.isMutation else {
             return try await executeBridge(operation: operation, payload: payload, timeout: call.timeout)

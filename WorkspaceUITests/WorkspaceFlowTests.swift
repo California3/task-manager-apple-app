@@ -1648,6 +1648,64 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNotebookImmediateSaveAndCopyLink() async throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000125002"
+        let app = try openChat(landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               fixture: fixture, needsLive: false, fixturePort: 18572)
+        let moreSide = app.buttons["workspace-side-tab-more"]
+        let more = moreSide.exists ? moreSide : app.tabBars.buttons["More"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10)); more.tap()
+        let notebook = app.buttons["more-module-notebook"]
+        if !notebook.isHittable { app.swipeUp() }
+        XCTAssertTrue(notebook.waitForExistence(timeout: 10)); notebook.tap()
+        let folder = app.buttons["notebook-folder-work"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 12)); folder.tap()
+        let entry = app.descendants(matching: .any)["notebook-note-sample"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 15))
+        if !app.staticTexts["Fixture Session Note"].exists || !app.buttons["notebook-edit-note"].exists { entry.tap() }
+        let edit = app.buttons["notebook-edit-note"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 12))
+        let base = "http://127.0.0.1:18572/test-\(try XCTUnwrap(UUID(uuidString: fixture)).uuidString)"
+        func noteStatus() async throws -> [String: Any] {
+            var request = URLRequest(url: try XCTUnwrap(URL(string: base + "/api/fixture-notebook-status")))
+            request.setValue("Bearer simulator-only", forHTTPHeaderField: "Authorization")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String:Any])
+            return try XCTUnwrap(body["note"] as? [String:Any])
+        }
+        let initial = try await noteStatus()
+        edit.tap()
+        let save = app.buttons["notebook-editor-save"]
+        XCTAssertTrue(save.waitForExistence(timeout: 8))
+        XCTAssertTrue(save.isEnabled, "Existing unchanged notes have a usable Save action.")
+        save.tap()
+        XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        let afterNoop = try await noteStatus()
+        XCTAssertEqual(initial["rev"] as? Int, afterNoop["rev"] as? Int, "Unchanged Save never writes a new revision.")
+
+        edit.tap()
+        let title = app.textFields["notebook-editor-title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 8))
+        XCTAssertTrue(save.isEnabled)
+        title.tap(); title.typeText(" Immediate")
+        XCTAssertTrue(save.isEnabled)
+        save.tap()
+        XCTAssertTrue(app.staticTexts["Fixture Session Note Immediate"].waitForExistence(timeout: 12))
+        let after = try await noteStatus()
+        XCTAssertEqual(after["title"] as? String, "Fixture Session Note Immediate")
+        XCTAssertEqual(after["rev"] as? Int, (initial["rev"] as? Int ?? 0) + 1)
+
+        let actions = app.buttons["Note actions"]
+        XCTAssertTrue(actions.waitForExistence(timeout: 5)); actions.tap()
+        let copy = app.buttons["notebook-copy-link"].firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 5)); copy.tap()
+        // Verify the exact actual simulator pasteboard from the host (not
+        // another iOS app, which is not authorized to read that pasteboard).
+        print("NOTEBOOK_COPY_EXPECTED=\(base)/plugins/notebook/n/sample")
+    }
+
+    @MainActor
     func testConversationActionsDoNotDuplicateSessionTools() throws {
         let app = try openChat()
         let workers = app.buttons["composer-workers"]
@@ -2003,6 +2061,34 @@ final class WorkspaceFlowTests: XCTestCase {
         waitForValue("Water seedlings", in: editor)
     }
 
+    @MainActor private func tapSettledSend(_ app: XCUIApplication, composer: XCUIElement, message: String) {
+        let send = app.buttons["chat-send"]
+        let keyboard = app.keyboards.firstMatch
+        var lastFrame: CGRect?
+        var stableSince: Date?
+        // The iPad keyboard can still finish reflowing after typing. Click
+        // the actual user-visible button only after it is stable and clear
+        // of the software keyboard, never substitute an alternate send.
+        waitUntil("Send is enabled and stably positioned above the keyboard") {
+            guard send.exists, send.isHittable, send.isEnabled,
+                  (composer.value as? String)?.contains(message) == true else {
+                stableSince = nil; lastFrame = nil; return false
+            }
+            let frame = send.frame
+            guard !keyboard.exists || frame.maxY <= keyboard.frame.minY + 2 else {
+                stableSince = nil; lastFrame = nil; return false
+            }
+            if let previous = lastFrame,
+               abs(previous.minY - frame.minY) < 1, abs(previous.minX - frame.minX) < 1,
+               abs(previous.width - frame.width) < 1, abs(previous.height - frame.height) < 1 {
+                return stableSince.map { Date().timeIntervalSince($0) >= 0.6 } ?? false
+            }
+            lastFrame = frame; stableSince = Date()
+            return false
+        }
+        send.tap()
+    }
+
     @MainActor private func waitUntil(_ message: String, file: StaticString = #filePath,
                                       line: UInt = #line, _ condition: () -> Bool) {
         let deadline = Date.now.addingTimeInterval(12)
@@ -2273,7 +2359,7 @@ final class WorkspaceFlowTests: XCTestCase {
         composer.tap()
         let message = "preview " + UUID().uuidString.prefix(8)
         composer.typeText(message)
-        app.buttons["chat-send"].tap()
+        tapSettledSend(app, composer: composer, message: message)
 
         let preview = app.descendants(matching: .any).matching(identifier: "chat-stream-preview").firstMatch
         XCTAssertTrue(preview.waitForExistence(timeout: 10), "A partial reply must stream into the session.")
@@ -2310,7 +2396,7 @@ final class WorkspaceFlowTests: XCTestCase {
         composer.tap()
         let message = "retry " + UUID().uuidString.prefix(8)
         composer.typeText(message)
-        app.buttons["chat-send"].tap()
+        tapSettledSend(app, composer: composer, message: message)
 
         let notSent = app.staticTexts["Not sent"].firstMatch
         XCTAssertTrue(notSent.waitForExistence(timeout: 15), "A failed send must surface as Not sent.")
