@@ -6483,6 +6483,55 @@ final class WorkspaceFlowTests: XCTestCase {
 
 
     @MainActor
+    func testSessionOverflowOpensModelAndInsightsDirectly() throws {
+        let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad,
+                               needsLive: false)
+        func choose(_ id: String) {
+            let menu = app.buttons["Conversation actions"].firstMatch
+            XCTAssertTrue(menu.waitForExistence(timeout: 10), app.debugDescription)
+            menu.tap()
+            let item = app.buttons[id].firstMatch
+            XCTAssertTrue(item.waitForExistence(timeout: 8), app.debugDescription)
+            waitUntil("The actual menu action is hittable.") { item.isHittable }
+            item.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.5)).tap()
+        }
+        choose("chat-menu-model")
+        let model = app.buttons["model-browser-choice-harbor"].firstMatch
+        XCTAssertTrue(model.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.buttons["session-model-picker"].exists, "The first page is the model catalog.")
+        capture("Session overflow — direct native model browser")
+        XCTAssertTrue(app.buttons["model-browser-close"].exists)
+        app.buttons["model-browser-close"].tap()
+        choose("chat-menu-model")
+        XCTAssertTrue(model.waitForExistence(timeout: 15))
+        model.tap()
+        app.buttons["model-browser-use"].tap()
+        let apply = app.buttons["session-model-apply"].firstMatch
+        XCTAssertTrue(apply.waitForExistence(timeout: 10), app.debugDescription)
+        let current = app.descendants(matching: .any).matching(identifier: "session-model-current").firstMatch
+        waitForValue("orbit", in: current)
+        XCTAssertTrue(apply.isEnabled)
+        apply.tap()
+        let confirm = app.buttons["Confirm model change"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 8)); confirm.tap()
+        waitForValue("harbor", in: current)
+        app.buttons["Done"].firstMatch.tap()
+
+        choose("chat-menu-insights")
+        let context = app.descendants(matching: .any)["session-context-used"].firstMatch
+        XCTAssertTrue(context.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertFalse(app.buttons["session-model-picker"].exists, "Insights is not general settings.")
+        XCTAssertFalse(app.buttons["session-compact"].exists)
+        XCTAssertTrue(app.navigationBars["Insights"].exists)
+        let usage = app.descendants(matching: .any)["session-usage-total"].firstMatch
+        if !usage.isHittable { app.swipeUp() }
+        XCTAssertTrue(usage.waitForExistence(timeout: 10))
+        capture("Session overflow — direct context and usage Insights")
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["chat-composer"].firstMatch.waitForExistence(timeout: 8))
+    }
+
+    @MainActor
     func testSessionOverflowKeepTitleAndShareReview() throws {
         let fixture = String(UUID().uuidString.prefix(23)) + "-000000000386"
         let app = try openChat("sample", landscape: UIDevice.current.userInterfaceIdiom == .pad,

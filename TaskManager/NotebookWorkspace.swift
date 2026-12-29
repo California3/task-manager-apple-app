@@ -26,6 +26,7 @@ struct NotebookWorkspace: View {
     @State private var folderEdit: FolderEdit?
     @State private var folderName = ""
     @State private var folderToDelete: TaskManagerAPI.NotebookFolder?
+    @State private var editorToolbarIsolation = false
     @State private var newNote = false
     @State private var listRevision = UUID()
     @State private var resolvedHomeTarget = false
@@ -84,8 +85,29 @@ struct NotebookWorkspace: View {
     private var regularBrowsing: Bool { horizontalSizeClass != .compact }
     private var libraryCanvas: Color { regularBrowsing ? palette.directory : palette.grouped }
 
+    // Match Artifact's desktop isolation: project the covered split to the
+    // two-column title slot without changing the user's folder visibility.
+    private var effectiveVisibility: Binding<NavigationSplitViewVisibility> {
+        guard WorkspaceDesktopHost.isCatalyst else { return $visibility }
+        return Binding(get: {
+            guard editorToolbarIsolation else { return visibility }
+            return visibility == .detailOnly ? .detailOnly : .doubleColumn
+        }, set: { value in
+            if !editorToolbarIsolation { visibility = value }
+        })
+    }
+
+    private func isolateEditorToolbar(_ isolate: Bool) {
+        guard WorkspaceDesktopHost.isCatalyst else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            editorToolbarIsolation = isolate
+        }
+    }
+
     var body: some View {
-        NavigationSplitView(columnVisibility: $visibility, preferredCompactColumn: $compactColumn) {
+        NavigationSplitView(columnVisibility: effectiveVisibility, preferredCompactColumn: $compactColumn) {
             List {
                 Section("Library") {
                     scopeRow(.all, title: "All Notes", icon: "note.text", count: entries.count)
@@ -205,7 +227,7 @@ struct NotebookWorkspace: View {
                     ToolbarItem(placement: .cancellationAction) { closeButton }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("New Note", systemImage: "square.and.pencil") { newNote = true }
+                    Button("New Note", systemImage: "square.and.pencil") { isolateEditorToolbar(true); newNote = true }
                         .accessibilityIdentifier("notebook-new-note")
                 }
             }
@@ -214,7 +236,7 @@ struct NotebookWorkspace: View {
             NavigationStack {
                 if let selected {
                     NotebookDetail(api: api, id: selected, session: session?.id == selected ? session : nil,
-                                   folders: folders, sync: sync, onChange: { listRevision = UUID() },
+                                   folders: folders, sync: sync, isolateEditorToolbar: isolateEditorToolbar, onChange: { listRevision = UUID() },
                                    onDelete: { self.selected = nil; listRevision = UUID(); compactColumn = .content })
                     .id(selected)
                 } else {
@@ -280,7 +302,7 @@ struct NotebookWorkspace: View {
         } message: { item in
             Text("Delete “\(item.name)”? Its notes will be moved to Unfiled.")
         }
-        .fullScreenCover(isPresented: $newNote) {
+        .fullScreenCover(isPresented: $newNote, onDismiss: { isolateEditorToolbar(false) }) {
             NotebookEditor(api: api, note: nil, folder: folder?.folderID, name: "New Note", sync: sync) { result in
                 guard let id = result.id else { throw TaskManagerAPI.Failure.invalidResponse }
                 selected = id
@@ -400,6 +422,7 @@ private struct NotebookDetail: View {
     let session: Conversation?
     let folders: [TaskManagerAPI.NotebookFolder]
     let sync: NotebookLiveSync
+    let isolateEditorToolbar: (Bool) -> Void
     let onChange: () -> Void
     let onDelete: () -> Void
     @Environment(\.workspacePanePalette) private var palette
@@ -491,6 +514,7 @@ private struct NotebookDetail: View {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button("Edit Note", systemImage: "square.and.pencil") {
                         activeRead = UUID()
+                        isolateEditorToolbar(true)
                         editing = true
                     }
                         .disabled(note.rev == nil || mutating)
@@ -519,7 +543,7 @@ private struct NotebookDetail: View {
             if note != nil, sync.status == .directRequired { return }
             await load()
         }
-        .fullScreenCover(isPresented: $editing) {
+        .fullScreenCover(isPresented: $editing, onDismiss: { isolateEditorToolbar(false) }) {
             if let note {
                 NotebookEditor(api: api, note: note, folder: note.folder, name: "Edit Note", sync: sync) { saved in
                     // Refreshes from the detail are suspended while editing,

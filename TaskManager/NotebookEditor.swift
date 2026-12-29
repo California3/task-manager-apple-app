@@ -108,19 +108,9 @@ struct NotebookEditor: View {
                 .onChange(of: wide) { _, isWide in if !isWide && mode == .split { mode = .markdown } }
             }
             .workspacePaneCanvas(palette.detail)
-            .navigationTitle(WorkspaceDesktopHost.isCatalyst ? "" : name)
+            .navigationTitle(name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                #if targetEnvironment(macCatalyst)
-                // The independent editor can inherit a split view's
-                // principal title slot. Use the native leading toolbar
-                // item instead to place its heading next to window controls.
-                ToolbarItem(placement: .topBarLeading) {
-                    Text(name).font(.headline).lineLimit(1).fixedSize()
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("notebook-editor-window-title")
-                }
-                #endif
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { if dirty { discard = true } else { dismiss() } }.disabled(busy)
                 }

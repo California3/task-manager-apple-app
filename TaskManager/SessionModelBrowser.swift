@@ -7,6 +7,8 @@ struct SessionModelBrowser: View {
     let current: SessionModelChoice?
     let reload: @MainActor () async throws -> SessionModelCatalog
     let onUse: (SessionModelChoice, SessionModelCatalog) -> Void
+    let dismissOnUse: Bool
+    var useDisabled: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.workspacePanePalette) private var palette
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -31,11 +33,13 @@ struct SessionModelBrowser: View {
 
     init(runner: String, runnerLabel: String, catalog: SessionModelCatalog, choice: SessionModelChoice,
          current: SessionModelChoice? = nil, reload: @escaping @MainActor () async throws -> SessionModelCatalog,
-         onUse: @escaping (SessionModelChoice, SessionModelCatalog) -> Void) {
+         dismissOnUse: Bool = true, useDisabled: Bool = false, onUse: @escaping (SessionModelChoice, SessionModelCatalog) -> Void) {
         self.runnerLabel = runnerLabel
         self.current = current
         self.reload = reload
         self.onUse = onUse
+        self.dismissOnUse = dismissOnUse
+        self.useDisabled = useDisabled
         _catalog = State(initialValue: catalog)
         let groups = catalog.groups
         _groups = State(initialValue: groups)
@@ -425,7 +429,7 @@ struct SessionModelBrowser: View {
             }
             Divider()
             VStack(alignment: .leading, spacing: 10) {
-                Text(current == nil ? "Used when you create the session." : "Review and apply the change back in Session Details.")
+                Text(useDisabled ? "Model changes are currently unavailable; you can still browse the catalog." : (current == nil ? "Used when you create the session." : "Review and confirm the change before applying."))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 useButton(expanded: true)
@@ -475,6 +479,10 @@ struct SessionModelBrowser: View {
 
     private var compactActions: some View {
         VStack(alignment: .leading, spacing: 9) {
+            if useDisabled {
+                Text("Model changes are currently unavailable.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) {
                     compactSelection
@@ -513,15 +521,15 @@ struct SessionModelBrowser: View {
 
     private func useButton(expanded: Bool) -> some View {
         Button {
-            guard let selected else { return }
+            guard let selected, !useDisabled else { return }
             onUse(selected, catalog)
-            dismiss()
+            if dismissOnUse { dismiss() }
         } label: {
             Text("Use Model")
                 .frame(maxWidth: expanded ? .infinity : nil)
         }
         .buttonStyle(.borderedProminent)
-        .disabled(selected == nil || refreshing)
+        .disabled(selected == nil || refreshing || useDisabled)
         .accessibilityIdentifier("model-browser-use")
     }
 

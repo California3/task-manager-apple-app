@@ -1,5 +1,17 @@
 import SwiftUI
 
+enum SessionInfoDestination: String, Identifiable {
+    case settings, model, insights
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .settings: "Session settings"
+        case .model: "Session Model"
+        case .insights: "Insights"
+        }
+    }
+}
+
 struct SessionInfoView: View {
     let api: TaskManagerAPI
     let conversation: Conversation
@@ -8,6 +20,9 @@ struct SessionInfoView: View {
     private var busy: Bool { sending || streamBusy == true }
     @Binding var compactPending: Bool
     var embedded = false
+    var destination: SessionInfoDestination = .settings
+    var modelChanged: (() -> Void)? = nil
+    @State private var reviewModelSelection = false
     @Environment(\.dismiss) private var dismiss
     @State private var usage: ChatUsage?
     @State private var context: ChatContext?
@@ -58,24 +73,47 @@ struct SessionInfoView: View {
     }
 
     var body: some View {
-        if embedded { contents }
-        else {
-            NavigationStack {
-                contents.navigationTitle("Session settings")
-                    .toolbar { Button("Done") { dismiss() }.disabled(writing) }
+        ZStack {
+            // The menu's Model action starts with the actual browser rather
+            // than requiring another tap in general session settings.
+            if destination == .model, !reviewModelSelection,
+               let snapshot = state, let catalog, controls?.supports("model_set") == true,
+               catalog.catalogSource != "unsupported", snapshot.locked == false {
+                SessionModelBrowser(runner: snapshot.runner, runnerLabel: controls?.label ?? snapshot.runner,
+                                    catalog: catalog, choice: choice, current: SessionModelChoice(snapshot.model ?? ""), reload: {
+                    try await api.modelCatalog(for: snapshot, refresh: true)
+                }, dismissOnUse: false, useDisabled: blocked || (!snapshot.running && !snapshot.canSaveModelForResume)) { selection, refreshed in
+                    guard !blocked, state?.id == snapshot.id, state?.model == snapshot.model else { return }
+                    self.catalog = refreshed
+                    choice = selection
+                    reviewModelSelection = true
+                }
+            } else if embedded { contents }
+            else {
+                NavigationStack {
+                    contents.navigationTitle(destination.title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("Done") { dismiss() }.disabled(writing) }
+                }
             }
         }
+        .task { await reload() }
+        .onChange(of: busy) { _, active in
+            if !active { Task { await reload() } }
+        }
+        .interactiveDismissDisabled(writing)
     }
 
     private var contents: some View {
         Group {
-            if loadingControls && catalog == nil && (state == nil || controls?.supports("model_set") == true) && controlError == nil {
+            if loadingControls && catalog == nil && (state == nil || (destination != .insights && controls?.supports("model_set") == true)) && controlError == nil {
                 ProgressView("Loading session settings")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("session-settings-progress")
             } else {
                 List {
-                    Section("Session information") {
+                    if destination == .settings {
+                        Section("Session information") {
                         if let runner = state?.runner ?? conversation.runner {
                             LabeledContent("Runner", value: runner)
                         }
@@ -83,12 +121,21 @@ struct SessionInfoView: View {
                         if let isRunning {
                             LabeledContent("Status", value: isRunning ? "Running" : "Session paused")
                         }
+                        }
                     }
-                    controlSections
-                    reasoningSection
-                    SessionUsageSections(usage: usage, context: context, showsContext: state?.running == true && controls?.supports("context_usage") == true,
-                                         loading: loadingUsage, usageError: usageError, contextError: contextError)
-                    SessionDiagnosticsSection(api: api, session: conversation, active: state?.running == true && state?.locked == false)
+                    if destination != .insights { controlSections }
+                    if destination == .settings { reasoningSection }
+                    if destination != .model {
+                        SessionUsageSections(usage: usage, context: context, showsContext: state?.running == true && controls?.supports("context_usage") == true,
+                                             loading: loadingUsage, usageError: usageError, contextError: contextError)
+                        SessionDiagnosticsSection(api: api, session: conversation, active: state?.running == true && state?.locked == false)
+                    }
+                    if destination == .model, !loadingControls, (catalog == nil || controls?.supports("model_set") != true) {
+                        Section { Text("Model selection is unavailable for this runner.").foregroundStyle(.secondary) }
+                    }
+                    if destination == .insights, let controlError {
+                        Section { Text(controlError).foregroundStyle(.secondary); Button("Retry") { Task { await reload() } } }
+                    }
                 }
                 .widePageRail(.settings, paneOwnsBackground: embedded)
                 .scrollDismissesKeyboard(.interactively)
@@ -109,11 +156,6 @@ struct SessionInfoView: View {
                     choice = selection
                 }
             }
-        }
-        .interactiveDismissDisabled(writing)
-        .task { await reload() }
-        .onChange(of: busy) { _, active in
-            if !active { Task { await loadControls(); await refreshUsage() } }
         }
     }
 
@@ -147,7 +189,7 @@ struct SessionInfoView: View {
                 }
             }
         }
-        if let state, controls?.supports("compact") == true {
+        if destination == .settings, let state, controls?.supports("compact") == true {
             Section("Context management") {
                 Button("Compact context") { confirmingCompact = true }
                     .accessibilityIdentifier("session-compact")
@@ -256,7 +298,7 @@ struct SessionInfoView: View {
             receivedState = true
             state = snapshot
             controls = descriptor
-            if descriptor.supports("model_set") {
+            if destination != .insights, descriptor.supports("model_set") {
                 let options = try await api.modelCatalog(for: snapshot)
                 try Task.checkCancellation()
                 guard revision == loadRevision else { return }
@@ -310,10 +352,11 @@ struct SessionInfoView: View {
         do {
             try await api.changeModel(to: model, from: snapshot)
             notice = snapshot.running ? "Model change accepted." : "Model saved for next resume."
+            modelChanged?()
         } catch { notice = error.localizedDescription }
         writing = false
         await loadControls()
-        await refreshUsage()
+        if destination != .model { await refreshUsage() }
     }
 
     @MainActor private func applyEffort(_ snapshot: SessionControlState) async {
@@ -361,6 +404,6 @@ struct SessionInfoView: View {
 
     @MainActor private func reload() async {
         await loadControls()
-        await refreshUsage()
+        if destination != .model { await refreshUsage() }
     }
 }

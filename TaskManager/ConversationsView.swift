@@ -2146,6 +2146,7 @@ private struct TranscriptView: View {
     @State private var resuming = false
     @State private var serverStopped = false
     @State private var showsSessionDetails = false
+    @State private var focusedSessionInfo: SessionInfoDestination?
     @State private var showsNotebook = false
     @State private var showsWorkspaceFiles = false
     @State private var deferredWorkspaceFiles = false
@@ -3365,6 +3366,11 @@ private struct TranscriptView: View {
             onDetailSurface(presented)
             if !presented { revealTimelineAfterReturning() }
         }
+        .fullScreenCover(item: $focusedSessionInfo) { destination in
+            SessionInfoView(api: api, conversation: conversation, sending: $sending,
+                            streamBusy: $streamBusy, compactPending: $compactPending,
+                            destination: destination, modelChanged: { refreshSessionMenu(false) })
+        }
         .sheet(item: $sessionMenuPage) { item in
             SessionMenuView(api: api, session: conversation, page: item, changed: refreshSessionMenu)
         }
@@ -4217,6 +4223,12 @@ private struct TranscriptView: View {
         showsSessionDetails = true
     }
 
+    private func openFocusedSessionInfo(_ destination: SessionInfoDestination) {
+        guard focusedSessionInfo == nil else { return }
+        dismissComposerKeyboard()
+        focusedSessionInfo = destination
+    }
+
     private func askToForkSession() {
         composerFocused = false
         forkPoint = nil
@@ -4268,9 +4280,9 @@ private struct TranscriptView: View {
                 Button("Runner: \(conversation.runner ?? "Unknown")", systemImage: "bolt.circle") { presentSessionMenu(.runner) }
                     .accessibilityIdentifier("chat-menu-runner")
                 Button("Model: \(conversation.model.flatMap { $0.isEmpty ? nil : $0 } ?? "Default")",
-                       systemImage: "brain", action: openSessionSettings)
+                       systemImage: "brain") { openFocusedSessionInfo(.model) }
                     .accessibilityIdentifier("chat-menu-model")
-                Button("Insights", systemImage: "chart.bar", action: openSessionSettings)
+                Button("Insights", systemImage: "chart.bar") { openFocusedSessionInfo(.insights) }
                     .accessibilityIdentifier("chat-menu-insights")
                 Button("Auto-title…", systemImage: "sparkles") { presentSessionMenu(.autoTitle) }
                     .disabled(conversation.titleLocked != false)
