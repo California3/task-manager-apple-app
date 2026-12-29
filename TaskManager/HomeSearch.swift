@@ -306,7 +306,7 @@ struct HomeSearchView: View {
             // while avoiding edge-to-edge result rows on a desktop display.
             // The compact layout retains Apple's ordinary grouped margins.
             let inset = viewport.size.width >= 700
-                ? max(24, (viewport.size.width - 760) / 2)
+                ? max(24, (viewport.size.width - 800) / 2)
                 : 16
             VStack(spacing: 0) {
                 searchControls
@@ -323,9 +323,17 @@ struct HomeSearchView: View {
                         description: Text("Find chats, messages, pinned messages, Wiki pages, tasks, todos, files, inbox mail and notebook notes. Enter a term, then Search."))
                         .frame(maxWidth: 540)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
+                } else if viewport.size.width >= 700 {
+                    // Cap the list viewport, not its scroll-content margins.
+                    // Native inset-grouped rows then preserve their own safe
+                    // area and card gutters on every window, including Duo.
                     resultsList
-                        .contentMargins(.horizontal, inset, for: .scrollContent)
+                        .frame(maxWidth: 800)
+                        .frame(maxWidth: .infinity)
+                } else {
+                    // Match the Chats directory: preserve the native List's
+                    // safe-area-aware grouped card background and separators.
+                    resultsList
                 }
             }
         }

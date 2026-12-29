@@ -23,15 +23,29 @@ final class HomeDashboardTests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 8))
         let submit = app.buttons["home-global-search-submit"].firstMatch
         XCTAssertFalse(submit.isEnabled)
-        field.tap(); field.typeText("slow")
-        submit.tap()
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            // The iPad simulator intermittently waits 60 seconds for a
+            // nonexistent keyboard animation completion after separate
+            // type/tap actions. Use the native keyboard Search action,
+            // which dismisses the keyboard in the same input gesture.
+            if !app.keyboards.firstMatch.exists { field.tap() }
+            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
+            field.typeText("slow\n")
+        } else {
+            field.tap(); field.typeText("slow")
+            submit.tap()
+        }
         // Replacing a submitted query invalidates the entire old generation.
         field.tap()
         let clear = app.buttons["Clear search"].firstMatch
         if clear.exists { clear.tap() }
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 8))
-        field.tap(); field.typeText("needle")
-        submit.tap()
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            field.typeText("needle\n")
+        } else {
+            field.tap(); field.typeText("needle")
+            submit.tap()
+        }
         let list = app.descendants(matching: .any)["home-global-search-results"].firstMatch
         XCTAssertTrue(list.waitForExistence(timeout: 12))
         func hit(_ suffix: String) -> XCUIElement { app.buttons["home-search-hit-" + suffix].firstMatch }
@@ -45,6 +59,9 @@ final class HomeDashboardTests: XCTestCase {
         }
         let chat = hit("chats-sample")
         XCTAssertTrue(chat.waitForExistence(timeout: 18), app.debugDescription)
+        let searchBounds = XCTAttachment(screenshot: app.screenshot())
+        searchBounds.name = "Home search first grouped result and native controls"
+        searchBounds.lifetime = .keepAlways; add(searchBounds)
         if app.windows.firstMatch.frame.width >= 900 {
             // Results read as a centered column rather than a desktop-wide
             // row. Controls and results should occupy the same visual gutter.
