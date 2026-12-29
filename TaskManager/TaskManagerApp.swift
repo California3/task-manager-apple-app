@@ -386,7 +386,13 @@ private struct AppWindow: View {
                     let syncedCredentials = profile.flatMap { profileSync.credentials(for: $0) }
                     let privileges = restoredPrivileges(profile, synced: syncedCredentials)
                     activeRoute = savedRoute
-                    if savedRoute == .tailscale {
+                    if ServerConnectionSelection.saved(for: profile) == .bridge {
+                        guard let profile, let syncedCredentials else { throw BridgeRoutingError.bridgeUnavailable }
+                        // Restore the exact selected Bridge, even while the Mac
+                        // or its underlying normal connection is temporarily offline.
+                        api = try BridgeMobileConnection.explicitBridge(baseURL: url, profile: profile,
+                            sync: profileSync, proposed: syncedCredentials)
+                    } else if savedRoute == .tailscale {
                         guard tailnet.isAvailable else { throw ServerRouteError.unavailable }
                         restoringTailnet = true
                         tailnet.connect()
@@ -428,18 +434,23 @@ private struct AppWindow: View {
                 } catch { restoreMessage = error.localizedDescription }
             }
         }
-        // Keep normal-route recovery running even on an idle low-frequency
-        // page. currentRouteMode schedules a single throttled probe and
-        // returns immediately; the active-scene loop never powers a stream.
+        // Explicit Bridge only checks Bridge health, including after restore
+        // or returning to foreground. Offline retries stay on that route;
+        // do not materialize the normal provider or touch a raw transport.
         .task(id: "\(api?.bridgeCacheID?.uuidString ?? "")/\(scenePhase == .active)") {
             guard scenePhase == .active, let current = api, current.hasResourceRouter else { return }
+            var nextBridgeHealth = Date.distantPast
             while !Task.isCancelled {
-                _ = await current.currentRouteMode()
+                let mode = await current.currentRouteMode()
+                if current.usesExplicitBridge, mode != "bridged", Date() >= nextBridgeHealth {
+                    nextBridgeHealth = Date().addingTimeInterval(30)
+                    try? await current.checkConnection()
+                }
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
-        .task(id: api?.hasDeferredNormalRoute == true) {
-            while !Task.isCancelled, let current = api, current.hasDeferredNormalRoute {
+        .task(id: api?.hasDeferredNormalRoute == true && api?.usesExplicitBridge != true) {
+            while !Task.isCancelled, let current = api, current.hasDeferredNormalRoute, !current.usesExplicitBridge {
                 let generation = workspaceID
                 let restored = await current.materializedNormalRoute()
                 if let restored, workspaceID == generation, api?.hasDeferredNormalRoute == true {
@@ -452,7 +463,7 @@ private struct AppWindow: View {
         .onChange(of: tailnet.phase) { _, phase in
             if phase == .ready, restoringTailnet { Task { await restoreSavedTailnetServer() } }
             if phase == .disconnected || phase == .failed {
-                if activeRoute == .tailscale, api != nil {
+                if activeRoute == .tailscale, api != nil, api?.usesExplicitBridge != true {
                     detachTailnetServer(message: ServerRouteError.proxyUnavailable.localizedDescription)
                 }
                 if phase == .failed, restoringTailnet {
@@ -468,7 +479,7 @@ private struct AppWindow: View {
             }
             if phase == .active {
                 profileSync.refresh()
-                if activeRoute == .executorLock, let client = api {
+                if activeRoute == .executorLock, let client = api, !client.usesExplicitBridge {
                     let id = workspaceID
                     Task {
                         do { try await client.checkConnection() }
@@ -481,7 +492,7 @@ private struct AppWindow: View {
                     }
                 }
                 tailnet.resumeStatusPolling()
-                if activeRoute == .tailscale, let client = api {
+                if activeRoute == .tailscale, let client = api, !client.usesExplicitBridge {
                     let id = workspaceID
                     Task {
                         do { try await client.checkConnection() }
@@ -506,6 +517,7 @@ private struct AppWindow: View {
     }
 
     @MainActor private func detachTailnetServer(message: String) {
+        api?.revokeConnectionSelection()
         api?.transport.invalidateAndCancel()
         api = nil
         requestedNotification = nil
@@ -639,16 +651,17 @@ private struct AppWindow: View {
                        activeMode: { await api?.currentRouteMode() },
                        activeMetrics: { await api?.bridgeMetrics() },
                        clearLocalCache: { await api?.clearLocalBridgeCache() }) { client, route in
-            if activeRoute != .direct { api?.transport.invalidateAndCancel() }
+            api?.revokeConnectionSelection()
+            if activeRoute != .direct && api?.usesExplicitBridge != true { api?.transport.invalidateAndCancel() }
             restoringTailnet = false
             restoreMessage = nil
             activeRoute = route
-            if route != .tailscale { Task { await tailnet.disconnect() } }
+            if route != .tailscale || client.usesExplicitBridge { Task { await tailnet.disconnect() } }
             showingSettings = false
             savedServer = client.baseURL.absoluteString
             savedDemo = false
             showingDemo = false
-            selectedTab = .home
+            if api?.baseURL != client.baseURL { selectedTab = .home }
             api = client
             requestedNotification = nil
             requestedHomeModule = nil
@@ -657,7 +670,8 @@ private struct AppWindow: View {
             notificationWebPage = nil
             workspaceID = UUID()
         } onDemo: {
-            if activeRoute != .direct { api?.transport.invalidateAndCancel() }
+            api?.revokeConnectionSelection()
+            if activeRoute != .direct && api?.usesExplicitBridge != true { api?.transport.invalidateAndCancel() }
             restoringTailnet = false
             activeRoute = .direct
             Task { await tailnet.disconnect() }

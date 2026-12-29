@@ -568,9 +568,14 @@ final class WorkspaceFlowTests: XCTestCase {
         let profile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "cloud-fixture.invalid:7729")).firstMatch
         XCTAssertTrue(profile.waitForExistence(timeout: 8))
         profile.tap()
-        let fallback = app.switches["server-bridge-fallback"]
-        for _ in 0..<8 where !fallback.isHittable { app.swipeUp() }
-        XCTAssertTrue(fallback.waitForExistence(timeout: 12), app.debugDescription)
+        let picker = app.descendants(matching: .any)["server-connection-selection"].firstMatch
+        for _ in 0..<5 where !picker.isHittable { app.swipeUp() }
+        XCTAssertTrue(picker.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertFalse(app.switches["server-bridge-fallback"].exists)
+        picker.tap()
+        let bridgeChoice = app.buttons["iCloud Bridge"]
+        XCTAssertTrue(bridgeChoice.waitForExistence(timeout: 8), app.debugDescription)
+        bridgeChoice.tap()
         let fixtureHost = app.staticTexts["Mac Bridge QA Fixture"]
         // The diagnostics row can push the host below the visible viewport.
         for _ in 0..<5 where !fixtureHost.isHittable { app.swipeUp() }
@@ -578,14 +583,8 @@ final class WorkspaceFlowTests: XCTestCase {
         let availability = app.descendants(matching: .any)["server-bridge-availability"].firstMatch
         XCTAssertTrue(availability.exists)
         XCTAssertLessThan(availability.frame.height, 100, "Bridge status must remain a compact row")
-        // The simulator preserves the per-server opt-out across launches.
-        // Normalize only this synthetic fixture, then test the actual toggle.
-        if fallback.value as? String == "0" {
-            fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
-            waitForValue("1", in: fallback)
-        }
-        XCTAssertEqual(fallback.value as? String, "1")
-        capture("iCloud Bridge availability and fallback")
+        XCTAssertFalse(app.descendants(matching: .any)["server-connection-route"].exists)
+        capture("Explicit iCloud Bridge selection and availability")
         let diagnostics = app.descendants(matching: .any)["server-bridge-diagnostics"].firstMatch
         for _ in 0..<5 where !diagnostics.isHittable { app.swipeDown() }
         XCTAssertTrue(diagnostics.waitForExistence(timeout: 10))
@@ -596,11 +595,13 @@ final class WorkspaceFlowTests: XCTestCase {
         capture("Bridge local cache and transfer diagnostics")
         app.navigationBars["Bridge Diagnostics"].buttons.firstMatch.tap()
         XCTAssertTrue(app.navigationBars["Connect to Server"].waitForExistence(timeout: 10))
-        for _ in 0..<5 where !fallback.isHittable { app.swipeUp() }
-        for _ in 0..<5 where !fallback.isHittable { app.swipeDown() }
-        XCTAssertTrue(fallback.waitForExistence(timeout: 8))
-        fallback.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
-        waitForValue("0", in: fallback)
+        for _ in 0..<8 where !picker.isHittable { app.swipeDown() }
+        XCTAssertTrue(picker.isHittable)
+        picker.tap()
+        let normalChoice = app.buttons["Normal connection"]
+        XCTAssertTrue(normalChoice.waitForExistence(timeout: 8))
+        normalChoice.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["server-connection-route"].exists)
         // Switching to another address must not retain this Bridge grant.
         let address = app.textFields["Server URL"]
         for _ in 0..<8 where !address.isHittable { app.swipeDown() }
@@ -610,7 +611,58 @@ final class WorkspaceFlowTests: XCTestCase {
         }
         address.typeText("https://different-fixture.invalid")
         for _ in 0..<6 { app.swipeUp() }
-        XCTAssertFalse(app.switches["server-bridge-fallback"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["server-bridge-availability"].exists)
+        #endif
+    }
+
+    @MainActor
+    func testExplicitBridgeConnectAndRestoreSelection() throws {
+        #if targetEnvironment(simulator)
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_CLOUD_PROFILES"] = "1"
+        app.launchEnvironment["TM_UI_BRIDGE_FIXTURE"] = "1"
+        app.launchEnvironment["TM_UI_BRIDGE_EXPLICIT_CONNECT_FIXTURE"] = "1"
+        XCUIDevice.shared.orientation = .portrait
+        app.launch()
+        let servers = app.buttons["Saved servers"]
+        XCTAssertTrue(servers.waitForExistence(timeout: 15), app.debugDescription)
+        servers.tap()
+        let profile = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "bridge-connect-fixture.invalid:7729")).firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        profile.tap()
+        let picker = app.descendants(matching: .any)["server-connection-selection"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 8))
+        picker.tap()
+        let bridge = app.buttons["iCloud Bridge"]
+        XCTAssertTrue(bridge.waitForExistence(timeout: 8))
+        bridge.tap()
+        let connect = app.buttons["Connect"]
+        XCTAssertTrue(connect.isEnabled)
+        connect.tap()
+        let homeServer = app.descendants(matching: .any)["home-server"].firstMatch
+        if !homeServer.waitForExistence(timeout: 15) {
+            let error = app.descendants(matching: .any)["server-connection-error"].firstMatch
+            for _ in 0..<7 where !error.exists { app.swipeUp() }
+            XCTFail("Manual Bridge Connect did not finish: " + (error.exists ? error.label : app.debugDescription))
+            return
+        }
+        let connectedStatus = app.staticTexts.matching(NSPredicate(format: "label == %@", "Bridge · Connected")).firstMatch
+        XCTAssertTrue(connectedStatus.waitForExistence(timeout: 12), app.debugDescription)
+        capture("Explicit Bridge connected through synthetic health")
+        app.terminate()
+        app.launchArguments = ["-taskManagerDemo", "NO"]
+        app.launch()
+        XCTAssertTrue(homeServer.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(connectedStatus.waitForExistence(timeout: 12), app.debugDescription)
+        let settings = app.buttons["Connection Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 10), app.debugDescription)
+        settings.tap()
+        XCTAssertTrue(picker.waitForExistence(timeout: 12), app.debugDescription)
+        XCTAssertTrue(picker.staticTexts["iCloud Bridge"].exists ||
+                      (picker.value as? String ?? "").contains("iCloud Bridge"), app.debugDescription)
+        XCTAssertFalse(app.descendants(matching: .any)["server-connection-route"].exists)
+        capture("Explicit Bridge last successful selection restored")
         #endif
     }
 

@@ -457,6 +457,14 @@ struct HomeDashboardView: View {
         .onChange(of: openedMail) { _, route in
             if route == nil { detailShowsMailSettings = false }
         }
+        .task(id: api.usesExplicitBridge && isVisible && scenePhase == .active) {
+            guard api.usesExplicitBridge, isVisible, scenePhase == .active else { return }
+            while !Task.isCancelled {
+                let mode = await api.presentationRouteMode()
+                if cacheMode != mode { cacheMode = mode }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            }
+        }
         .task(id: isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil && !searchingWorkspace) {
             guard isVisible && scenePhase == .active && openedMail == nil && openedNote == nil && openedInspector == nil && !searchingWorkspace else { return }
             // Lifecycle-bound, read-only polling. Other tabs and background
@@ -586,13 +594,15 @@ struct HomeDashboardView: View {
                         .accessibilityAddTraits(.isHeader)
                     HStack(spacing: 6) {
                         Image(systemName: cacheMode == "cached" ? "clock.arrow.circlepath" :
-                                cacheMode == "bridged" ? "icloud" : "server.rack")
+                                (api.usesExplicitBridge || cacheMode == "bridged") ? "icloud" : "server.rack")
                             .foregroundStyle(.secondary)
                         Text(api.baseURL.host ?? "Task Manager")
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        if cacheMode == "bridged" || cacheMode == "cached" {
-                            Text(cacheMode == "cached" ? "Cached" : "Bridged")
+                        if api.usesExplicitBridge || cacheMode == "bridged" || cacheMode == "cached" {
+                            Text(api.usesExplicitBridge
+                                 ? (cacheMode == "bridged" ? "Bridge · Connected" : cacheMode == "cached" ? "Bridge · Cached" : "Bridge · Offline")
+                                 : (cacheMode == "cached" ? "Cached" : "Bridged"))
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.secondary)
                         }

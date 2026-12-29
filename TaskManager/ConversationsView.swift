@@ -2712,7 +2712,7 @@ private struct TranscriptView: View {
                 } else if let separateActionError {
                     WorkspaceStatusNotice(separateActionError, icon: "exclamationmark.circle")
                 } else if routeFailed {
-                    WorkspaceStatusNotice("Connection lost. Reconnecting…", icon: "wifi.slash",
+                    WorkspaceStatusNotice(api.usesExplicitBridge ? "Bridge connection lost. Reconnecting…" : "Connection lost. Reconnecting…", icon: "wifi.slash",
                                           identifier: "chat-stream-error", actionTitle: "Retry now",
                                           actionIdentifier: "chat-stream-reconnect", action: retryConversationConnection)
                 } else if let menuNotice {
@@ -2740,7 +2740,7 @@ private struct TranscriptView: View {
         let glassOverlap = immersive ? floatingFooterHeight : 0
         let canRecoverViewport = viewportRecoveryFailed && viewportMayBeBlank
         let initialFailure = initialHistoryError != nil && !history.loaded && !hasTranscriptContent
-        let routeUnavailable = BridgeRoutingError.unavailable.localizedDescription
+        let routeUnavailable = (api.usesExplicitBridge ? BridgeRoutingError.bridgeUnavailable : BridgeRoutingError.unavailable).localizedDescription
         let routeFailed = reconnecting || actionError == routeUnavailable || composerActionError == routeUnavailable
         let separateActionError = [actionError, composerActionError].compactMap { $0 }.first { $0 != routeUnavailable }
         let layout: AnyLayout
@@ -3220,10 +3220,10 @@ private struct TranscriptView: View {
                 if mode == "connected" || mode == "bridged" {
                     // This is a route-status error, not a failed/uncertain
                     // send receipt. Keep those per-message errors intact.
-                    if actionError == BridgeRoutingError.unavailable.localizedDescription {
+                    if actionError == (api.usesExplicitBridge ? BridgeRoutingError.bridgeUnavailable : BridgeRoutingError.unavailable).localizedDescription {
                         actionError = nil
                     }
-                    if composerActionError == BridgeRoutingError.unavailable.localizedDescription {
+                    if composerActionError == (api.usesExplicitBridge ? BridgeRoutingError.bridgeUnavailable : BridgeRoutingError.unavailable).localizedDescription {
                         composerActionError = nil
                     }
                     if mode == "connected", bridgePolling,
@@ -4544,7 +4544,7 @@ private struct TranscriptView: View {
         // transcript and force text/layout work for an identical snapshot.
         if history != snapshot { history = snapshot }
         initialHistoryError = nil
-        if actionError == BridgeRoutingError.unavailable.localizedDescription {
+        if actionError == (api.usesExplicitBridge ? BridgeRoutingError.bridgeUnavailable : BridgeRoutingError.unavailable).localizedDescription {
             let mode = await api.currentRouteMode()
             if mode == "connected" || mode == "bridged" { actionError = nil }
         }

@@ -380,6 +380,16 @@ struct TaskManagerAPI {
     private var normalRouteProbe: (() async -> Bool)? = nil
     private var normalRouteResolver: (() async -> TaskManagerAPI?)? = nil
     private(set) var hasDeferredNormalRoute = false
+    private final class ConnectionLease: @unchecked Sendable {
+        private let lock = NSLock()
+        private var open = true
+        var active: Bool { lock.lock(); defer { lock.unlock() }; return open }
+        func revoke() { lock.lock(); defer { lock.unlock() }; open = false }
+    }
+    private var connectionLease: ConnectionLease?
+    private var selectionActive: Bool { connectionLease?.active ?? true }
+    private(set) var usesExplicitBridge = false
+    private var revokeBridgeSelection: (@MainActor () -> Void)? = nil
     private var downloadRouter: ((DownloadCall) async throws -> Void)? = nil
 
     /// Attach a validated companion transport without changing existing
@@ -408,6 +418,26 @@ struct TaskManagerAPI {
         return copy
     }
 
+    func asExplicitBridge(revoke: @escaping @MainActor () -> Void) -> Self {
+        var copy = self
+        copy.usesExplicitBridge = true
+        copy.hasDeferredNormalRoute = true
+        copy.connectionLease = ConnectionLease()
+        copy.revokeBridgeSelection = revoke
+        return copy
+    }
+
+    func withNormalSelectionLease() -> Self {
+        var copy = self
+        if copy.connectionLease == nil { copy.connectionLease = ConnectionLease() }
+        return copy
+    }
+
+    @MainActor func revokeConnectionSelection() {
+        connectionLease?.revoke()
+        revokeBridgeSelection?()
+    }
+
     func matchesBridgeCacheUpdate(_ notification: Notification, resources: Set<String>) -> Bool {
         guard let bridgeCacheID, notification.object as? UUID == bridgeCacheID,
               let resource = notification.userInfo?["resource"] as? String else { return false }
@@ -423,9 +453,12 @@ struct TaskManagerAPI {
     }
 
     var hasResourceRouter: Bool { resourceRouter != nil }
-    func currentRouteMode() async -> String { await routeMode?() ?? "connected" }
+    func currentRouteMode() async -> String {
+        guard selectionActive else { return "offline" }; return await routeMode?() ?? "connected"
+    }
     /// Passive UI hint only; never use to authorize a request or mutation.
     func presentationRouteMode() async -> String {
+        guard selectionActive else { return "offline" }
         if let routePresentationMode { return await routePresentationMode() }
         return await currentRouteMode()
     }
@@ -435,17 +468,19 @@ struct TaskManagerAPI {
     /// regular recovery probe, even for a deferred Bridge-only presentation.
     /// It does not send a mutation or expose a raw transport.
     func retryNormalRoute() async {
-        guard !Task.isCancelled, let normalRouteProbe else { return }
+        guard !Task.isCancelled else { return }
+        if usesExplicitBridge { try? await checkConnection(); return }
+        guard let normalRouteProbe else { return }
         _ = await normalRouteProbe()
     }
     func normalRouteAvailable() async -> Bool {
         // A deferred value has no authenticated raw/web transport. The root
         // replaces it with materializedNormalRoute() before opening WebViews.
-        guard !hasDeferredNormalRoute else { return false }
+        guard selectionActive, !hasDeferredNormalRoute else { return false }
         return await normalRouteProbe?() ?? true
     }
     func materializedNormalRoute() async -> TaskManagerAPI? {
-        guard hasDeferredNormalRoute, let resolved = await normalRouteResolver?() else { return nil }
+        guard !usesExplicitBridge, hasDeferredNormalRoute, let resolved = await normalRouteResolver?() else { return nil }
         var result = resolved
         result.resourceRouter = resourceRouter
         result.routeMode = routeMode
@@ -1139,11 +1174,13 @@ struct TaskManagerAPI {
                           method: String = "GET", body: Data? = nil, to destination: URL) async throws {
         let call = DownloadCall(segments: segments, query: query, headers: headers, allowedStatuses: allowedStatuses,
                                 method: method, body: body, destination: destination)
+        guard selectionActive else { throw CancellationError() }
         if let downloadRouter { return try await downloadRouter(call) }
         try await directDownloadResource(call)
     }
 
     func directDownloadResource(_ call: DownloadCall, maxBytes: Int? = nil) async throws {
+        guard selectionActive, !usesExplicitBridge else { throw URLError(.unsupportedURL) }
         let (segments, query, headers, allowedStatuses, method, body, destination) =
             (call.segments, call.query, call.headers, call.allowedStatuses, call.method, call.body, call.destination)
         guard maxBytes.map({ $0 >= 0 }) ?? true, destination.isFileURL, (method == "GET" && body == nil) || (method == "POST" && body != nil),
@@ -2353,11 +2390,13 @@ struct TaskManagerAPI {
         let call = ResourceCall(segments: segments, query: query, method: method, body: body,
                                 contentType: contentType, headers: headers, rawText: rawText,
                                 timeout: timeout, includeToken: includeToken, bridgePresentationOnly: bridgePresentationOnly)
+        guard selectionActive else { throw CancellationError() }
         if let resourceRouter { return try await resourceRouter(call) }
         return try await directResourceResponse(call)
     }
 
     func directResourceResponse(_ call: ResourceCall) async throws -> ResourceResult {
+        guard selectionActive, !usesExplicitBridge else { throw URLError(.unsupportedURL) }
         if call.httpMethod.uppercased() != "GET", let directMutationFence { try await directMutationFence(call) }
         let (segments, query, method, body, contentType, headers, rawText, timeout, includeToken) =
             (call.segments, call.query, call.method, call.body, call.contentType, call.headers,
@@ -2444,7 +2483,7 @@ struct TaskManagerAPI {
     }
 
     private func makeRequest(_ segments: [String], query: [URLQueryItem], body: Data?, streaming: Bool = false) -> URLRequest? {
-        guard !hasDeferredNormalRoute else { return nil } // never send via the placeholder
+        guard selectionActive, !hasDeferredNormalRoute else { return nil } // never send via the placeholder or revoked route
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_~"))
         var path = ""
         for segment in segments {

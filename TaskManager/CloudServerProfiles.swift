@@ -3,6 +3,21 @@ import CryptoKit
 import Observation
 import Security
 
+/// Device-local transport choice, separate from the synced server route.
+enum ServerConnectionSelection: String, CaseIterable, Identifiable {
+    case normal, bridge
+    var id: String { rawValue }
+    var title: String { self == .bridge ? "iCloud Bridge" : "Normal connection" }
+    private static let prefix = "taskManager.connectionSelection.v1."
+    static func saved(for profile: CloudServerProfile?, defaults: UserDefaults = .standard) -> Self {
+        guard let profile else { return .normal }
+        return Self(rawValue: defaults.string(forKey: prefix + profile.credentialScope) ?? "") ?? .normal
+    }
+    func save(for profile: CloudServerProfile, defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.prefix + profile.credentialScope)
+    }
+}
+
 /// Only connection metadata. Credentials and current device selection are
 /// deliberately not representable in the cloud document.
 struct CloudServerProfile: Codable, Equatable, Identifiable {
@@ -246,8 +261,13 @@ final class ServerProfileSync {
     private var selectedIdentity: String?
 
     // A deterministic, non-networked store for simulator-only UI acceptance.
-    #if DEBUG && targetEnvironment(simulator)
-    private var mock: [String: Any]? = ProcessInfo.processInfo.environment["TM_UI_CLOUD_PROFILES"] == "1" ? [:] : nil
+    #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
+    private var mock: [String: Any]? = {
+        #if targetEnvironment(macCatalyst)
+        guard Bundle.main.bundleIdentifier == "com.california3.taskmanager.catalystqa" else { return nil }
+        #endif
+        return ProcessInfo.processInfo.environment["TM_UI_CLOUD_PROFILES"] == "1" ? [:] : nil
+    }()
     private var mockCredentials: [String: CloudServerCredentialSet] = [:]
     #endif
 
@@ -256,10 +276,12 @@ final class ServerProfileSync {
         self.cloud = cloud
         enabled = defaults.bool(forKey: Self.enabledKey)
         selectedIdentity = defaults.string(forKey: Self.identityKey)
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil {
-            enabled = false
-            let sample = CloudServerProfile(address: "http://cloud-fixture.invalid:7729", route: .socks5,
+            let autoEnable = ProcessInfo.processInfo.environment["TM_UI_BRIDGE_EXPLICIT_CONNECT_FIXTURE"] == "1"
+            enabled = autoEnable
+            if autoEnable { selectedIdentity = "fixture-account" }
+            let sample = CloudServerProfile(address: autoEnable ? "http://bridge-connect-fixture.invalid:7729" : "http://cloud-fixture.invalid:7729", route: .socks5,
                 proxy: ServerProxySettings(host: "proxy-fixture.invalid", port: "1080", username: "fixture-user"))
             mock?[sample.key] = try? JSONEncoder().encode(sample)
             mockCredentials[sample.credentialScope] = .init(token: "fixture-cloud-token", proxyPassword: "fixture-proxy-password")
@@ -268,21 +290,21 @@ final class ServerProfileSync {
     }
 
     private var dictionary: [String: Any] {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if let mock { return mock }
         #endif
         return cloud.dictionaryRepresentation
     }
 
     private func write(_ data: Data, key: String) {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { mock?[key] = data; return }
         #endif
         cloud.set(data, forKey: key)
     }
 
     private func synchronize() -> Bool {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { return true }
         #endif
         return cloud.synchronize()
@@ -291,7 +313,7 @@ final class ServerProfileSync {
     /// Keep the opt-in tied to the account present when the user enabled it.
     /// The opaque identity fingerprint stays on this device and is never uploaded.
     private func identity() -> String? {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { return "fixture-account" }
         #endif
         guard let token = FileManager.default.ubiquityIdentityToken,
@@ -334,7 +356,7 @@ final class ServerProfileSync {
             selectedIdentity = nil
         }
         enabled = value
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock == nil {
             defaults.set(value, forKey: Self.enabledKey)
             defaults.set(selectedIdentity, forKey: Self.identityKey)
@@ -449,21 +471,21 @@ final class ServerProfileSync {
     }
 
     private func readCredentials(_ profile: CloudServerProfile) throws -> CloudServerCredentialSet? {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { return mockCredentials[profile.credentialScope] }
         #endif
         return try SyncedServerCredential.read(profile)
     }
 
     private func writeCredentials(_ credentials: CloudServerCredentialSet, profile: CloudServerProfile) throws {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { mockCredentials[profile.credentialScope] = credentials; return }
         #endif
         try SyncedServerCredential.save(credentials, for: profile)
     }
 
     private func migrateNewPrivilegeFields(_ profile: CloudServerProfile) {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { return }
         #endif
         do {
@@ -482,7 +504,7 @@ final class ServerProfileSync {
     }
 
     private func migrateLocalCredentials(_ profile: CloudServerProfile) {
-        #if DEBUG && targetEnvironment(simulator)
+        #if DEBUG && (targetEnvironment(simulator) || targetEnvironment(macCatalyst))
         if mock != nil { return }
         #endif
         do {

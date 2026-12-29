@@ -1,5 +1,18 @@
 # Task Manager Apple App
 
+> **Independent connection selection (next client version):** iPhone, iPad and
+> Mac Catalyst choose Normal connection or iCloud Bridge explicitly in
+> Connect to Server. Normal is the migration default; previous automatic
+> fallback preferences are ignored. The last successful selection is stored
+> per device and exact saved profile. Bridge does not probe, reconnect through,
+> or materialize the normal route; Normal does not submit Bridge requests.
+> Both keep the original synced server route and credentials, since those
+> specify the Mac companion's path to the server. Existing pending-operation
+> fences remain in effect across selections. Interactive WebViews and live
+> streaming still require the user to choose Normal. Older build descriptions
+> below are historical and do not describe this independent selection.
+
+
 A native SwiftUI client for talking to agents on a Task Manager server. A new workspace opens **Home**; switching back from the background preserves the active tab. On iPhone, open **Chats** to choose a conversation, read earlier turns, send a message or create an SDK conversation. Long-press a session to rename or star it. The list menu filters starred sessions and switches servers. **Tasks** shows progress, recent logs and todos.
 
 In a chat, open **Conversation actions → Session information** to choose a model, select a supported 1M context window, inspect token and cost breakdowns, or request compact. Controls follow the selected runner’s advertised capabilities.

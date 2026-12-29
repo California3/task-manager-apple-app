@@ -5,6 +5,7 @@ private final class RouteFixture: URLProtocol, @unchecked Sendable {
     static let lock = NSLock()
     nonisolated(unsafe) static var behavior: Behavior = .connected
     nonisolated(unsafe) static var writes = 0
+    nonisolated(unsafe) static var allRequests = 0
     nonisolated(unsafe) static var healthDelay: TimeInterval = 0
     nonisolated(unsafe) static var delayedReadStarted = false
     nonisolated(unsafe) static var pendingDelayedRead: RouteFixture?
@@ -22,8 +23,11 @@ private final class RouteFixture: URLProtocol, @unchecked Sendable {
 
     static func reset(_ value: Behavior, healthDelay delay: TimeInterval = 0) {
         lock.lock(); defer { lock.unlock() }
-        behavior = value; writes = 0; healthDelay = delay
+        behavior = value; writes = 0; allRequests = 0; healthDelay = delay
         delayedReadStarted = false
+    }
+    static func countRequests() -> Int {
+        lock.lock(); defer { lock.unlock() }; return allRequests
     }
     static func countWrites() -> Int {
         lock.lock(); defer { lock.unlock() }
@@ -33,6 +37,7 @@ private final class RouteFixture: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         Self.lock.lock()
+        Self.allRequests += 1
         let value = Self.behavior
         let delay = Self.healthDelay
         let method = request.httpMethod ?? "GET"
@@ -211,6 +216,80 @@ private actor FakeBridge: BridgeClientTransport {
                    body: nil, contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
         let send = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid","sdk","message"], query: [], method: nil,
                    body: Data(#"{"text":"fixture"}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        // Explicit selection is independent of direct transport health.
+        RouteFixture.reset(.connected)
+        let explicitJournal = BridgeJournal(file: temporary.appendingPathComponent("explicit-bridge"))
+        let explicitCloud = FakeBridge(journal: explicitJournal)
+        var selected = true
+        let explicit = BridgeRouteCoordinator(bridgeOnly: route, cloud: explicitCloud, journal: explicitJournal,
+            identity: identity, identityCheck: { identity }, authorized: { selected }, cacheRefreshInterval: 0)
+        let explicitAPI = client.withResourceRouter({ try await explicit.perform($0) },
+            mode: { await explicit.currentMode() }, deferred: true)
+            .asExplicitBridge { selected = false }
+        let directAvailable = await explicit.checkNormalRoute()
+        let directResolved = await explicit.resolvedNormalClient()
+        let materialized = await explicitAPI.materializedNormalRoute()
+        let rawAvailable = await explicitAPI.normalRouteAvailable()
+        precondition(!directAvailable && directResolved == nil && materialized == nil && !rawAvailable)
+        do { _ = try await explicitAPI.directResourceResponse(read); fatalError("explicit client exposed direct transport") }
+        catch {}
+        _ = try await explicit.perform(read)
+        _ = await explicit.currentMode()
+        _ = try await explicit.perform(read)
+        let explicitMode = await explicit.currentMode()
+        precondition(explicitMode == "bridged")
+        precondition(RouteFixture.countRequests() == 0)
+        _ = try await explicit.perform(send)
+        precondition(RouteFixture.countRequests() == 0)
+        let explicitWrites = await explicitCloud.writes
+        precondition(explicitWrites == 1)
+        selected = false
+        do { _ = try await explicit.perform(send); fatalError("revoked selection dispatched") } catch {}
+        let revokedWrites = await explicitCloud.writes
+        precondition(revokedWrites == 1 && RouteFixture.countRequests() == 0)
+        print("PASS explicit Bridge never resolves, probes, or sends on normal transport; revoked selection cannot send")
+        // A submitted-but-unconfirmed Bridge write never replays through
+        // either transport, even when the normal endpoint is healthy.
+        RouteFixture.reset(.connected)
+        let pendingJournal = BridgeJournal(file: temporary.appendingPathComponent("explicit-pending"))
+        let pendingCloud = FakeBridge(journal: pendingJournal)
+        let pendingExplicit = BridgeRouteCoordinator(bridgeOnly: route, cloud: pendingCloud, journal: pendingJournal,
+            identity: identity, identityCheck: { identity }, authorized: { true })
+        await pendingCloud.holdPending()
+        do { _ = try await pendingExplicit.perform(send); fatalError("pending write succeeded") } catch {}
+        let submittedWrites = await pendingCloud.writes
+        precondition(submittedWrites == 1)
+        do { _ = try await pendingExplicit.perform(send); fatalError("uncertain write replayed") } catch {}
+        let repeatWrites = await pendingCloud.writes
+        precondition(repeatWrites == 1)
+        let pendingFence = LegacyBridgeDirectFence(journal: pendingJournal, serverID: route.serverID)
+        let normalAfterBridge = client.withDirectMutationFence { try await pendingFence.check($0) }
+        do { _ = try await normalAfterBridge.directResourceResponse(send); fatalError("switch bypassed pending write fence") } catch {}
+        precondition(RouteFixture.countRequests() == 0)
+        print("PASS uncertain Bridge write stays fenced after manual switch to a healthy Normal route")
+        let otherAccountRename = TaskManagerAPI.ResourceCall(segments: ["api","claudes","sid"], query: [], method: "PATCH",
+            body: Data(#"{"title":"next"}"#.utf8), contentType: nil, headers: [:], rawText: false, timeout: 1, includeToken: true)
+        try await pendingFence.check(otherAccountRename) // narrow verified normal metadata exception
+        do { try await pendingFence.checkStrict(otherAccountRename); fatalError("prior Bridge receipt bypassed by other-account metadata write") }
+        catch {}
+        try await pendingFence.checkStrict(read)
+        print("PASS another Bridge identity cannot bypass an unresolved prior ledger with metadata setters")
+
+
+        // An ordinary client does not invoke any Bridge operation, even on outage.
+        RouteFixture.reset(.offline)
+        do { _ = try await client.directResourceResponse(read); fatalError("offline normal route read succeeded") } catch {}
+        precondition(RouteFixture.countRequests() == 1)
+        let bridgeWritesAfterNormalFailure = await explicitCloud.writes
+        precondition(bridgeWritesAfterNormalFailure == 1)
+        print("PASS normal connection does not dispatch through Bridge on outage")
+        let revokedNormal = client.withNormalSelectionLease()
+        revokedNormal.revokeConnectionSelection()
+        RouteFixture.reset(.connected)
+        do { _ = try await revokedNormal.directResourceResponse(read); fatalError("revoked normal sent") } catch {}
+        precondition(RouteFixture.countRequests() == 0)
+        print("PASS route switching revokes the previous normal client's request lease")
+
         func fixture(_ name: String) -> (BridgeRouteCoordinator, FakeBridge, BridgeJournal) {
             let journal = BridgeJournal(file: temporary.appendingPathComponent(name))
             let bridge = FakeBridge(journal: journal)

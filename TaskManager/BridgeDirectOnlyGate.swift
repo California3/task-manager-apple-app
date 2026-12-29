@@ -14,15 +14,17 @@ struct BridgeDirectOnlyGate<Content: View>: View {
         } else {
             Group {
                 if ready { content() }
-                else if checking { ProgressView("Checking normal connection…") }
+                else if checking && !api.usesExplicitBridge { ProgressView("Checking normal connection…") }
                 else {
                     ContentUnavailableView {
                         Label("Normal connection required", systemImage: "network.slash")
                     } description: {
-                        Text("This web page needs a normal server connection. iCloud Bridge supports native requests, not interactive web content.")
+                        Text(api.usesExplicitBridge ? "Switch to Normal connection in Server Settings to open this web page." : "This web page needs a normal server connection. iCloud Bridge supports native requests, not interactive web content.")
                     } actions: {
-                        Button("Check connection") { Task { await check() } }
-                            .buttonStyle(.borderedProminent)
+                        if !api.usesExplicitBridge {
+                            Button("Check connection") { Task { await check() } }
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
                     .accessibilityIdentifier("bridge-direct-only")
                 }

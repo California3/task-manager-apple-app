@@ -15,6 +15,18 @@ import Foundation
         let identifiedBytes = try JSONEncoder().encode(identified)
         let decodedIdentity = try JSONDecoder().decode(CloudServerProfile.self, from: identifiedBytes)
         precondition(decodedIdentity.serverUUID == identified.serverUUID)
+        let testSuite = "tm.explicit.selection." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: testSuite)!
+        defer { defaults.removePersistentDomain(forName: testSuite) }
+        defaults.set(true, forKey: "taskManager.bridgeFallback.v1." + direct.resolvedServerUUID.uuidString)
+        precondition(ServerConnectionSelection.saved(for: direct, defaults: defaults) == .normal)
+        ServerConnectionSelection.bridge.save(for: direct, defaults: defaults)
+        precondition(ServerConnectionSelection.saved(for: direct, defaults: UserDefaults(suiteName: testSuite)!) == .bridge)
+        precondition(ServerConnectionSelection.saved(for: variant, defaults: defaults) == .normal)
+        precondition(ServerConnectionSelection.saved(for: nil, defaults: defaults) == .normal)
+        ServerConnectionSelection.normal.save(for: direct, defaults: defaults)
+        precondition(ServerConnectionSelection.saved(for: direct, defaults: defaults) == .normal)
+        print("PASS explicit selection persists locally, ignores legacy fallback grant and isolates transport fingerprints")
         let grants = [direct.resolvedServerUUID.uuidString: direct.credentialScope]
         precondition(CloudServerProfile.permitsHostGrant(direct, current: [direct], grants: grants,
                                                         currentAccount: "fixture", grantAccount: "fixture"))

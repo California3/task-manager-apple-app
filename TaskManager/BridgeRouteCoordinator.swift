@@ -23,12 +23,13 @@ extension BridgeClientIssue: TaskManagerAPI.DefinitelyNotDispatched {
 }
 
 enum BridgeRoutingError: LocalizedError {
-    case unsupported, accountChanged, unavailable
+    case unsupported, accountChanged, unavailable, bridgeUnavailable
     var errorDescription: String? {
         switch self {
         case .unsupported: "This operation requires the normal server connection."
         case .accountChanged: "iCloud account changed. Re-enable saved server synchronization."
         case .unavailable: "Neither the configured server route nor an enabled iCloud Bridge is available."
+        case .bridgeUnavailable: "The selected iCloud Bridge is unavailable. Check the Bridge or manually choose the normal connection."
         }
     }
 }
@@ -111,12 +112,22 @@ enum BridgeCallMapping {
     }
 }
 
-/// macOS never calls CloudKit to deliver new requests. Only the local,
+/// A normal-only connection never calls CloudKit to deliver new requests. Only the local,
 /// pre-existing ledger can fence duplicate mutations; independent verified
 /// metadata setters retain their existing narrow exception.
 struct LegacyBridgeDirectFence {
     let journal: BridgeJournal
     let serverID: UUID
+
+    /// Crossing a different account or server UUID is stricter than a
+    /// verified normal metadata update: no outstanding same-session write
+    /// is exempted when dispatching another Bridge mutation.
+    func checkStrict(_ call: TaskManagerAPI.ResourceCall) async throws {
+        guard call.httpMethod.uppercased() != "GET",
+              !(BridgeCallMapping.operation(call).map { !$0.0.isMutation } ?? false) else { return }
+        try await journal.assertNoUnresolvedMutation(serverID: serverID,
+                                                     sessionID: BridgeCallMapping.sessionID(call))
+    }
 
     func check(_ call: TaskManagerAPI.ResourceCall) async throws {
         guard call.httpMethod.uppercased() != "GET",
@@ -344,6 +355,7 @@ actor BridgeRouteCoordinator {
     private let route: BridgeRouteIdentity
     private var direct: TaskManagerAPI?
     private let normalProvider: (@MainActor () async throws -> TaskManagerAPI)?
+    private let bridgeOnly: Bool
     private var normalResolution: Task<TaskManagerAPI, Error>?
     private let cloud: any BridgeClientTransport
     private let journal: BridgeJournal
@@ -381,7 +393,7 @@ actor BridgeRouteCoordinator {
     }
 
     private func probeNormalRouteWhenDue() {
-        guard mode != .connected, directProbeAfter != .distantPast,
+        guard !bridgeOnly, mode != .connected, directProbeAfter != .distantPast,
               Date() >= directProbeAfter, recoveryProbe == nil else { return }
         directProbeAfter = Date().addingTimeInterval(60)
         let epoch = directEpoch
@@ -540,6 +552,7 @@ actor BridgeRouteCoordinator {
         self.route = route
         self.direct = direct
         self.normalProvider = nil
+        self.bridgeOnly = false
         self.cloud = cloud
         self.journal = journal
         self.identity = identity
@@ -559,6 +572,7 @@ actor BridgeRouteCoordinator {
         self.route = route
         self.direct = nil
         self.normalProvider = normalProvider
+        self.bridgeOnly = false
         self.cloud = cloud
         self.journal = journal
         self.identity = identity
@@ -571,7 +585,39 @@ actor BridgeRouteCoordinator {
         self.directProbeAfter = Date().addingTimeInterval(initialOutageCooldown)
     }
 
+    /// Explicit Bridge has no direct client or provider to materialize.
+    init(bridgeOnly route: BridgeRouteIdentity, cloud: any BridgeClientTransport,
+         journal: BridgeJournal, identity: String, identityCheck: @escaping @MainActor () -> String?,
+         authorized: @escaping @MainActor () -> Bool, cacheCredential: Data? = nil,
+         cacheRefreshInterval: TimeInterval = 15) {
+        self.route = route
+        self.bridgeOnly = true
+        self.direct = nil
+        self.normalProvider = nil
+        self.cloud = cloud
+        self.journal = journal
+        self.identity = identity
+        self.identityCheck = identityCheck
+        self.fallbackCheck = authorized
+        self.refreshInterval = cacheRefreshInterval
+        self.outageCooldown = 0
+        self.mode = .offline
+        self.directProbeAfter = .distantFuture
+        let disk = BridgePresentationDisk(identity: identity, route: route, credential: cacheCredential)
+        self.disk = disk
+        self.snapshotAfter = disk?.cutoff ?? .distantPast
+    }
+
+    func closeExplicitBridge() async {
+        guard bridgeOnly else { return }
+        directEpoch = UUID()
+        mode = .offline
+        invalidateReads(rejectEarlierSnapshots: false)
+        await cloud.clearPresentation(route: route)
+    }
+
     private func configuredClient() async throws -> TaskManagerAPI {
+        guard !bridgeOnly else { throw BridgeRoutingError.unsupported }
         if let direct { return direct }
         guard await identityCheck() == identity, let normalProvider else { throw BridgeRoutingError.accountChanged }
         // Actor reentrancy matters here: several list/health polls can all
@@ -592,7 +638,7 @@ actor BridgeRouteCoordinator {
     }
 
     func resolvedNormalClient() async -> TaskManagerAPI? {
-        guard Date() >= directProbeAfter || mode == .connected else { return nil }
+        guard !bridgeOnly, Date() >= directProbeAfter || mode == .connected else { return nil }
         guard await checkNormalRoute() else { return nil }
         return direct
     }
@@ -615,14 +661,14 @@ actor BridgeRouteCoordinator {
         }
         // Disabling Bridge must not disable recovery of the configured
         // route. Its independent authenticated health probe still runs.
-        if authorizedIdentity { probeNormalRouteWhenDue() }
+        if authorizedIdentity && !bridgeOnly { probeNormalRouteWhenDue() }
         return presentationMode()
     }
 
     /// Last reconciled UI status, without triggering another authorization or normal-route check.
     /// Only for passive presentation; requests still enforce current identity and fallback authorization.
     func presentationMode() -> String {
-        if mode == .offline, directProbeAfter != .distantPast,
+        if mode == .offline, (bridgeOnly || directProbeAfter != .distantPast),
            readCache.values.contains(where: { Date().timeIntervalSince($0.collected) < staleLifetime }) {
             return "cached"
         }
@@ -632,6 +678,7 @@ actor BridgeRouteCoordinator {
     /// A user opening a direct-only WebView can recheck the configured path
     /// without submitting a CloudKit request or bypassing auth.
     func checkNormalRoute() async -> Bool {
+        guard !bridgeOnly else { return false }
         let epoch = directEpoch
         do {
             try await configuredClient().checkConnection()
@@ -650,6 +697,15 @@ actor BridgeRouteCoordinator {
     func perform(_ call: TaskManagerAPI.ResourceCall) async throws -> TaskManagerAPI.ResourceResult {
         let isRead = call.httpMethod.uppercased() == "GET" ||
             (BridgeCallMapping.operation(call).map { !$0.0.isMutation } ?? false)
+        if bridgeOnly {
+            do { try await ensureBridgeStillAuthorized() }
+            catch {
+                if BridgeCallMapping.operation(call)?.0 == .sendMessage {
+                    throw TaskManagerAPI.BeforeDispatchFailure(underlying: error)
+                }
+                throw error
+            }
+        }
         // Before dispatch, refuse a mutation for a session whose earlier
         // bridged send is still uncertain even after the direct route recovers.
         if !isRead {
@@ -672,7 +728,7 @@ actor BridgeRouteCoordinator {
                 // a replay of a pending message. Permit only a verified
                 // normal route and only when no conflicting metadata write
                 // (including unknown older native tickets) is outstanding.
-                guard let setter = BridgeCallMapping.operation(call)?.1.nativeMutation,
+                guard !bridgeOnly, let setter = BridgeCallMapping.operation(call)?.1.nativeMutation,
                       setter.resource.isIndependentSessionMetadata else {
                     throw BridgeJournalError.unresolved(id)
                 }
@@ -706,6 +762,7 @@ actor BridgeRouteCoordinator {
         // Prevent an in-flight or warm pre-mutation read from being reused
         // after the operation returns, including an uncertain result.
         defer { if !isRead { invalidateReads() } }
+        if bridgeOnly { return try await throughBridge(call) }
         // A verified network outage is cached briefly to avoid waiting for a
         // 15-second failed direct timeout for every native list poll. On the
         // next poll after the deadline, probe the normal route again.
@@ -780,7 +837,7 @@ actor BridgeRouteCoordinator {
     }
 
     func download(_ call: TaskManagerAPI.DownloadCall) async throws {
-        if mode == .connected || Date() >= directProbeAfter {
+        if !bridgeOnly && (mode == .connected || Date() >= directProbeAfter) {
             let epoch = directEpoch
             do {
                 try await configuredClient().directDownloadResource(call)
@@ -795,7 +852,7 @@ actor BridgeRouteCoordinator {
         }
         let bridgeEpoch = directEpoch
         guard await identityCheck() == identity, await fallbackCheck() else {
-            recordBridge(.offline, epoch: bridgeEpoch); throw BridgeRoutingError.unavailable
+            recordBridge(.offline, epoch: bridgeEpoch); throw bridgeOnly ? BridgeRoutingError.bridgeUnavailable : BridgeRoutingError.unavailable
         }
         guard let spec = BridgeCallMapping.attachment(call) ?? BridgeCallMapping.mailAttachment(call)
         else { throw BridgeRoutingError.unsupported }
@@ -837,7 +894,7 @@ actor BridgeRouteCoordinator {
                 await cloud.clearPresentation(route: route)
             }
             if mode != .connected { mode = .offline }
-            throw BridgeRoutingError.unavailable
+            throw bridgeOnly ? BridgeRoutingError.bridgeUnavailable : BridgeRoutingError.unavailable
         }
     }
 
@@ -877,7 +934,7 @@ actor BridgeRouteCoordinator {
             }
         }
         if cacheable, let cached = readCache[key], now.timeIntervalSince(cached.collected) < allowedCacheAge(payload) {
-            let probeDue = now >= directProbeAfter
+            let probeDue = !bridgeOnly && now >= directProbeAfter
             if (now >= cached.refreshAfter || probeDue || cached.result.headers["X-TM-Bridge-Partial"] == "1"), inFlightReads[key] == nil,
                (refreshBackoff[key] ?? .distantPast) <= now {
                 _ = startRead(call, operation: operation, payload: payload, key: key,
@@ -1043,7 +1100,7 @@ actor BridgeRouteCoordinator {
         try await ensureBridgeStillAuthorized()
         // Recheck the original route asynchronously after a known outage.
         // Do not run another direct probe for every concurrent warm read.
-        if previousCollection != nil, Date() >= directProbeAfter {
+        if !bridgeOnly, previousCollection != nil, Date() >= directProbeAfter {
             directProbeAfter = Date().addingTimeInterval(60)
             do {
                 let started = Date()

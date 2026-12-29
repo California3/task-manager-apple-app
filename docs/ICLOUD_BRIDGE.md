@@ -1,5 +1,18 @@
 # iCloud Connect: development design
 
+> **Independent connection selection (next client version):** iPhone, iPad and
+> Mac Catalyst choose Normal connection or iCloud Bridge explicitly in
+> Connect to Server. Normal is the migration default; previous automatic
+> fallback preferences are ignored. The last successful selection is stored
+> per device and exact saved profile. Bridge does not probe, reconnect through,
+> or materialize the normal route; Normal does not submit Bridge requests.
+> Both keep the original synced server route and credentials, since those
+> specify the Mac companion's path to the server. Existing pending-operation
+> fences remain in effect across selections. Interactive WebViews and live
+> streaming still require the user to choose Normal. Older build descriptions
+> below are historical and do not describe this independent selection.
+
+
 Status: **signed Mac companion and Build 106 internal distribution IPA verified**. Based on Build 105. The physical cross-device test follows TestFlight installation.
 The existing Task Manager server and its data format are unchanged. The
 native macOS companion, not the iPad-compatible app, is the background host.
