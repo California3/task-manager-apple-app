@@ -47,7 +47,18 @@ private struct HomeMasonryLayout: Layout {
     let columns: Int
     let spacing: CGFloat
 
-    private func geometry(_ subviews: Subviews, width: CGFloat) -> (width: CGFloat, sizes: [CGSize], y: [CGFloat], height: CGFloat) {
+    typealias Grid = (width: CGFloat, sizes: [CGSize], y: [CGFloat], height: CGFloat)
+    struct Cache {
+        var width: CGFloat?
+        var columns: Int?
+        var spacing: CGFloat?
+        var grid: Grid?
+    }
+
+    func makeCache(subviews: Subviews) -> Cache { Cache() }
+    func updateCache(_ cache: inout Cache, subviews: Subviews) { cache = Cache() }
+
+    private func geometry(_ subviews: Subviews, width: CGFloat) -> Grid {
         let count = max(1, columns)
         let cellWidth = max(1, (width - CGFloat(count - 1) * spacing) / CGFloat(count))
         var heights = Array(repeating: CGFloat.zero, count: count)
@@ -63,7 +74,7 @@ private struct HomeMasonryLayout: Layout {
         return (cellWidth, sizes, positions, max(0, (heights.max() ?? 0) - spacing))
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
         let count = max(1, columns)
         let width: CGFloat
         if let proposed = proposal.width, proposed.isFinite {
@@ -72,11 +83,23 @@ private struct HomeMasonryLayout: Layout {
             width = max(1, (subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0) * CGFloat(count)
                 + CGFloat(count - 1) * spacing)
         }
-        return CGSize(width: width, height: geometry(subviews, width: width).height)
+        let grid = geometry(subviews, width: width)
+        // Size is measured for every fresh SwiftUI proposal. Reuse only
+        // this measurement for the matching immediate placement, not a
+        // future layout pass whose dynamic content may have changed.
+        cache = Cache(width: width, columns: columns, spacing: spacing, grid: grid)
+        return CGSize(width: width, height: grid.height)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let grid = geometry(subviews, width: bounds.width)
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        let grid: Grid
+        if let measured = cache.grid, cache.width == bounds.width,
+           cache.columns == columns, cache.spacing == spacing, measured.sizes.count == subviews.count {
+            grid = measured
+        } else {
+            grid = geometry(subviews, width: bounds.width)
+        }
+        cache = Cache()
         let count = max(1, columns)
         for (index, card) in subviews.enumerated() {
             let column = (card[HomeMasonryColumn.self] ?? index) % count

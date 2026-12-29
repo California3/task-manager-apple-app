@@ -5667,6 +5667,12 @@ final class WorkspaceFlowTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
         app.launchEnvironment["TM_UI_FIXTURE"] = "00000000-0000-4000-8000-000000000008"
+        if let port = ProcessInfo.processInfo.environment["TM_UI_FIXTURE_PORT"] {
+            app.launchEnvironment["TM_UI_FIXTURE_PORT"] = port
+        }
+        if ProcessInfo.processInfo.environment["TM_UI_FIXTURE_HTTP"] == "1" {
+            app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        }
         XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
         app.launch()
         selectChatsTab(in: app)

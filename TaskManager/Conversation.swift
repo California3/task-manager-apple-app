@@ -833,10 +833,10 @@ struct TranscriptNavigation {
 /// id first, so a replayed old turn never steals a newer local row. Local
 /// pending/failed echoes stay at the end of the transcript until their own
 /// canonical user event claims them (or the user abandons them).
-struct ConversationHistory {
+struct ConversationHistory: Equatable {
     private(set) var turns: [ChatEvent] = []
     private var indices: [String: Int] = [:]
-    private struct SendAnchor { var previousID: String? }
+    private struct SendAnchor: Equatable { var previousID: String? }
     private var sendAnchors: [String: SendAnchor] = [:]
     private(set) var toolResults: [String: ChatToolResult] = [:]
     private(set) var before: String?

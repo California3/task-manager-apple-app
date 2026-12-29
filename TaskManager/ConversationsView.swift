@@ -2724,8 +2724,13 @@ private struct TranscriptView: View {
                     historyTrackingPull = false
                 }
             }
-            .onScrollGeometryChange(for: TitleScrollSample.self) { TitleScrollSample($0) } action: { previous, current in
-                guard navigation.dragging else { return }
+            .onScrollGeometryChange(for: TitleScrollSample?.self) { geometry in
+                // Mac keeps its title in the toolbar permanently. Skip
+                // per-frame title geometry for that platform; the reading
+                // anchor and jump-to-latest observers remain independent.
+                WorkspaceDesktopHost.isMac ? nil : TitleScrollSample(geometry)
+            } action: { previous, current in
+                guard navigation.dragging, let previous, let current else { return }
                 // A LazyVStack revises its height estimate during real finger
                 // scrolling; only a viewport resize resets the direction.
                 guard previous.viewport == current.viewport else {
@@ -3064,10 +3069,13 @@ private struct TranscriptView: View {
         .onChange(of: paused || !supportsComposer) { _, unavailable in
             if unavailable { composerExpanded = false }
         }
-        .task(id: scenePhase) {
-            guard scenePhase == .active, api.hasResourceRouter else { return }
+        .task(id: scenePhase == .active && chatTabVisible) {
+            guard scenePhase == .active, chatTabVisible, api.hasResourceRouter else { return }
             while !Task.isCancelled {
-                let mode = await api.currentRouteMode()
+                // The workspace owns authoritative route recovery every
+                // five seconds. This only displays the reconciled hint and
+                // must not repeatedly read the account/keychain on main.
+                let mode = await api.presentationRouteMode()
                 if mode == "connected" || mode == "bridged" {
                     // This is a route-status error, not a failed/uncertain
                     // send receipt. Keep those per-message errors intact.
@@ -3077,7 +3085,8 @@ private struct TranscriptView: View {
                     if composerActionError == BridgeRoutingError.unavailable.localizedDescription {
                         composerActionError = nil
                     }
-                    if mode == "connected", bridgePolling {
+                    if mode == "connected", bridgePolling,
+                       await api.currentRouteMode() == "connected", !Task.isCancelled {
                         bridgePolling = false
                         reconnecting = false
                     }
@@ -4378,7 +4387,10 @@ private struct TranscriptView: View {
         // Select before the first page renders: eager layout must not mount
         // the offscreen image cells of a photo-heavy conversation first.
         if !history.loaded && !canMeasureEntireTranscript(snapshot.turns) { useLazyTranscript = true }
-        history = snapshot
+        // A read-only reconnect/receipt poll often yields exactly the
+        // transcript already displayed. Do not invalidate an entire native
+        // transcript and force text/layout work for an identical snapshot.
+        if history != snapshot { history = snapshot }
         initialHistoryError = nil
         if actionError == BridgeRoutingError.unavailable.localizedDescription {
             let mode = await api.currentRouteMode()

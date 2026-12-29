@@ -322,6 +322,16 @@ actor BridgeRouteCoordinator {
         directProbeAfter = .distantPast
     }
 
+    // A request that started before a newer authenticated observation
+    // cannot re-establish an outage or send work down the fallback route.
+    @discardableResult
+    private func recordNetworkUnavailable(epoch: UUID) -> Bool {
+        guard directEpoch == epoch else { return false }
+        if mode == .connected { mode = .offline }
+        directProbeAfter = Date().addingTimeInterval(outageCooldown)
+        return true
+    }
+
     private func recordBridge(_ next: BridgeConnectivity, epoch: UUID) {
         guard directEpoch == epoch, mode != .connected else { return }
         mode = next
@@ -579,6 +589,7 @@ actor BridgeRouteCoordinator {
     /// A user opening a direct-only WebView can recheck the configured path
     /// without submitting a CloudKit request or bypassing auth.
     func checkNormalRoute() async -> Bool {
+        let epoch = directEpoch
         do {
             try await configuredClient().checkConnection()
             guard !Task.isCancelled else { return false }
@@ -587,8 +598,7 @@ actor BridgeRouteCoordinator {
         } catch {
             guard !Task.isCancelled else { return false }
             if BridgeFailureClassifier.classify(error) == .networkUnavailable {
-                if mode == .connected { mode = .offline }
-                directProbeAfter = Date().addingTimeInterval(outageCooldown)
+                recordNetworkUnavailable(epoch: epoch)
             } else { recordDirect(.offline); invalidateReads() }
             return false
         }
@@ -665,7 +675,7 @@ actor BridgeRouteCoordinator {
             // An auth/TLS rejection resets the deadline and clears the cache.
             return try await throughBridge(call)
         }
-        if mode != .connected && Date() < directProbeAfter {
+        if isRead, mode != .connected && Date() < directProbeAfter {
             return try await throughBridge(call)
         }
         if !isRead {
@@ -673,21 +683,28 @@ actor BridgeRouteCoordinator {
             // mutation has been sent, its error is returned unchanged and
             // this method never sends a bridge copy.
             let connected: TaskManagerAPI
+            let epoch = directEpoch
             do {
                 connected = try await configuredClient()
-                try await connected.checkConnection()
+                // A passive list/stream failure may have set a 45-second
+                // cooldown even though the direct path has already recovered.
+                // User-initiated writes always recheck the authenticated route;
+                // only passive reads use the outage cooldown. Use a short
+                // safe GET probe during a known outage, never retry a POST.
+                try await connected.checkConnection(timeout: mode == .connected ? 15 : 5)
+                guard await identityCheck() == identity else { throw BridgeRoutingError.accountChanged }
                 recordDirect(.connected)
             } catch {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
                     recordDirect(.offline); invalidateReads(); throw error
                 }
-                if mode == .connected { mode = .offline }
-                directProbeAfter = Date().addingTimeInterval(outageCooldown)
+                guard recordNetworkUnavailable(epoch: epoch) else { throw error }
                 return try await throughBridge(call)
             }
             return try await connected.directResourceResponse(call)
         }
         let beforeRead = cacheGeneration
+        let epoch = directEpoch
         let readStarted = Date()
         do {
             let response = try await configuredClient().directResourceResponse(call)
@@ -705,14 +722,14 @@ actor BridgeRouteCoordinator {
             guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
                 recordDirect(.offline); invalidateReads(); throw error
             }
-            if mode == .connected { mode = .offline }
-            directProbeAfter = Date().addingTimeInterval(outageCooldown)
+            guard recordNetworkUnavailable(epoch: epoch) else { throw error }
             return try await throughBridge(call)
         }
     }
 
     func download(_ call: TaskManagerAPI.DownloadCall) async throws {
         if mode == .connected || Date() >= directProbeAfter {
+            let epoch = directEpoch
             do {
                 try await configuredClient().directDownloadResource(call)
                 recordDirect(.connected)
@@ -721,8 +738,7 @@ actor BridgeRouteCoordinator {
                 guard BridgeFailureClassifier.classify(error) == .networkUnavailable else {
                     recordDirect(.offline); invalidateReads(); throw error
                 }
-                if mode == .connected { mode = .offline }
-                directProbeAfter = Date().addingTimeInterval(outageCooldown)
+                guard recordNetworkUnavailable(epoch: epoch) else { throw error }
             }
         }
         let bridgeEpoch = directEpoch

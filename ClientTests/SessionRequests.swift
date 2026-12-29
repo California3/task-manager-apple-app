@@ -1134,6 +1134,26 @@ extension SessionRequests {
             ChatPage(messages: try ids.map { try event($0) }, hasMore: ids.lowerBound > 0,
                      oldestTs: String(ids.lowerBound))
         }
+        var unchanged = ConversationHistory()
+        unchanged.receiveLatest(try page(5...54))
+        let snapshot = unchanged
+        unchanged.receiveLatest(try page(5...54))
+        try check(unchanged == snapshot, "identical polling snapshot needs no UI assignment")
+        unchanged.append([try event(54, "new text")])
+        try check(unchanged != snapshot, "edited message must invalidate history snapshot")
+        unchanged = snapshot
+        unchanged.appendPending("queued draft", clientID: "snapshot-test")
+        try check(unchanged != snapshot, "local echo must invalidate history snapshot")
+        unchanged = snapshot
+        unchanged.prepend(ChatPage(messages: [], hasMore: true, oldestTs: "4"), requested: "5")
+        try check(unchanged != snapshot, "changed pagination cursor must invalidate history snapshot")
+        unchanged = snapshot
+        let hiddenResult = try JSONDecoder().decode(ChatEvent.self, from: Data(
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"snapshot-tool","content":"result"}]}}"#.utf8))
+        unchanged.append([hiddenResult])
+        try check(unchanged != snapshot, "new hidden tool result must invalidate history snapshot")
+        print("PASS unchanged history suppresses UI assignment without hiding message, cursor, echo or tool changes")
+
         var history = ConversationHistory()
         history.receiveLatest(try page(5...54))
         history.prepend(try page(0...5), requested: "5")

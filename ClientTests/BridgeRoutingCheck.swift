@@ -1,15 +1,29 @@
 import Foundation
 
 private final class RouteFixture: URLProtocol, @unchecked Sendable {
-    enum Behavior { case connected, offline, unauthorized, untrusted, writeTimeout }
+    enum Behavior { case connected, offline, unauthorized, untrusted, writeTimeout, delayedReadFailure }
     static let lock = NSLock()
     nonisolated(unsafe) static var behavior: Behavior = .connected
     nonisolated(unsafe) static var writes = 0
     nonisolated(unsafe) static var healthDelay: TimeInterval = 0
+    nonisolated(unsafe) static var delayedReadStarted = false
+    nonisolated(unsafe) static var pendingDelayedRead: RouteFixture?
+    static func hasDelayedRead() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return delayedReadStarted
+    }
+    static func releaseDelayedRead() {
+        lock.lock()
+        let request = pendingDelayedRead
+        pendingDelayedRead = nil
+        lock.unlock()
+        if let request { request.client?.urlProtocol(request, didFailWithError: URLError(.notConnectedToInternet)) }
+    }
 
     static func reset(_ value: Behavior, healthDelay delay: TimeInterval = 0) {
         lock.lock(); defer { lock.unlock() }
         behavior = value; writes = 0; healthDelay = delay
+        delayedReadStarted = false
     }
     static func countWrites() -> Int {
         lock.lock(); defer { lock.unlock() }
@@ -23,6 +37,12 @@ private final class RouteFixture: URLProtocol, @unchecked Sendable {
         let delay = Self.healthDelay
         let method = request.httpMethod ?? "GET"
         if method != "GET" { Self.writes += 1 }
+        if value == .delayedReadFailure && method == "GET" && request.url?.path != "/api/health" {
+            Self.delayedReadStarted = true
+            Self.pendingDelayedRead = self
+            Self.lock.unlock()
+            return
+        }
         Self.lock.unlock()
         if request.url?.path == "/api/health", delay > 0 { Thread.sleep(forTimeInterval: delay) }
         let response: Int
@@ -350,6 +370,53 @@ private actor FakeBridge: BridgeClientTransport {
                      "configured path must recover without enabling Bridge")
         RouteFixture.reset(.offline)
         print("PASS direct recovery with disabled Bridge and no CloudKit submission")
+
+        // A passive failure can set a 45-second outage cooldown. A new
+        // deliberate send immediately after network restoration must not
+        // wait for that polling timer or be forced down the Bridge route.
+        let immediateJournal = BridgeJournal(file: temporary.appendingPathComponent("immediate-send"))
+        let immediateCloud = FakeBridge(journal: immediateJournal)
+        let immediate = BridgeRouteCoordinator(route: route, direct: client, cloud: immediateCloud,
+            journal: immediateJournal, identity: identity, identityCheck: { identity },
+            fallbackCheck: { false }, outageCooldown: 45)
+        RouteFixture.reset(.offline)
+        do { _ = try await immediate.perform(read); preconditionFailure("disabled fallback accepted") }
+        catch BridgeRoutingError.unavailable { }
+        RouteFixture.reset(.connected)
+        let immediateSent = try await immediate.perform(send)
+        let immediateCloudCount = await immediateCloud.count()
+        precondition(immediateSent.status == 200 && RouteFixture.countWrites() == 1 && immediateCloudCount == 0,
+                     "explicit send rechecks recovered direct route during passive cooldown")
+        RouteFixture.reset(.offline)
+        print("PASS immediate explicit send recovers direct path during passive cooldown")
+
+        // A stale direct failure must not erase the newer direct success
+        // or send another operation through CloudKit.
+        let staleJournal = BridgeJournal(file: temporary.appendingPathComponent("stale-direct-failure"))
+        let staleCloud = FakeBridge(journal: staleJournal)
+        let staleDirect = BridgeRouteCoordinator(route: route, direct: client, cloud: staleCloud,
+            journal: staleJournal, identity: identity, identityCheck: { identity },
+            fallbackCheck: { true }, outageCooldown: 45)
+        RouteFixture.reset(.delayedReadFailure)
+        let oldRead = Task { try await staleDirect.perform(read) }
+        for _ in 0..<100 {
+            if RouteFixture.hasDelayedRead() { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(RouteFixture.hasDelayedRead(), "old read was not dispatched")
+        RouteFixture.reset(.connected)
+        let freshSend = try await staleDirect.perform(send)
+        precondition(freshSend.status == 200 && RouteFixture.countWrites() == 1)
+        RouteFixture.releaseDelayedRead()
+        do { _ = try await oldRead.value } catch { }
+        let freshMode = await staleDirect.presentationMode()
+        let staleSubmissions = await staleCloud.count()
+        precondition(freshMode == "connected" && staleSubmissions == 0,
+                     "late direct read failure must not override fresh success or route through fallback")
+        let freshRead = try await staleDirect.perform(read)
+        precondition(freshRead.status == 200)
+        RouteFixture.reset(.offline)
+        print("PASS delayed direct failure cannot undo a newer authenticated direct send")
 
         // An automatic status probe with a failing direct credential must
         // clear cached presentation and must not submit a CloudKit retry.

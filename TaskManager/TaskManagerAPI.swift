@@ -633,14 +633,14 @@ struct TaskManagerAPI {
         return url
     }
 
-    func checkConnection() async throws {
+    func checkConnection(timeout: TimeInterval = 15) async throws {
         struct Health: Decodable { let ok: Bool; let knownStatuses: [String] }
         if !hasDeferredNormalRoute, executorProxy == nil, Self.isSynologyQuickConnectHost(baseURL.host) {
             // This is not a QuickConnect relay implementation. Check a
             // manually entered endpoint without giving a browser portal the
             // Task Manager token. Only follow up on a JSON API response.
             let probe = try await resourceResponse(["api", "health"], query: [], method: "GET", body: nil,
-                                                   contentType: nil, headers: [:], rawText: false, includeToken: false)
+                                                   contentType: nil, headers: [:], rawText: false, timeout: timeout, includeToken: false)
             if probe.headers["content-type"]?.lowercased().contains("text/html") == true || (300..<400).contains(probe.status) {
                 throw Failure.quickConnectPortal
             }
@@ -655,7 +655,7 @@ struct TaskManagerAPI {
                 }
             }
         }
-        let health: Health = try await request(["api", "health"])
+        let health: Health = try await request(["api", "health"], timeout: timeout)
         guard health.ok else { throw Failure.invalidResponse }
     }
 
