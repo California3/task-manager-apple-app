@@ -6360,13 +6360,45 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testAlreadyAtBottomFollowsExternalStreamingReply() async throws {
+        try await verifyExternalStreamingAfterReturningToTail(manual: nil)
+    }
+
+    @MainActor
+    func testManualReturnFollowsExternalStreamingReply() async throws {
+        try await verifyExternalStreamingAfterReturningToTail(manual: true)
+    }
+
+    @MainActor
+    func testJumpButtonFollowsExternalStreamingReply() async throws {
+        try await verifyExternalStreamingAfterReturningToTail(manual: false)
+    }
+
+    @MainActor
+    private func verifyExternalStreamingAfterReturningToTail(manual: Bool?) async throws {
         let fixture = UUID().uuidString
-        let app = try openChat("reading", fixture: fixture)
+        let app = try openChat("reading", landscape: UIDevice.current.userInterfaceIdiom == .pad, fixture: fixture)
         let history = app.scrollViews["chat-history"]
         let editor = app.textViews["chat-composer"]
         let initialTail = chatRows(app, containing: "Live channel ready").firstMatch
+        let jump = app.buttons["chat-jump-to-latest"]
+        let title = app.buttons["fixed-chat-title"]
         waitUntil("Latest message is already on screen.") {
             initialTail.exists && initialTail.frame.minY > history.frame.minY && initialTail.frame.maxY < editor.frame.minY
+        }
+        if let manual {
+            let lower = history.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.72))
+            let upper = history.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.38))
+            upper.press(forDuration: 0.08, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0.20)
+            XCTAssertTrue(jump.waitForExistence(timeout: 5), "The reader must actually leave the tail.")
+            if manual {
+                history.swipeUp(velocity: .fast)
+            } else {
+                jump.tap()
+            }
+            waitUntil("Return to the real final message before the external stream.") {
+                initialTail.isHittable && initialTail.frame.maxY < editor.frame.minY && !jump.exists
+            }
+            XCTAssertTrue(title.exists && title.isHittable)
         }
         let fixtureEnvironment = ProcessInfo.processInfo.environment
         let scheme = fixtureEnvironment["TM_UI_FIXTURE_HTTP"] == "1" ? "http" : "https"

@@ -9,6 +9,13 @@ struct TranscriptChromeCheck {
             visible = TranscriptJumpZone(distance: CGFloat(distance)).visibility ?? visible
             precondition(visible == expected, "Unexpected jump affordance at \(distance) points")
         }
+        precondition(TranscriptTailBoundary.reached(distance: 39))
+        precondition(!TranscriptTailBoundary.reached(distance: 40))
+        precondition(TranscriptTailBoundary.reached(distance: 160, terminalNear: true),
+                     "Rendered tail wins over stale estimated content size")
+        precondition(TranscriptTerminalVisibility(end: 630, viewportHeight: 600).near)
+        precondition(!TranscriptTerminalVisibility(end: 660, viewportHeight: 600).near)
+        precondition(!TranscriptTerminalVisibility(end: -1, viewportHeight: 600).near)
         let motion = TranscriptTitleMotion()
         motion.beginGesture(at: 800)
         precondition(motion.visibility(after: 792, distanceFromBottom: 200, isDirect: true, currentlyVisible: true) == nil)

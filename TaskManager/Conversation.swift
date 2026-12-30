@@ -821,9 +821,12 @@ struct TranscriptNavigation {
         dragging = true
     }
 
-    mutating func updateDrag(nearBottom: Bool, ended: Bool = false) {
+    mutating func updateDrag(nearBottom: Bool, ended: Bool = false, settling: Bool = false) {
         guard dragging else { return }
-        followsLatest = nearBottom
+        // Once a user reaches the rendered tail, a spring or a revised
+        // lazy content estimate is not a new decision to read old messages.
+        // A direct gesture still detaches immediately when it moves away.
+        followsLatest = nearBottom || (settling && followsLatest)
         if ended { dragging = false }
     }
 }

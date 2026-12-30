@@ -2006,6 +2006,8 @@ private struct TranscriptView: View {
     @State private var navigation = TranscriptNavigation()
     @State private var disclosureLayoutRequest: UUID?
     @State private var disclosureTailVisible = false
+    @State private var renderedTailNear = false
+    @State private var manualTailSettle: UUID?
     @State private var pendingReveal: TranscriptNavigation.Target?
     @State private var deferredPanel: ConversationPanel?
     @State private var pins = SessionPins()
@@ -2657,15 +2659,26 @@ private struct TranscriptView: View {
                 // content size after its collapse. Observe the rendered
                 // terminal pixel as well, independently of that estimate.
                 Color.clear.frame(width: 1, height: 1)
-                    .onGeometryChange(for: Bool.self) { proxy in
-                        guard let viewport = proxy.bounds(of: .scrollView) else { return false }
-                        let end = proxy.frame(in: .scrollView).maxY
-                        return end > 0 && end <= viewport.height + 2
+                    .onGeometryChange(for: TranscriptTerminalVisibility.self) { proxy in
+                        guard let viewport = proxy.bounds(of: .scrollView) else { return TranscriptTerminalVisibility() }
+                        return TranscriptTerminalVisibility(end: proxy.frame(in: .scrollView).maxY,
+                                                            viewportHeight: viewport.height)
                     } action: { visible in
-                        disclosureTailVisible = visible
-                        if disclosureLayoutRequest == nil, let current = sceneViewport.current {
-                            settleTranscriptDisclosure(current)
+                        disclosureTailVisible = visible.exact
+                        renderedTailNear = visible.near
+                        if scenePhase == .active, let current = sceneViewport.current {
+                            // Unlike a LazyVStack extent, this comes from the
+                            // actual final rendered pixel, including composer
+                            // clearance. Only a real gesture may change intent.
+                            updateReadingIntent(nearBottom: TranscriptTailBoundary.reached(
+                                distance: current.distanceFromBottom, terminalNear: visible.near),
+                                settling: !historyTrackingPull)
+                            if disclosureLayoutRequest == nil { settleTranscriptDisclosure(current) }
                         }
+                    }
+                    .onDisappear {
+                        renderedTailNear = false
+                        disclosureTailVisible = false
                     }
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
@@ -2818,20 +2831,34 @@ private struct TranscriptView: View {
                 historyIdle = phase == .idle
                 switch phase {
                 case .tracking:
+                    if manualTailSettle != nil {
+                        manualTailSettle = nil
+                        updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry) || renderedTailNear,
+                                            ended: true, settling: true, correctTail: false)
+                    }
                     titleMotion.beginGesture(at: TitleScrollSample(context.geometry).offset)
                 case .interacting:
                     if previous != .tracking {
                         titleMotion.beginGesture(at: TitleScrollSample(context.geometry).offset)
                     }
+                    manualTailSettle = nil
                     navigation.beginDrag()
                     updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: true)
-                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry))
+                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry) || renderedTailNear)
                 case .decelerating:
                     if navigation.dragging { updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: false) }
-                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry))
+                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry) || renderedTailNear,
+                                        settling: true)
                 case .idle:
-                    if navigation.dragging { updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: false) }
-                    updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry), ended: true)
+                    if navigation.dragging {
+                        updateSessionTitle(at: TitleScrollSample(context.geometry), isDirect: false)
+                        updateReadingIntent(nearBottom: Self.isNearBottom(context.geometry) || renderedTailNear,
+                                            settling: true)
+                        // The terminal pixel and idle callback may arrive in
+                        // either order after a bounce. Wait a short bounded
+                        // interval before publishing the final reading anchor.
+                        manualTailSettle = UUID()
+                    }
                     if disclosureLayoutRequest == nil { settleTranscriptDisclosure(ReadingOffset(context.geometry)) }
                 default: break
                 }
@@ -3023,8 +3050,9 @@ private struct TranscriptView: View {
             }
             .onChange(of: scenePhase) { old, new in
                 guard old == .active, new != .active else { return }
+                manualTailSettle = nil
                 if navigation.dragging {
-                    updateReadingIntent(nearBottom: navigation.followsLatest, ended: true)
+                    updateReadingIntent(nearBottom: navigation.followsLatest, ended: true, correctTail: false)
                 }
                 historyIdle = true
                 historyTrackingPull = false
@@ -3036,6 +3064,16 @@ private struct TranscriptView: View {
             .task(id: scenePhase) {
                 guard scenePhase == .active, history.loaded else { return }
                 await restoreForegroundViewport()
+            }
+            .task(id: manualTailSettle) {
+                guard let request = manualTailSettle else { return }
+                do { try await Task.sleep(for: .milliseconds(180)) } catch { return }
+                guard !Task.isCancelled, manualTailSettle == request, historyIdle,
+                      scenePhase == .active, navigation.dragging else { return }
+                manualTailSettle = nil
+                let distance = sceneViewport.current?.distanceFromBottom ?? .infinity
+                updateReadingIntent(nearBottom: TranscriptTailBoundary.reached(
+                    distance: distance, terminalNear: renderedTailNear), ended: true, settling: true)
             }
             .task(id: disclosureLayoutRequest) {
                 guard let request = disclosureLayoutRequest else { return }
@@ -3062,7 +3100,10 @@ private struct TranscriptView: View {
             } action: { _, nearBottom in
                 // Layout changes (keyboard, hinge, or a growing reply) do not
                 // imply the reader scrolled. Only their gesture changes intent.
-                if scenePhase == .active { updateReadingIntent(nearBottom: nearBottom) }
+                if scenePhase == .active {
+                    updateReadingIntent(nearBottom: nearBottom || renderedTailNear,
+                                        settling: !historyTrackingPull)
+                }
             }
             .defaultScrollAnchor(navigation.tracksBottom ? .bottom : nil, for: .sizeChanges)
             .onScrollGeometryChange(for: Viewport.self) { Viewport($0) } action: { _, viewport in
@@ -3730,7 +3771,7 @@ private struct TranscriptView: View {
     }
 
     private static func isNearBottom(_ geometry: ScrollGeometry) -> Bool {
-        distanceFromBottom(geometry) <= 24
+        TranscriptTailBoundary.reached(distance: distanceFromBottom(geometry))
     }
 
     private func prepareTranscriptDisclosureChange(_ expanding: Bool) {
@@ -3756,14 +3797,29 @@ private struct TranscriptView: View {
         lastAnchoredViewport = tailLayoutPass.viewport
     }
 
-    private func updateReadingIntent(nearBottom: Bool, ended: Bool = false) {
+    private func updateReadingIntent(nearBottom: Bool, ended: Bool = false,
+                                     settling: Bool = false, correctTail: Bool = true) {
         guard navigation.dragging else { return }
-        if ended || navigation.followsLatest != nearBottom {
-            navigation.updateDrag(nearBottom: nearBottom, ended: ended)
+        let follows = nearBottom || (settling && navigation.followsLatest)
+        if ended || navigation.followsLatest != follows {
+            navigation.updateDrag(nearBottom: nearBottom, ended: ended, settling: settling)
         }
-        // The outer workspace stores reading anchors for reopening chats.
-        // Publishing every row during a fling also updates the sidebar.
-        if ended { saveReadingAnchor(nearBottom: nearBottom) }
+        if navigation.followsLatest {
+            if isPastJumpThreshold { isPastJumpThreshold = false }
+            setSessionTitleVisibility(true)
+        } else if let current = sceneViewport.current,
+                  TranscriptJumpZone(distance: current.distanceFromBottom) == .away {
+            // Reconcile the affordance when leaving a rendered tail whose
+            // estimated zone was already .away (and won't emit a change).
+            if !isPastJumpThreshold { isPastJumpThreshold = true }
+        }
+        // Publish the final resolved intent, never the transient estimate.
+        // A single terminal-row anchor re-establishes native size-change
+        // following after a manual return; no per-frame correction.
+        if ended {
+            saveReadingAnchor(nearBottom: navigation.followsLatest)
+            if navigation.followsLatest && correctTail { tailRequest += 1 }
+        }
     }
 
     private func saveReadingAnchor(nearBottom: Bool) {
@@ -3866,7 +3922,8 @@ private struct TranscriptView: View {
     }
 
     private func updateSessionTitle(at sample: TitleScrollSample, isDirect: Bool) {
-        if let visible = titleMotion.visibility(after: sample.offset, distanceFromBottom: sample.distanceFromBottom,
+        let distance = renderedTailNear || (!isDirect && navigation.followsLatest) ? 0 : sample.distanceFromBottom
+        if let visible = titleMotion.visibility(after: sample.offset, distanceFromBottom: distance,
                                                 isDirect: isDirect, currentlyVisible: showsSessionTitle,
                                                 keepsVisible: WorkspaceDesktopHost.isMac) {
             setSessionTitleVisibility(visible)
@@ -3880,6 +3937,8 @@ private struct TranscriptView: View {
     }
 
     private func jumpToLatest(userInitiated: Bool = false) {
+        manualTailSettle = nil
+        isPastJumpThreshold = false
         disclosureLayoutRequest = nil
         sceneViewport.suspended = nil
         restoringSceneReadingPosition = false
