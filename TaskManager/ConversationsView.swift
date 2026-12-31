@@ -1830,7 +1830,17 @@ private struct PagePrimaryAction: ViewModifier {
 
     func body(content: Content) -> some View {
         if visible {
-            if #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone {
+            if WorkspaceDesktopHost.isCatalyst {
+                // Catalyst can retain a disabled confirmation item in the
+                // merged native window toolbar even after the form updates.
+                // Keep the action trailing and refresh its identity only when
+                // the actual availability changes, without rebuilding the form.
+                content.toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        button(iconOnly: false).id(enabled)
+                    }
+                }
+            } else if #available(iOS 27.1, *), UIDevice.current.userInterfaceIdiom == .phone {
                 DuoOuterToolbarObserver(hingeClosed: hingeClosed) { outer in
                     content.toolbar {
                         if outer {

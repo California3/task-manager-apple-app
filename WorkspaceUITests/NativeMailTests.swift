@@ -88,6 +88,51 @@ final class NativeMailTests: XCTestCase {
         XCTAssertTrue(element.label.contains(text) || value.contains(text), element.debugDescription)
     }
 
+    @MainActor func testNestedMailInlineMenusAndAccountChoices() throws {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        let app = try openMail(orientation: pad ? .landscapeLeft : .portrait, loopbackHTTP: true)
+        if !pad {
+            let inbox = app.buttons["mail-mailbox-all-inboxes"].firstMatch
+            XCTAssertTrue(inbox.waitForExistence(timeout: 8)); inbox.tap()
+        }
+        let filter = app.descendants(matching: .any)["mail-filter-menu"].firstMatch
+        XCTAssertTrue(filter.waitForExistence(timeout: 8)); XCTAssertTrue(filter.isHittable)
+        attachMailScreenshot("Nested Mail filter and search controls")
+        filter.tap()
+        let unread = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Unread messages only")).firstMatch
+        XCTAssertTrue(unread.waitForExistence(timeout: 5)); unread.tap()
+        XCTAssertTrue(app.buttons["mail-message-fixture:41:6"].firstMatch.waitForExistence(timeout: 8))
+        let searchMenu = app.descendants(matching: .any)["mail-search-field-menu"].firstMatch
+        XCTAssertTrue(searchMenu.waitForExistence(timeout: 8)); XCTAssertTrue(searchMenu.isHittable)
+        searchMenu.tap()
+        let sender = app.buttons["Sender"].firstMatch
+        XCTAssertTrue(sender.waitForExistence(timeout: 5)); sender.tap()
+        if pad {
+            app.buttons["mail-show-mailboxes"].firstMatch.tap()
+        } else {
+            app.navigationBars.firstMatch.buttons.firstMatch.tap()
+        }
+        let settings = app.buttons["mail-settings-entry"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 8)); settings.tap()
+        let accountPicker = app.descendants(matching: .any)["mail-settings-account-picker"].firstMatch
+        XCTAssertTrue(accountPicker.waitForExistence(timeout: 8)); accountPicker.tap()
+        let account = app.buttons["Fixture Account"].firstMatch
+        XCTAssertTrue(account.waitForExistence(timeout: 5)); account.tap()
+        let edit = app.buttons["mail-settings-edit-account-fixture"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 8)); edit.tap()
+        let protocolPicker = app.descendants(matching: .any)["mail-account-protocol"].firstMatch
+        XCTAssertTrue(protocolPicker.waitForExistence(timeout: 8)); protocolPicker.tap()
+        let ews = app.buttons["EWS"].firstMatch
+        XCTAssertTrue(ews.waitForExistence(timeout: 5)); ews.tap()
+        XCTAssertTrue(app.textFields["mail-account-ews-url"].firstMatch.waitForExistence(timeout: 5))
+        protocolPicker.tap()
+        let imap = app.buttons["IMAP"].firstMatch
+        XCTAssertTrue(imap.waitForExistence(timeout: 5)); imap.tap()
+        let security = app.descendants(matching: .any)["mail-account-security"].firstMatch
+        XCTAssertTrue(security.waitForExistence(timeout: 5)); XCTAssertTrue(security.isHittable)
+        attachMailScreenshot("Nested Mail account picker controls")
+    }
+
     @MainActor func testMailSettingsIncludesDisabledRulesWithoutAddingMailbox() throws {
         let app = try openMail(orientation: .portrait, loopbackHTTP: true)
         let entry = app.buttons["mail-settings-entry"].firstMatch

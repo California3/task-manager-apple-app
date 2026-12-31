@@ -56,6 +56,7 @@ struct ConversationEditor: View {
                     if draft.keep != nil {
                         Toggle("Keep this title", isOn: Binding(get: { draft.keep == true }, set: { draft.keep = $0 }))
                             .disabled(saving)
+                            .workspaceFormToggleChrome()
                             .accessibilityIdentifier("chat-rename-title-lock")
                     } else {
                         Text("Title keep setting is unavailable on this server.")
@@ -154,6 +155,7 @@ struct NewSessionEditor: View {
                     TextField("Title (optional)", text: Binding(get: { draft.title }, set: { draft.editTitle($0) }))
                         .accessibilityIdentifier("new-session-title")
                     Toggle("Keep this title", isOn: Binding(get: { draft.keep == true }, set: { draft.keep = $0 }))
+                        .workspaceFormToggleChrome()
                         .accessibilityIdentifier("new-session-title-lock")
                 } footer: {
                     Text(cleanTitle.unicodeScalars.count > 200 ? "Use at most 200 characters." :
@@ -164,18 +166,18 @@ struct NewSessionEditor: View {
                     Picker("Runner", selection: $runner) {
                         if supportedRunners.isEmpty { Text("SDK").tag("sdk") }
                         ForEach(supportedRunners) { item in Text(item.label ?? item.id).tag(item.id) }
-                    }.accessibilityIdentifier("new-session-runner")
+                    }.workspaceFormPickerChrome().accessibilityIdentifier("new-session-runner")
                     modelControl
                     Picker("Environment profile", selection: $profile) {
                         Text("No override").tag("")
                         ForEach(profiles, id: \.self) { Text($0).tag($0) }
-                    }.disabled(!cleanWorkspace.isEmpty).accessibilityIdentifier("new-session-profile")
+                    }.workspaceFormPickerChrome().disabled(!cleanWorkspace.isEmpty).accessibilityIdentifier("new-session-profile")
                 }
                 Section("Organization") {
                     Picker("Group", selection: $group) {
                         Text("Unclassified").tag("")
                         ForEach(groups) { Text($0.name).tag($0.id) }
-                    }.accessibilityIdentifier("new-session-group")
+                    }.workspaceFormPickerChrome().accessibilityIdentifier("new-session-group")
                 }
                 Section {
                     TextField("Server directory (optional)", text: $workspace)

@@ -23,6 +23,54 @@ enum WorkspaceDesktopHost {
     }
 }
 
+extension View {
+    /// Custom labels already define their own visual affordance. On Catalyst
+    /// an automatic in-content Menu adds a rectangular bezel and indicator,
+    /// which can overlap a glass capsule or widen a fixed icon slot. Keep
+    /// native Menu presentation and selection; adapt only its label chrome.
+    @ViewBuilder func workspaceInlineMenuChrome(_ enabled: Bool = true, size: CGFloat? = nil) -> some View {
+        #if targetEnvironment(macCatalyst)
+        if enabled {
+            menuStyle(.button).buttonStyle(.borderless).menuIndicator(.hidden)
+                .frame(width: size, height: size)
+        } else { self }
+        #else
+        self
+        #endif
+    }
+
+    /// The matching plain icon button for editor strips, not native toolbars
+    /// or primary/destructive actions. Preserve the mobile style untouched.
+    @ViewBuilder func workspaceInlineButtonChrome() -> some View {
+        #if targetEnvironment(macCatalyst)
+        buttonStyle(.borderless)
+        #else
+        self
+        #endif
+    }
+
+    /// Catalyst uses a checkbox as the automatic Toggle style. For a form
+    /// setting that behaves like a switch, retain the same native switch
+    /// affordance as on iPhone and iPad. Do not change selection checkboxes.
+    @ViewBuilder func workspaceFormToggleChrome() -> some View {
+        #if targetEnvironment(macCatalyst)
+        toggleStyle(.switch)
+        #else
+        self
+        #endif
+    }
+
+    /// Form choices retain the platform menu and its native selected state.
+    /// Suppress only the redundant desktop bezel when rendering a row.
+    @ViewBuilder func workspaceFormPickerChrome() -> some View {
+        #if targetEnvironment(macCatalyst)
+        pickerStyle(.menu).buttonStyle(.borderless)
+        #else
+        self
+        #endif
+    }
+}
+
 #if targetEnvironment(macCatalyst)
 /// Apply only to the scene hosting this view; native toolbar, title and
 /// window controls are system-owned. The Chat split fills its own safe area.

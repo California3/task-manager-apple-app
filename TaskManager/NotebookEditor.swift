@@ -235,6 +235,7 @@ struct NotebookEditor: View {
                     actionLabel("Heading 2", icon: "textformat.size", .heading2)
                     actionLabel("Heading 3", icon: "textformat.size.smaller", .heading3)
                 } label: { Label("Heading", systemImage: "textformat.size").labelStyle(.iconOnly).frame(width: 36, height: 36) }
+                .workspaceInlineMenuChrome(size: 36)
                 .accessibilityIdentifier("notebook-format-heading")
                 tool("Bold", icon: "bold", action: .bold)
                 tool("Italic", icon: "italic", action: .italic)
@@ -247,12 +248,14 @@ struct NotebookEditor: View {
                     actionLabel("Block Quote", icon: "quote.opening", .quote)
                     actionLabel("Divider", icon: "minus", .divider)
                 } label: { Label("Lists and blocks", systemImage: "list.bullet").labelStyle(.iconOnly).frame(width: 36, height: 36) }
+                .workspaceInlineMenuChrome(size: 36)
                 .accessibilityIdentifier("notebook-format-list")
                 Menu {
                     actionLabel("Inline Code", icon: "chevron.left.forwardslash.chevron.right", .inlineCode)
                     actionLabel("Code Block", icon: "rectangle.and.text.magnifyingglass", .codeBlock)
                     actionLabel("Table", icon: "tablecells", .table)
                 } label: { Label("Code and table", systemImage: "chevron.left.forwardslash.chevron.right").labelStyle(.iconOnly).frame(width: 36, height: 36) }
+                .workspaceInlineMenuChrome(size: 36)
                 .accessibilityIdentifier("notebook-format-code")
                 tool("Link", icon: "link", action: .link)
                 Menu {
@@ -260,10 +263,13 @@ struct NotebookEditor: View {
                     Button("Choose Files", systemImage: "paperclip") { choosingFiles = true }
                     actionLabel("Image URL", icon: "link", .imageLink)
                 } label: { Label("Insert Attachment", systemImage: "paperclip").labelStyle(.iconOnly).frame(width: 36, height: 36) }
+                .workspaceInlineMenuChrome(size: 36)
                 .accessibilityIdentifier("notebook-format-attachment")
                 Divider().frame(height: 22)
                 Button("Undo", systemImage: "arrow.uturn.backward") { controller.undo() }.labelStyle(.iconOnly).frame(width: 36, height: 36)
+                    .workspaceInlineButtonChrome()
                 Button("Redo", systemImage: "arrow.uturn.forward") { controller.redo() }.labelStyle(.iconOnly).frame(width: 36, height: 36)
+                    .workspaceInlineButtonChrome()
             }
             .font(.body.weight(.medium))
             .padding(.horizontal, 8)
@@ -277,6 +283,7 @@ struct NotebookEditor: View {
     private func tool(_ title: String, icon: String, action: NotebookMarkdownAction) -> some View {
         Button(title, systemImage: icon) { controller.apply(action) }
             .labelStyle(.iconOnly).frame(width: 36, height: 36)
+            .workspaceInlineButtonChrome()
             .accessibilityIdentifier("notebook-format-" + action.rawValue)
     }
 

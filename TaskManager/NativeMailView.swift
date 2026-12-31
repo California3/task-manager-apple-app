@@ -897,6 +897,7 @@ private struct MailSettingsOverview: View {
                         Label("Mailbox", systemImage: "envelope")
                     }
                     .pickerStyle(.menu)
+                    .workspaceFormPickerChrome()
                     .accessibilityIdentifier("mail-settings-account-picker")
                     .workspaceSplitDirectoryRow(split)
                 } else if split {
@@ -1376,7 +1377,7 @@ private struct MailMessageList: View {
                     .widePageRail(.directory)
                     .navigationTitle(mailbox.title)
                     .toolbar {
-                        ToolbarItem(placement: .primaryAction) { filterMenu }
+                        ToolbarItem(placement: .primaryAction) { filterMenu() }
                     }
             }
         }
@@ -1401,7 +1402,7 @@ private struct MailMessageList: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            filterMenu
+            filterMenu(inline: true)
                 .frame(width: 44, height: 44)
                 .modifier(MailGlassCapsule())
         }
@@ -1411,7 +1412,7 @@ private struct MailMessageList: View {
         .background(Color(uiColor: .systemBackground))
     }
 
-    private var filterMenu: some View {
+    private func filterMenu(inline: Bool = false) -> some View {
         Menu {
             Toggle("Unread messages only", isOn: $unreadOnly)
             Button("Check for mail", systemImage: "arrow.clockwise") { Task { await load(force: true) } }
@@ -1421,6 +1422,8 @@ private struct MailMessageList: View {
                 .foregroundStyle(unreadOnly ? Color.accentColor : Color.primary)
                 .accessibilityLabel("Filter messages")
         }
+        .workspaceInlineMenuChrome(inline)
+        .accessibilityIdentifier("mail-filter-menu")
     }
 
     private var fieldPicker: some View {
@@ -1442,7 +1445,9 @@ private struct MailMessageList: View {
                     .labelStyle(.iconOnly)
                     .frame(width: 44, height: 44)
             }
+            .workspaceInlineMenuChrome(size: 44)
             .modifier(MailGlassCapsule())
+            .accessibilityIdentifier("mail-search-field-menu")
         }
         .padding(.horizontal, onSelect == nil ? 10 : wideRowInset)
         .padding(.vertical, 6)
@@ -1729,6 +1734,7 @@ private struct MailMessageDetail: View {
                         Label("Choose tool", systemImage: "chevron.up.chevron.down")
                             .font(.subheadline.weight(.medium))
                     }
+                    .workspaceInlineMenuChrome()
                     .disabled(aiRunning || aiConfirming || aiIssue != nil)
                     .accessibilityIdentifier("mail-ai-tools-menu")
                 }

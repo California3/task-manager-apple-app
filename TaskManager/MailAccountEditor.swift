@@ -413,6 +413,7 @@ struct MailAccountEditor: View {
             Picker("Protocol", selection: $draft.connection) {
                 ForEach(MailAccountProtocol.allCases) { Text($0.title).tag($0) }
             }
+            .workspaceFormPickerChrome()
             .accessibilityIdentifier("mail-account-protocol")
         }
     }
@@ -431,6 +432,8 @@ struct MailAccountEditor: View {
                 Picker("Security", selection: $draft.imapSecurity) {
                     ForEach(MailIMAPSecurity.allCases) { Text($0.title).tag($0) }
                 }
+                .workspaceFormPickerChrome()
+                .accessibilityIdentifier("mail-account-security")
             } else {
                 TextField("EWS URL (optional)", text: $draft.ewsURL)
                     .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()

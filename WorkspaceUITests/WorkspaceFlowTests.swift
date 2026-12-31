@@ -1639,6 +1639,40 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testNotebookInlineFormatMenusStayHittable() throws {
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000125002"
+        let app = try openPluginTestWorkspace(fixture: fixture, fixturePort: "18473", plaintext: true)
+        let moreSide = app.buttons["workspace-side-tab-more"]
+        let more = moreSide.exists ? moreSide : app.tabBars.buttons["More"]
+        XCTAssertTrue(more.waitForExistence(timeout: 8)); more.tap()
+        let notebook = app.buttons["more-module-notebook"]
+        if !notebook.isHittable { app.swipeUp() }
+        XCTAssertTrue(notebook.waitForExistence(timeout: 8)); notebook.tap()
+        let folder = app.buttons["notebook-folder-work"].firstMatch
+        XCTAssertTrue(folder.waitForExistence(timeout: 12)); folder.tap()
+        let entry = app.descendants(matching: .any)["notebook-note-sample"].firstMatch
+        XCTAssertTrue(entry.waitForExistence(timeout: 12)); entry.tap()
+        let edit = app.buttons["notebook-edit-note"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 12)); edit.tap()
+        let source = app.textViews["notebook-editor-content"].firstMatch
+        XCTAssertTrue(source.waitForExistence(timeout: 8))
+        let heading = app.descendants(matching: .any)["notebook-format-heading"].firstMatch
+        let bold = app.buttons["notebook-format-bold"].firstMatch
+        XCTAssertTrue(heading.isHittable && bold.isHittable)
+        XCTAssertLessThan(heading.frame.maxX, bold.frame.minX + 1)
+        capture("Notebook inline format buttons")
+        heading.tap()
+        let item = app.buttons["Heading 2"].firstMatch
+        XCTAssertTrue(item.waitForExistence(timeout: 5)); item.tap()
+        XCTAssertTrue(source.exists)
+        XCTAssertTrue(bold.isHittable); bold.tap()
+        XCTAssertTrue(source.exists)
+        let save = app.buttons["notebook-editor-save"].firstMatch
+        XCTAssertTrue(save.waitForExistence(timeout: 5)); XCTAssertTrue(save.isEnabled)
+        capture("Notebook format menu interaction")
+    }
+
+    @MainActor
     func testNotebookMarkdownFormattingAndPreview() throws {
         let wide = UIDevice.current.userInterfaceIdiom == .pad
         let app = try openChat(landscape: wide)
@@ -4264,7 +4298,10 @@ final class WorkspaceFlowTests: XCTestCase {
 
     @MainActor
     func testForkAskRecoversFromRemoteExecutorWithoutLosingDraft() throws {
-        let app = try openChat("fork-recovery", fixture: "00000000-0000-4000-8000-000000000193")
+        // The fixture server selects this scenario by suffix; a fresh prefix
+        // prevents the prior device run from retaining the Local override.
+        let fixture = String(UUID().uuidString.dropLast(12)) + "000000000193"
+        let app = try openChat("fork-recovery", fixture: fixture)
         let row = chatRows(app, containing: "Ready for a message").firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: 8))
         row.press(forDuration: 1)
@@ -4291,6 +4328,36 @@ final class WorkspaceFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testForkAskActionTracksDraftWithoutFocusChange() throws {
+        let app = try openChat()
+        let row = chatRows(app, containing: "Ready for a message").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.press(forDuration: 1)
+        app.buttons["Fork to Ask"].tap()
+        let prompt = app.descendants(matching: .any)["message-fork-prompt"].firstMatch
+        let send = app.buttons["message-fork-send"]
+        XCTAssertTrue(prompt.waitForExistence(timeout: 8))
+        XCTAssertTrue(send.exists)
+        XCTAssertFalse(send.isEnabled)
+        prompt.tap()
+        prompt.typeText(" ")
+        XCTAssertFalse(send.isEnabled, "Whitespace is not a question.")
+        prompt.typeText("Why")
+        XCTAssertTrue(send.isEnabled, "A committed question enables the action before leaving the editor.")
+        XCTAssertTrue(send.isHittable)
+        prompt.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
+        XCTAssertEqual((prompt.value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), "")
+        // The iPad AX toolbar snapshot can lag one render after a burst of
+        // backspaces. Require an updated disabled state without blur or submit.
+        let disabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: send)
+        XCTAssertEqual(XCTWaiter.wait(for: [disabled], timeout: 2), .completed,
+                       "Clearing the question disables the action again.")
+        prompt.typeText("Test")
+        XCTAssertTrue(send.isEnabled)
+        XCTAssertFalse(app.staticTexts["Independent answer fixture"].exists, "Editing alone must not dispatch a fork.")
+    }
+
+    @MainActor
     func testStartSubagentIsOutsideFormAndEnabledOnlyWithTask() throws {
         let pad = UIDevice.current.userInterfaceIdiom == .pad
         let app = try openChat(landscape: pad)
@@ -4304,11 +4371,11 @@ final class WorkspaceFlowTests: XCTestCase {
         XCTAssertTrue(task.waitForExistence(timeout: 8))
         XCTAssertEqual(start.label, "Start subagent")
         XCTAssertFalse(start.isEnabled)
-        if pad {
-            XCTAssertLessThan(start.frame.maxY, task.frame.minY)
-        } else {
-            XCTAssertGreaterThanOrEqual(start.frame.minX, task.frame.maxX)
-        }
+        // Ordinary iPhone and iPad use the horizontal toolbar. Duo outer
+        // display uses the vertical rail at the trailing edge. Both must
+        // keep the action out of the editable form.
+        XCTAssertTrue(start.frame.maxY < task.frame.minY || start.frame.minX >= task.frame.maxX,
+                      "The primary action must be above or beside the form, not inside it.")
         task.tap()
         task.typeText("Fixture task, do not send")
         XCTAssertTrue(start.isEnabled)
