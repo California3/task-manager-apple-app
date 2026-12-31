@@ -180,6 +180,80 @@ final class HomeDashboardTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeChatsCarouselRotatesPausesAndOpensExactSession() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the isolated Home carousel fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.dropLast(12)) + "000000000399"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18443"
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+
+        let scroll = app.scrollViews["home-dashboard"].firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 12))
+        let next = app.buttons["home-chat-next"].firstMatch
+        let previous = app.buttons["home-chat-previous"].firstMatch
+        let play = app.buttons["home-chat-playback"].firstMatch
+        let position = app.descendants(matching: .any)["home-chat-position"].firstMatch
+        func row(_ sid: String) -> XCUIElement { app.buttons["home-row-chat-" + sid].firstMatch }
+        XCTAssertTrue(next.waitForExistence(timeout: 15), app.debugDescription)
+        for _ in 0..<8 where !next.isHittable || !previous.isHittable {
+            scroll.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(next.isHittable && previous.isHittable, app.debugDescription)
+        XCTAssertTrue(position.waitForExistence(timeout: 8))
+        XCTAssertTrue(position.label.contains("of 3"), position.debugDescription)
+        XCTAssertFalse(row("locked-carousel").exists)
+        XCTAssertFalse(row("builtin-carousel").exists)
+        // Verify automatic advance, rather than relying on manual controls.
+        let initial = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-row-chat-")).firstMatch
+        let firstID = initial.identifier
+        let initialHeight = initial.frame.height
+        let changed = NSPredicate { _, _ in
+            let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-row-chat-")).firstMatch
+            return row.exists && row.identifier != firstID
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: changed, object: nil)], timeout: 12), .completed)
+        previous.tap()
+        XCTAssertEqual(play.label, "Resume session rotation")
+        for _ in 0..<3 where !row("sample").exists { next.tap() }
+        let sample = row("sample")
+        XCTAssertTrue(sample.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(sample.isHittable)
+        let stableFrame = sample.frame
+        XCTAssertEqual(stableFrame.height, initialHeight, accuracy: 2, "Long vs short titles and previews must retain card height.")
+        let preview = NSPredicate(format: "label CONTAINS %@", "Exact carousel preview sample")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: preview, object: sample)], timeout: 8), .completed)
+        let stillSelected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !sample.exists }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [stillSelected], timeout: 8), .timedOut, "Manual paging must pause automatic rotation.")
+        XCTAssertEqual(sample.frame.height, stableFrame.height, accuracy: 2)
+        let evidence = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        evidence.name = "Home Chats native carousel, paused on exact session"
+        evidence.lifetime = .keepAlways; add(evidence)
+        if UIDevice.current.userInterfaceIdiom != .pad {
+            // Resume and immediately leave the card's visible region.
+            play.tap()
+            for _ in 0..<4 where sample.isHittable { scroll.swipeUp(velocity: .fast) }
+            XCTAssertFalse(sample.isHittable)
+            // Its accessibility node may remain in the non-lazy masonry;
+            // do not rely on off-screen AX availability until returning.
+            RunLoop.current.run(until: Date().addingTimeInterval(8))
+            for _ in 0..<8 where !next.isHittable { scroll.swipeDown(velocity: .fast) }
+            XCTAssertTrue(next.isHittable, app.debugDescription)
+            XCTAssertTrue(sample.exists, "An off-screen carousel must not advance.")
+            play.tap() // Pause again before tapping the selected session.
+        }
+        sample.tap()
+        XCTAssertTrue(app.staticTexts["Exact carousel preview sample"].firstMatch.waitForExistence(timeout: 15), app.debugDescription)
+        #endif
+    }
+
+    @MainActor
     func testHomeAggregatesReadOnlyModulesAndRoutesToTasks() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires the isolated loopback chat host.")
@@ -485,7 +559,9 @@ final class HomeDashboardTests: XCTestCase {
             let chatRows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "home-row-chat-"))
                 .allElementsBoundByIndex.filter { abs($0.frame.minX - ch.frame.minX) < 5 && $0.frame.minY >= ch.frame.maxY }
             let lastChatRowBottom = try XCTUnwrap(chatRows.map { $0.frame.maxY }.max())
-            XCTAssertLessThanOrEqual(nextInChatColumn.frame.minY - lastChatRowBottom, 54,
+            let carouselNext = app.buttons["home-chat-next"].firstMatch
+            let contentBottom = carouselNext.exists ? max(lastChatRowBottom, carouselNext.frame.maxY) : lastChatRowBottom
+            XCTAssertLessThanOrEqual(nextInChatColumn.frame.minY - contentBottom, 54,
                                     "Avoid reserving the tallest neighboring card's height; next card follows with just native insets and spacing.")
             let columnsBefore = [ch, ta, wi, se, no, td, fi].map { $0.frame.minX }
             let refresh = app.buttons["home-refresh"].firstMatch

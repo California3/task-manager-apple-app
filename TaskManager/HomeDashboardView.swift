@@ -141,6 +141,7 @@ struct HomeDashboardView: View {
     @AppStorage("tm-home-card-order-v1") private var savedLayout = ""
     @State private var layoutEdit: LayoutEdit?
     @State private var searchingWorkspace = false
+    @State private var dashboardScrolling = false
     private struct LayoutEdit: Identifiable {
         let id = UUID()
         let cards: [Section]
@@ -244,6 +245,7 @@ struct HomeDashboardView: View {
         var mailTarget: HomeMailTarget? = nil
         var notebookTarget: HomeNotebookTarget? = nil
         var inspectorTarget: HomeInspectorTarget? = nil
+        var chat: ChatCardInfo? = nil
     }
 
     // Each independently completed HTTP read may advance the timestamp.
@@ -299,8 +301,8 @@ struct HomeDashboardView: View {
         }
     }
 
-    // Only aggregate metadata is decoded. Home never loads message bodies,
-    // attachments, admin keys, executor credentials, or protected values.
+    // Except for one visible unlocked Chats preview on a normal connection,
+    // Home reads aggregate metadata only, never attachments or protected values.
     private struct MailboxIndex: Decodable {
         struct Account: Decodable { let id: String }
         let accounts: [Account]
@@ -356,6 +358,7 @@ struct HomeDashboardView: View {
                         }
                         .frame(maxHeight: .infinity)
                         .accessibilityIdentifier("home-tabletop-modules")
+                        .onScrollPhaseChange { _, phase in updateDashboardScrollPhase(phase) }
                     }
                     .workspacePaneCanvas(palette.grouped)
                 } else if bookFixtureOrHinge && width >= 590 && width > height {
@@ -374,12 +377,14 @@ struct HomeDashboardView: View {
                         .refreshable { await refresh(force: true) }
                         .frame(width: leading)
                         .accessibilityIdentifier("home-book-primary")
+                        .onScrollPhaseChange { _, phase in updateDashboardScrollPhase(phase) }
                         ScrollView {
                             cardGrid(Array(orderedCards.dropFirst(5)), columns: 1)
                                 .padding(12)
                         }
                         .frame(maxWidth: .infinity)
                         .accessibilityIdentifier("home-book-secondary")
+                        .onScrollPhaseChange { _, phase in updateDashboardScrollPhase(phase) }
                     }
                     .workspacePaneCanvas(palette.grouped)
                 } else {
@@ -396,6 +401,7 @@ struct HomeDashboardView: View {
                     }
                     .refreshable { await refresh(force: true) }
                     .accessibilityIdentifier("home-dashboard")
+                        .onScrollPhaseChange { _, phase in updateDashboardScrollPhase(phase) }
                     .workspacePaneCanvas(palette.grouped)
                 }
             }
@@ -448,6 +454,9 @@ struct HomeDashboardView: View {
         .fullScreenCover(item: $openedNote) { target in
             NotebookWorkspace(api: api, homeTarget: target) { openedNote = nil }
         }
+        .onChange(of: isVisible) { _, visible in
+            if !visible { dashboardScrolling = false }
+        }
         .onChange(of: isVisible && requestedSearch && openedMail == nil && openedNote == nil && openedInspector == nil && layoutEdit == nil, initial: true) { _, ready in
             if ready { requestedSearch = false; searchingWorkspace = true }
         }
@@ -474,6 +483,11 @@ struct HomeDashboardView: View {
                 do { try await Task.sleep(for: .seconds(30)) } catch { return }
             }
         }
+    }
+
+    private func updateDashboardScrollPhase(_ phase: ScrollPhase) {
+        let moving = phase != .idle
+        if dashboardScrolling != moving { dashboardScrolling = moving }
     }
 
     private var bookFixtureOrHinge: Bool {
@@ -745,20 +759,28 @@ struct HomeDashboardView: View {
                 if !data.gauges.isEmpty {
                     systemGauges(data.gauges)
                 }
-                let attentionIDs = Set(prioritizedAttention.map(\.id))
-                let recentRows = data.rows.filter { !attentionIDs.contains($0.id) }.prefix(3)
-                if recentRows.isEmpty && data.gauges.isEmpty {
-                    Text(data.rows.isEmpty
-                         ? (section == .notifications ? "No events in the last 12 hours" :
-                            section == .sentinel ? "No probes configured" : "No recent items")
-                         : "Recent items in Needs attention")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 6)
+                if section == .chats, !data.rows.isEmpty {
+                    ChatCarousel(entries: data.rows, api: api,
+                                 presented: isVisible && scenePhase == .active && !dashboardScrolling
+                                     && openedMail == nil && openedNote == nil && openedInspector == nil
+                                     && layoutEdit == nil && !searchingWorkspace,
+                                 allowPreview: !failed.contains(.chats), open: open)
                 } else {
-                    ForEach(Array(recentRows)) { row in
-                        Divider()
-                        activityRow(row)
+                    let attentionIDs = Set(prioritizedAttention.map(\.id))
+                    let recentRows = data.rows.filter { !attentionIDs.contains($0.id) }.prefix(3)
+                    if recentRows.isEmpty && data.gauges.isEmpty {
+                        Text(data.rows.isEmpty
+                             ? (section == .notifications ? "No events in the last 12 hours" :
+                                section == .sentinel ? "No probes configured" : "No recent items")
+                             : "Recent items in Needs attention")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(Array(recentRows)) { row in
+                            Divider()
+                            activityRow(row)
+                        }
                     }
                 }
             } else if failed.contains(section) {
@@ -777,6 +799,197 @@ struct HomeDashboardView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(palette.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private struct ChatCardInfo: Equatable {
+        let sessionID: String
+        let caption: String
+    }
+
+    // Own the rotation state here, not in the parent dashboard. Switching
+    // sessions does not poll the roster or change the masonry column heights.
+    private struct ChatCarousel: View {
+        let entries: [Entry]
+        let api: TaskManagerAPI
+        let presented: Bool
+        let allowPreview: Bool
+        let open: (HomeDestination) -> Void
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+        @State private var selectedID: String?
+        @State private var inViewport = false
+        @State private var hovered = false
+        @State private var pressed = false
+        @State private var paused = false
+        @State private var previews: [String: CachedPreview] = [:]
+
+        private struct PreviewKey: Equatable {
+            let sessionID: String
+            let date: Date?
+        }
+        private struct CachedPreview {
+            let key: PreviewKey
+            let text: String?
+        }
+        private var currentIndex: Int {
+            entries.firstIndex { $0.id == selectedID } ?? 0
+        }
+        private var current: Entry? { entries.indices.contains(currentIndex) ? entries[currentIndex] : nil }
+        private var canRotate: Bool {
+            presented && inViewport && !hovered && !pressed && !paused && !reduceMotion && !voiceOver && entries.count > 1
+        }
+        private var rotationID: String? { canRotate ? current?.id : nil }
+        private var previewKey: PreviewKey? {
+            guard presented, inViewport, allowPreview, !api.usesExplicitBridge,
+                  let row = current, let chat = row.chat else { return nil }
+            return PreviewKey(sessionID: chat.sessionID, date: row.date)
+        }
+
+        var body: some View {
+            VStack(spacing: 8) {
+                if let row = current {
+                    Button { open(row.destination) } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 5) {
+                                Image(systemName: row.icon)
+                                Text(row.detail).lineLimit(1)
+                                Spacer(minLength: 2)
+                                Image(systemName: "chevron.right").foregroundStyle(.tertiary)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(row.tint)
+                            // Reserve the combined reading area, not blank lines
+                            // between the title and summary on short sessions.
+                            ZStack(alignment: .topLeading) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Session title")
+                                        .font(.subheadline.weight(.semibold))
+                                        .lineLimit(2, reservesSpace: true)
+                                    Text("Session preview")
+                                        .font(.footnote)
+                                        .lineLimit(3, reservesSpace: true)
+                                }
+                                .hidden().accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(row.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(2)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    let text = row.chat.flatMap { chat -> String? in
+                                        guard allowPreview, !api.usesExplicitBridge else { return nil }
+                                        // The same session's last confirmed preview stays
+                                        // readable while its next roster revision loads.
+                                        return previews[chat.sessionID]?.text
+                                    }
+                                    Text(text ?? row.chat?.caption ?? row.detail)
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(3)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack {
+                                if let date = row.date { Text(date, style: .relative) }
+                                else { Text("No recent update") }
+                                Spacer(minLength: 4)
+                                Text("Open session").fontWeight(.medium).foregroundStyle(.blue)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .contentShape(Rectangle())
+                        .contentTransition(reduceMotion ? .identity : .opacity)
+                    }
+                    .buttonStyle(PressTrackingStyle(pressed: $pressed))
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("home-row-" + row.id)
+                    if entries.count > 1 {
+                        HStack(spacing: 2) {
+                            Button { move(by: -1, manual: true) } label: {
+                                Image(systemName: "chevron.up").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Previous session")
+                            .accessibilityIdentifier("home-chat-previous")
+                            Text("\(currentIndex + 1) / \(entries.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .accessibilityLabel("Session \(currentIndex + 1) of \(entries.count)")
+                                .accessibilityIdentifier("home-chat-position")
+                            Button { move(by: 1, manual: true) } label: {
+                                Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                            }
+                            .accessibilityLabel("Next session")
+                            .accessibilityIdentifier("home-chat-next")
+                            Spacer(minLength: 0)
+                            if !reduceMotion && !voiceOver {
+                                Button { paused.toggle() } label: {
+                                    Image(systemName: paused ? "play.fill" : "pause.fill").frame(width: 44, height: 44)
+                                }
+                                .accessibilityLabel(paused ? "Resume session rotation" : "Pause session rotation")
+                                .accessibilityIdentifier("home-chat-playback")
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.semibold))
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("home-chat-carousel")
+            .onScrollVisibilityChange(threshold: 0.6) { inViewport = $0 }
+            .onHover { hovered = $0 }
+            .onDisappear { inViewport = false; hovered = false; pressed = false }
+            .onChange(of: entries.map(\.id), initial: true) { _, ids in
+                if selectedID.map({ !ids.contains($0) }) ?? true { selectedID = ids.first }
+                let available = Set(entries.compactMap { $0.chat?.sessionID })
+                previews = previews.filter { available.contains($0.key) }
+            }
+            .task(id: rotationID) {
+                guard let sid = rotationID else { return }
+                do { try await Task.sleep(for: .seconds(7)) } catch { return }
+                guard !Task.isCancelled, canRotate, current?.id == sid else { return }
+                move(by: 1, manual: false)
+            }
+            .task(id: previewKey) {
+                guard let key = previewKey, previews[key.sessionID]?.key != key else { return }
+                // Never create a Bridge job or a live stream for rotating cards.
+                if api.hasResourceRouter, await api.presentationRouteMode() != "connected" { return }
+                do {
+                    try await Task.sleep(for: .milliseconds(180))
+                    let text = try await api.conversationPreview(key.sessionID)
+                    try Task.checkCancellation()
+                    guard previewKey == key else { return }
+                    previews[key.sessionID] = CachedPreview(key: key, text: text)
+                } catch {
+                    guard !Task.isCancelled, previewKey == key else { return }
+                    previews[key.sessionID] = CachedPreview(key: key, text: nil)
+                }
+            }
+        }
+
+        private func move(by delta: Int, manual: Bool) {
+            guard entries.count > 1 else { return }
+            // Manual paging pauses rotation until play is explicitly tapped.
+            if manual { paused = true }
+            let next = entries[(currentIndex + delta + entries.count) % entries.count].id
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { selectedID = next }
+        }
+
+        private struct PressTrackingStyle: ButtonStyle {
+            @Binding var pressed: Bool
+            func makeBody(configuration: Configuration) -> some View {
+                configuration.label
+                    .opacity(configuration.isPressed ? 0.83 : 1)
+                    .onChange(of: configuration.isPressed) { _, value in pressed = value }
+            }
+        }
     }
 
     private func openSearchResult(_ target: HomeSearchTarget) {
@@ -976,21 +1189,47 @@ struct HomeDashboardView: View {
     }
 
     private func chatSnapshot() async throws -> Snapshot {
-        let sessions = try await api.conversations().filter { $0.locked != true }
-        let ordered = sessions.sorted { ($0.updatedAt ?? $0.createdAt ?? 0) > ($1.updatedAt ?? $1.createdAt ?? 0) }
+        let sessions = try await api.conversations().filter { $0.locked != true && $0.builtin != true }
+        let ordered = sessions.sorted {
+            let lhs = $0.updatedAt ?? $0.createdAt ?? 0, rhs = $1.updatedAt ?? $1.createdAt ?? 0
+            return lhs == rhs ? $0.id < $1.id : lhs > rhs
+        }
         let awaiting = ordered.filter { $0.running != false && $0.awaitingUserQuestion == true }
         let active = ordered.filter { $0.listStatus(unreadCompletion: false) != .ended }
+        // Web Dashboard prioritizes live phases and awaiting input. The
+        // Chats header retains access to the complete roster.
+        func priority(_ chat: Conversation) -> Int {
+            switch chat.listStatus(unreadCompletion: false) {
+            case .awaiting: 0
+            case .attending: 1
+            case .working: 2
+            case .watching: 3
+            case .finished: 4
+            case .idle: 5
+            case .ended: 6
+            }
+        }
+        let rotation = ordered.enumerated().sorted {
+            let lhs = priority($0.element), rhs = priority($1.element)
+            return lhs == rhs ? $0.offset < $1.offset : lhs < rhs
+        }.map(\.element)
         func entry(_ chat: Conversation) -> Entry {
             let status = chat.listStatus(unreadCompletion: false)
             let tint: Color = status == .awaiting ? .orange :
                 ([.attending, .working, .watching].contains(status) ? .blue : .secondary)
+            var details = [chat.runner?.uppercased(), chat.model].compactMap { $0 }.filter { !$0.isEmpty }
+            let workers = [chat.runningSubagents, chat.runningTasks, chat.runningBgTasks]
+                .compactMap { $0 }.filter { $0 > 0 }.map(String.init)
+            if !workers.isEmpty { details.append("Background work") }
+            if details.isEmpty { details.append(status.title) }
             return Entry(id: "chat-" + chat.id, title: chat.displayTitle, detail: status.title,
                          date: date(chat.updatedAt ?? chat.createdAt), tint: tint,
                          icon: status == .awaiting ? "questionmark.bubble" : "bubble.left",
-                         destination: .entity(.session(chat.id, event: nil)))
+                         destination: .entity(.session(chat.id, event: nil)),
+                         chat: ChatCardInfo(sessionID: chat.id, caption: details.joined(separator: " · ")))
         }
         return Snapshot(detail: "\(active.count) active · \(awaiting.count) awaiting",
-                        rows: ordered.prefix(7).map(entry), attention: awaiting.prefix(4).map(entry),
+                        rows: rotation.prefix(16).map(entry), attention: awaiting.prefix(4).map(entry),
                         primaryCount: awaiting.count, secondaryCount: active.count)
     }
 

@@ -330,6 +330,19 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
+                if instance.endswith("-000000000399"):
+                    cards = {sid: Chat(sid) for sid in ("working", "sample", "paused", "locked-carousel", "builtin-carousel")}
+                    for sid, chat in cards.items():
+                        chat.turns = [chat.turn("assistant", "Exact carousel preview " + sid)]
+                        chat.mention_metadata = {"created_at": 1797000000, "updated_at": 1797000001}
+                    cards["working"].title = "Active carousel working session — a long title that wraps to check stable native layout"
+                    cards["working"].turns = [cards["working"].turn("assistant",
+                        "Long dashboard preview. " + "A meaningful summary of the latest completed step, current task and upcoming work. " * 5)]
+                    cards["sample"].title = "Carousel selected sample session"
+                    cards["paused"].title = "Ended carousel session"
+                    cards["locked-carousel"].mention_metadata["locked"] = True
+                    cards["builtin-carousel"].mention_metadata["builtin"] = True
+                    self.server.instances[instance] = cards
                 if instance.endswith(("-000000000381", "-000000000382", "-000000000383", "-000000000384", "-000000000385")):
                     parent = Chat("sample")
                     parent.mention_metadata = {"claude_session_id": "fixture-history-parent"}
