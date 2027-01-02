@@ -968,8 +968,12 @@ struct HomeDashboardView: View {
                     guard previewKey == key else { return }
                     previews[key.sessionID] = CachedPreview(key: key, text: text)
                 } catch {
-                    guard !Task.isCancelled, previewKey == key else { return }
-                    previews[key.sessionID] = CachedPreview(key: key, text: nil)
+                    // A transport/HTTP failure is not a confirmed empty preview.
+                    // Keep any last confirmed preview and leave this revision
+                    // uncached so the next visible activation can try once.
+                    // The task ID is unchanged while this card stays visible,
+                    // therefore there is no immediate retry or background poll.
+                    return
                 }
             }
         }

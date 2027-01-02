@@ -330,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                         "permission-plan", "permission-tool", "permission-question", "pi-question",
                     )
                 }
-                if instance.endswith("-000000000399"):
+                if instance.endswith(("-000000000399", "-000000000400")):
                     cards = {sid: Chat(sid) for sid in ("working", "sample", "paused", "locked-carousel", "builtin-carousel")}
                     for sid, chat in cards.items():
                         chat.turns = [chat.turn("assistant", "Exact carousel preview " + sid)]
@@ -773,6 +773,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {})
         chat = chats[path[1]]
         action = "/".join(path[2:])
+        if instance.endswith("-000000000400") and chat.sid == "sample" and action == "messages" and query.get("limit") == ["12"]:
+            with chat.condition:
+                chat.preview_attempts = getattr(chat, "preview_attempts", 0) + 1
+                print("CAROUSEL_PREVIEW_ATTEMPT", chat.preview_attempts, flush=True)
+                if chat.preview_attempts == 1:
+                    return self.reply(503, {"detail": "Transient preview failure"})
         if hasattr(chat, "menu_freq"):
             if action == "freq":
                 return self.reply(200, chat.menu_freq)

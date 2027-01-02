@@ -95,6 +95,10 @@ class WikiHandler(Handler):
                                     "counts": {"done": 1, "processing": 2}})
         if resource == "pages":
             rows = [{k: v for k, v in row.items() if k != "content"} for row in self.pages.values()]
+            if "/test-00000000-0000-4000-8000-000000000411/" in url.path:
+                rows.extend({"id": f"canvas-fixture-{i}", "title": f"Synthetic Wiki page {i:02d}",
+                             "summary": "Scrollable fixture content", "tags": ["demo"], "updated_at": 1}
+                            for i in range(60))
             return self.reply(200, {"rows": rows, "all_tags": [{"tag": "demo", "count": 1}]})
         if resource == "search":
             rows = [{"page": row} for row in self.pages.values()

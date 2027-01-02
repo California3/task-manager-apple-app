@@ -220,7 +220,13 @@ struct WikiWorkspaceView: View {
         .scrollContentBackground(.hidden)
         return index
         .accessibilityIdentifier(isSplit ? "wiki-split-list" : "wiki-list")
-        .background(WorkspacePaneSurface(isSplit ? palette.directory : palette.grouped))
+        .background {
+            // Keep the list and system tab controls inside their native safe areas.
+            // Compact Duo moves the rail to the side but still reserves a bottom
+            // container inset; continue only the grouped paint through both edges.
+            WorkspacePaneSurface(isSplit ? palette.directory : palette.grouped)
+                .ignoresSafeArea(.container, edges: isSplit ? [] : [.bottom, .trailing])
+        }
         .modifier(WorkspaceNativeSearch(query: $query, enabled: !isSplit && api != nil,
                                         prompt: Text("Search Wiki"), isPresented: $presentsSearch))
         .overlay {

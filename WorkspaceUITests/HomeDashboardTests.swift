@@ -254,6 +254,45 @@ final class HomeDashboardTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeCarouselPreviewRecoversOnNextActivation() throws {
+        #if !targetEnvironment(simulator)
+        throw XCTSkip("Requires the isolated transient preview fixture.")
+        #else
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-taskManagerDemo", "NO", "-taskManagerServer", ""]
+        app.launchEnvironment["TM_UI_FIXTURE"] = String(UUID().uuidString.dropLast(12)) + "000000000400"
+        app.launchEnvironment["TM_UI_FIXTURE_HTTP"] = "1"
+        app.launchEnvironment["TM_UI_FIXTURE_PORT"] = "18443"
+        XCUIDevice.shared.orientation = UIDevice.current.userInterfaceIdiom == .pad ? .landscapeLeft : .portrait
+        app.launch()
+        defer { app.terminate(); XCUIDevice.shared.orientation = .portrait }
+        let scroll = app.scrollViews["home-dashboard"].firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 12))
+        let next = app.buttons["home-chat-next"].firstMatch
+        let previous = app.buttons["home-chat-previous"].firstMatch
+        let play = app.buttons["home-chat-playback"].firstMatch
+        let sample = app.buttons["home-row-chat-sample"].firstMatch
+        XCTAssertTrue(next.waitForExistence(timeout: 15), app.debugDescription)
+        for _ in 0..<8 where !next.isHittable || !previous.isHittable { scroll.swipeUp(velocity: .slow) }
+        XCTAssertTrue(next.isHittable && previous.isHittable, app.debugDescription)
+        if play.exists && play.label == "Pause session rotation" { play.tap() }
+        for _ in 0..<3 where !sample.exists { next.tap() }
+        XCTAssertTrue(sample.waitForExistence(timeout: 8), app.debugDescription)
+        XCTAssertTrue(sample.isHittable)
+        let preview = NSPredicate(format: "label CONTAINS %@", "Exact carousel preview sample")
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: preview, object: sample)], timeout: 2.0), .timedOut,
+                       "First activation should display fallback, not a tight retry loop.")
+        next.tap()
+        XCTAssertFalse(sample.exists, "Must actually leave the failing card.")
+        previous.tap()
+        XCTAssertTrue(sample.waitForExistence(timeout: 8))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: preview, object: sample)], timeout: 8), .completed,
+                       "Preview must recover after reactivation with an unchanged roster timestamp.")
+        #endif
+    }
+
+    @MainActor
     func testHomeAggregatesReadOnlyModulesAndRoutesToTasks() throws {
         #if !targetEnvironment(simulator)
         throw XCTSkip("Requires the isolated loopback chat host.")
